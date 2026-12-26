@@ -104,6 +104,8 @@ namespace app::state {
         float snapMaxDistance = 150.0f;
         int snapLimit = 64;
         bool snapNearest = false;
+
+        bool operator==(const EspPresentationSettings&) const = default;
     };
 
     struct EspSettings {
@@ -215,6 +217,8 @@ namespace app::state {
         int boxStyle = 0;
         int boxCornerPercent = 25;
         float skeletonThickness = 1.6f;
+
+        bool operator==(const EspSettings&) const = default;
     };
 
     struct RadarSettings {
@@ -242,6 +246,8 @@ namespace app::state {
         bool spectatorListShowWithMenu = true;
         float spectatorListX = 24.0f;
         float spectatorListY = 300.0f;
+
+        bool operator==(const RadarSettings&) const = default;
     };
 
     struct TargetWeaponProfileSettings {
@@ -277,6 +283,8 @@ namespace app::state {
         float aimMaxJerk = 40000.0f;
         bool aimRespectInput = true;
         float fovDegrees = 5.0f;
+
+        bool operator==(const TargetWeaponProfileSettings&) const = default;
     };
 
     struct TargetSettings {
@@ -316,6 +324,8 @@ namespace app::state {
             {70.0f, 8.0f, 35.0f, false, 4.0f, 72.0f, 35.0f, true},
             {80.0f, 9.0f, 25.0f, false, 4.5f, 68.0f, 25.0f, true},
         }};
+
+        bool operator==(const TargetSettings&) const = default;
     };
 
     struct WebRadarSettings {
@@ -327,6 +337,8 @@ namespace app::state {
         bool debugOpen = false;
         bool bindLan = true;
         std::vector<std::string> originAllowlist;
+
+        bool operator==(const WebRadarSettings&) const = default;
     };
 
     struct WebRadarRemoteSettings {
@@ -341,13 +353,17 @@ namespace app::state {
     };
 
     struct UiSettings {
+        bool menuMotion = true;
         int menuToggleKey = 'P';
         int overlayToggleKey = 0x71; 
         int overlayMonitorIndex = 0;
         int inputDeviceKind = 1;
+        int inputDeviceMakcuBaud = 0;
         std::string inputDeviceNetHost;
         int inputDeviceNetPort = 0;
         std::string inputDeviceNetKey;
+
+        bool operator==(const UiSettings&) const = default;
     };
 
     struct FontState {
@@ -358,6 +374,8 @@ namespace app::state {
         ImFont* fontOverlayText = nullptr;
         ImFont* fontBarValues = nullptr;
         ImFont* fontUiIcons = nullptr;
+        ImFont* fontMenuOutline = nullptr;
+        int menuLogoRect = -1;
         ImFont* fontWeaponIcons = nullptr;
         ImFont* fontWeaponIconsSmall = nullptr;
         ImFont* fontWeaponIconsLarge = nullptr;

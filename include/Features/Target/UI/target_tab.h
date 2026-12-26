@@ -4,11 +4,10 @@
 
 namespace ui::tabs
 {
-    class TargetTab final : public ui::ITabPage
+    class TargetTab final
     {
     public:
         static void CancelKeyCapture() noexcept;
-        const char* Label() const override;
-        void Render(MenuState& state, IStatusSink& statusSink) override;
+        static void Render(MenuState& state, IStatusSink& statusSink);
     };
 }

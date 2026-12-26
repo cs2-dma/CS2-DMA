@@ -133,6 +133,20 @@ bool target::physics::IsReadyForMap(const char* mapKey) {
 bool target::physics::IsLineVisible(const char* mapKey, const Vector3&, const Vector3&, float) {
     return IsReadyForMap(mapKey) && !fixture::wallBlocks;
 }
+bool target::physics::TraceRay(const char* mapKey, const Vector3& start, const Vector3& end,
+    TraceResult* result) {
+    if (!IsReadyForMap(mapKey)) return false;
+    if (result) {
+        *result = {};
+        if (fixture::wallBlocks) {
+            result->hit = true;
+            result->distance = 100.0f;
+            const float len = (end - start).Length();
+            result->fraction = len > 0.0f ? (std::min)(1.0f, 100.0f / len) : 0.0f;
+        }
+    }
+    return true;
+}
 bool target::physics::TracePenetrationSegments(const char* mapKey, const Vector3&, const Vector3&,
     std::vector<PenetrationSegment>& segments) {
     segments.clear();

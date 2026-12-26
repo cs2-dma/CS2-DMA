@@ -49,6 +49,8 @@
     static uint32_t s_cachedWeaponDropTick = 0;
     static uint8_t s_cachedWeaponCanBePickedUp = 0;
     static bool s_cachedWeaponCanBePickedUpKnown = false;
+    static bool s_cachedWeaponHasSceneParent = false;
+    static int32_t s_cachedWeaponVecSize = 0;
     static Vector3 s_cachedWeaponWorldPos = { NAN, NAN, NAN };
     static Vector3 s_cachedWeaponVelocity = {};
     static bool s_cachedWeaponPosValid = false;
@@ -61,6 +63,7 @@
     static int s_freshInventoryC4CarrierSlot = -1;
     static uintptr_t s_freshInventoryC4Entity = 0;
     static uint64_t s_freshInventoryC4CarrierUs = 0;
+    static esp::data::BombCarrySample s_inventoryC4Sample;
     static uint64_t s_bombCacheResetEpoch = 0;
     static bool s_prevBombPlantedByRules = false;
     static bool s_prevBombDroppedByRules = false;
@@ -147,6 +150,8 @@
         s_cachedWeaponDropTick = 0;
         s_cachedWeaponCanBePickedUp = 0;
         s_cachedWeaponCanBePickedUpKnown = false;
+        s_cachedWeaponHasSceneParent = false;
+        s_cachedWeaponVecSize = 0;
         s_cachedWeaponWorldPos = { NAN, NAN, NAN };
         s_cachedWeaponVelocity = {};
         s_cachedWeaponPosValid = false;
@@ -159,6 +164,7 @@
         s_freshInventoryC4CarrierSlot = -1;
         s_freshInventoryC4Entity = 0;
         s_freshInventoryC4CarrierUs = 0;
+        s_inventoryC4Sample = {};
     };
     auto clearBombCycleState = [&]() {
         s_prevBombPlantedByRules = false;
@@ -250,6 +256,7 @@
         weaponC4DropTick = 0;
         weaponC4CanBePickedUp = 0;
         weaponC4CanBePickedUpKnown = false;
+        weaponC4HasSceneParent = false;
         weaponC4RecentDropTickEdge = false;
         weaponC4RecentOwnerAttach = false;
         weaponC4DetachedCurrent = false;
@@ -281,6 +288,7 @@
         s_cachedWeaponPositionUs = 0;
         s_cachedWeaponCanBePickedUp = 0;
         s_cachedWeaponCanBePickedUpKnown = false;
+        s_cachedWeaponHasSceneParent = false;
         s_cachedWeaponPosValid = false;
         s_recentDropTickEdgeEntity = 0;
         s_recentDropTickEdge = 0;
@@ -291,6 +299,7 @@
         s_freshInventoryC4CarrierSlot = -1;
         s_freshInventoryC4Entity = 0;
         s_freshInventoryC4CarrierUs = 0;
+        s_inventoryC4Sample = {};
     }
     
     
@@ -344,6 +353,8 @@
         s_cachedWeaponDropTick = 0;
         s_cachedWeaponCanBePickedUp = 0;
         s_cachedWeaponCanBePickedUpKnown = false;
+        s_cachedWeaponHasSceneParent = false;
+        s_cachedWeaponVecSize = 0;
         s_cachedWeaponWorldPos = { NAN, NAN, NAN };
         s_cachedWeaponVelocity = {};
         s_cachedWeaponPosValid = false;
@@ -357,6 +368,7 @@
         s_freshInventoryC4Entity = 0;
         s_freshInventoryC4CarrierUs = 0;
         s_lastWorldC4Entity = 0;
+        s_inventoryC4Sample = {};
         s_lastWorldC4Pos = { NAN, NAN, NAN };
         s_lastWorldC4PosUs = 0;
         s_lastWorldC4NoOwner = false;

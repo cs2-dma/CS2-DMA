@@ -2,20 +2,21 @@
 
 #include "app/Config/project_paths.h"
 #include "app/Platform/file_replace.h"
+#include "app/Core/fallback_log.h"
+#include "app/Config/profile_name_utils.h"
 
 #include <json/json.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <string_view>
 
 namespace app::user_state
 {
-    inline constexpr std::string_view kDefaultActiveProfile = "KevqDefault";
+    inline constexpr auto kDefaultActiveProfile = app::profile_name::kDefaultProfileName;
     inline std::recursive_mutex s_stateMutex;
 
     struct RadarCalibrationRecord
@@ -48,65 +49,88 @@ namespace app::user_state
         return settingsDir / "active_profile.json";
     }
 
-    inline nlohmann::ordered_json ReadRoot()
+    enum class ReadStatus { Valid, Missing, InvalidPath, AccessDenied, IoError, TooLarge, Corrupt, UnsupportedVersion };
+
+    struct ReadResult
+    {
+        nlohmann::ordered_json root = nlohmann::ordered_json::object();
+        ReadStatus status = ReadStatus::Missing;
+        explicit operator bool() const noexcept
+        {
+            return status == ReadStatus::Valid || status == ReadStatus::Missing;
+        }
+    };
+
+    inline ReadResult ReadRoot()
     {
         std::lock_guard<std::recursive_mutex> lock(s_stateMutex);
-        const auto path = GetPath();
-        if (path.empty())
-            return nlohmann::ordered_json::object();
-
-        std::ifstream input(path, std::ios::binary);
-        if (!input.is_open())
-            return nlohmann::ordered_json::object();
-
-        nlohmann::ordered_json root = nlohmann::ordered_json::parse(input, nullptr, false);
-        if (root.is_discarded() || !root.is_object())
-            return nlohmann::ordered_json::object();
-
-        return root;
+        ReadResult result;
+        result.status = ReadStatus::InvalidPath;
+        try {
+            const auto path = GetPath();
+            if (!path.empty()) {
+                std::string text;
+                std::error_code ec;
+                if (!app::platform::ReadFileBounded(path, 1024u * 1024u, text, ec)) {
+                    result.status = ec == std::errc::no_such_file_or_directory ? ReadStatus::Missing :
+                        ec == std::errc::permission_denied ? ReadStatus::AccessDenied :
+                        ec == std::errc::file_too_large ? ReadStatus::TooLarge : ReadStatus::IoError;
+                } else {
+                    bool tooDeep = false;
+                    auto root = nlohmann::ordered_json::parse(text, [&](int depth, auto, auto&) {
+                        tooDeep = tooDeep || depth > 64;
+                        return !tooDeep;
+                    }, false);
+                    result.status = ReadStatus::Corrupt;
+                    if (!tooDeep && root.is_object()) {
+                        const auto version = root.find("schemaVersion");
+                        if (version != root.end() && (!version->is_number_integer() || *version < 0 || *version > 1))
+                            result.status = ReadStatus::UnsupportedVersion;
+                        else {
+                            result.root = std::move(root);
+                            result.status = ReadStatus::Valid;
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+            result.status = ReadStatus::IoError;
+        }
+        static ReadStatus previous = ReadStatus::Valid;
+        if (!result && previous != result.status) {
+            const char* reason = "I/O error";
+            switch (result.status) {
+            case ReadStatus::InvalidPath: reason = "invalid data path"; break;
+            case ReadStatus::AccessDenied: reason = "access denied"; break;
+            case ReadStatus::TooLarge: reason = "size limit exceeded"; break;
+            case ReadStatus::Corrupt: reason = "invalid document"; break;
+            case ReadStatus::UnsupportedVersion: reason = "unsupported version"; break;
+            default: break;
+            }
+            app::diagnostics::WriteFallbackError("User state was not read; existing file will not be overwritten", reason);
+        }
+        previous = result.status;
+        return result;
     }
 
     inline bool WriteRoot(const nlohmann::ordered_json& root)
     {
         std::lock_guard<std::recursive_mutex> lock(s_stateMutex);
         const auto path = GetPath();
-        if (path.empty())
+        if (path.empty() || !root.is_object())
+            return false;
+
+        app::platform::FileTransactionLock transaction(path);
+        if (!transaction)
             return false;
 
         if (root.empty()) {
             std::error_code ec;
-            std::filesystem::remove(path, ec);
-            return true;
+            return app::platform::DeleteFileIfExists(path, ec);
         }
 
         std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec)
-            return false;
-
-        std::filesystem::path tempPath = path;
-        tempPath += ".tmp";
-        std::filesystem::remove(tempPath, ec);
-        ec.clear();
-
-        {
-            std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
-            if (!output.is_open())
-                return false;
-
-            output << root.dump(4) << '\n';
-            if (!output.good()) {
-                output.close();
-                std::filesystem::remove(tempPath, ec);
-                return false;
-            }
-        }
-
-        if (!app::platform::ReplaceFileWithTemp(tempPath, path, ec)) {
-            std::filesystem::remove(tempPath, ec);
-            return false;
-        }
-        return true;
+        return app::platform::WriteFileAtomically(path, root.dump(4) + '\n', ec);
     }
 
     inline void RemoveLegacyActiveProfileFile()
@@ -152,17 +176,36 @@ namespace app::user_state
         }
     }
 
+    inline bool UpdatePreference(const char* key, std::string_view value, std::string_view defaultValue)
+    {
+        std::lock_guard<std::recursive_mutex> lock(s_stateMutex);
+        app::platform::FileTransactionLock transaction(GetPath());
+        if (!transaction)
+            return false;
+        auto document = ReadRoot();
+        if (!document)
+            return false;
+        auto& root = document.root;
+        const auto current = root.find(key);
+        if (value.empty() || value == defaultValue) {
+            if (current == root.end()) return true;
+            root.erase(current);
+        } else {
+            if (current != root.end() && current->is_string() &&
+                current->get_ref<const std::string&>() == value) return true;
+            root[key] = std::string(value);
+        }
+
+        PruneRoot(root);
+        return WriteRoot(root);
+    }
+
     inline bool SaveActiveProfile(std::string_view profileName)
     {
         std::lock_guard<std::recursive_mutex> lock(s_stateMutex);
-        nlohmann::ordered_json root = ReadRoot();
-        if (profileName.empty() || profileName == kDefaultActiveProfile)
-            root.erase("active_profile");
-        else
-            root["active_profile"] = std::string(profileName);
-
-        PruneRoot(root);
-        if (!WriteRoot(root))
+        if (!profileName.empty() && !app::profile_name::IsUsableProfileName(profileName))
+            return false;
+        if (!UpdatePreference("active_profile", profileName, kDefaultActiveProfile))
             return false;
 
         RemoveLegacyActiveProfileFile();
@@ -175,7 +218,10 @@ namespace app::user_state
         if (!outCode)
             return false;
 
-        const nlohmann::ordered_json root = ReadRoot();
+        const auto document = ReadRoot();
+        if (!document)
+            return false;
+        const auto& root = document.root;
         const auto it = root.find("language");
         if (it == root.end() || !it->is_string())
             return false;
@@ -186,15 +232,7 @@ namespace app::user_state
 
     inline bool SaveLanguageCode(std::string_view code)
     {
-        std::lock_guard<std::recursive_mutex> lock(s_stateMutex);
-        nlohmann::ordered_json root = ReadRoot();
-        if (code.empty() || code == "en")
-            root.erase("language");
-        else
-            root["language"] = std::string(code);
-
-        PruneRoot(root);
-        return WriteRoot(root);
+        return UpdatePreference("language", code, "en");
     }
 
     inline bool LoadActiveProfile(std::string* outProfile)
@@ -203,22 +241,26 @@ namespace app::user_state
         if (!outProfile)
             return false;
 
-        nlohmann::ordered_json root = ReadRoot();
+        const auto document = ReadRoot();
+        if (!document)
+            return false;
+        const auto& root = document.root;
         auto it = root.find("active_profile");
         if (it != root.end() && it->is_string()) {
             *outProfile = it->get<std::string>();
-            return !outProfile->empty();
+            return app::profile_name::IsUsableProfileName(*outProfile);
         }
 
         const auto legacyPath = GetLegacyActiveProfilePath();
         if (legacyPath.empty())
             return false;
 
-        std::ifstream input(legacyPath, std::ios::binary);
-        if (!input.is_open())
+        std::string contents;
+        std::error_code readError;
+        if (!app::platform::ReadFileBounded(legacyPath, 1024u * 1024u, contents, readError))
             return false;
 
-        nlohmann::ordered_json legacyRoot = nlohmann::ordered_json::parse(input, nullptr, false);
+        nlohmann::ordered_json legacyRoot = nlohmann::ordered_json::parse(contents, nullptr, false);
         if (legacyRoot.is_discarded() || !legacyRoot.is_object())
             return false;
 
@@ -227,7 +269,7 @@ namespace app::user_state
             return false;
 
         *outProfile = legacyIt->get<std::string>();
-        if (outProfile->empty())
+        if (!app::profile_name::IsUsableProfileName(*outProfile))
             return false;
 
         SaveActiveProfile(*outProfile);
@@ -240,7 +282,10 @@ namespace app::user_state
         if (mapKey.empty() || !outRecord)
             return false;
 
-        const nlohmann::ordered_json root = ReadRoot();
+        const auto document = ReadRoot();
+        if (!document)
+            return false;
+        const auto& root = document.root;
         auto radarIt = root.find("radar_maps");
         if (radarIt == root.end() || !radarIt->is_object())
             return false;
@@ -276,7 +321,19 @@ namespace app::user_state
         if (mapKey.empty())
             return false;
 
-        nlohmann::ordered_json root = ReadRoot();
+        for (const float value : {record.rotationDeg, record.scale, record.baseOffsetX, record.baseOffsetY,
+                record.offsetX, record.offsetY, record.overviewPosX, record.overviewPosY, record.overviewScale}) {
+            if (!std::isfinite(value))
+                return false;
+        }
+
+        app::platform::FileTransactionLock transaction(GetPath());
+        if (!transaction)
+            return false;
+        auto document = ReadRoot();
+        if (!document)
+            return false;
+        auto& root = document.root;
         nlohmann::ordered_json& radarMaps = root["radar_maps"];
         if (!radarMaps.is_object())
             radarMaps = nlohmann::ordered_json::object();

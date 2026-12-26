@@ -57,6 +57,8 @@ namespace runtime_offsets
         std::size_t bytesRead = 0;
         std::size_t classesVisited = 0;
         std::size_t expectedOffsets = 0;
+        std::size_t resolvedRequiredOffsets = 0;
+        std::size_t expectedRequiredOffsets = 0;
         std::size_t expectedSchemas = 0;
         std::size_t resolvedOptionalSchemas = 0;
         std::size_t expectedOptionalSchemas = 0;
@@ -73,6 +75,7 @@ namespace runtime_offsets
         bool validationPassed = false;
         std::string source;
         std::string detail;
+        std::string missingOptionalGlobals;
     };
 
     struct Values
@@ -118,6 +121,7 @@ namespace runtime_offsets
         std::ptrdiff_t CBasePlayerController_m_iszPlayerName = 0;
         std::ptrdiff_t CPlayer_WeaponServices_m_hActiveWeapon = 0;
         std::ptrdiff_t CPlayer_WeaponServices_m_hMyWeapons = 0;
+        std::ptrdiff_t CPlayer_WeaponServices_m_iAmmo = 0;
         std::ptrdiff_t C_BaseEntity_m_iHealth = 0;
         std::ptrdiff_t C_CSPlayerPawn_m_ArmorValue = 0;
         std::ptrdiff_t C_BaseEntity_m_lifeState = 0;
@@ -183,6 +187,7 @@ namespace runtime_offsets
         std::ptrdiff_t C_Inferno_m_nFireLifetime = 0;
         std::ptrdiff_t C_Inferno_m_fireCount = 0;
         std::ptrdiff_t C_Inferno_m_firePositions = 0;
+        std::ptrdiff_t C_Inferno_m_bFireIsBurning = 0;
         std::ptrdiff_t C_Inferno_m_bInPostEffectTime = 0;
         std::ptrdiff_t C_SmokeGrenadeProjectile_m_nSmokeEffectTickBegin = 0;
         std::ptrdiff_t C_SmokeGrenadeProjectile_m_vSmokeDetonationPos = 0;

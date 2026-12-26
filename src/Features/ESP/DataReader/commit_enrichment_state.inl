@@ -27,8 +27,18 @@
     int resolvedBombCarrierSlot = -1;
     bool resolvedBombCarrierFromCurrentEvidence = false;
     const bool bombDroppedResolved =
-        !bombPlantedNow &&
-        droppedBombPosValid;
+        esp::data::ShouldSuppressBombCarrierFromResolve(
+            bombPlantedNow,
+            bombResolve.kind == BombResolveKind::Planted,
+            IsDroppedBombResolveKind(bombResolve.kind),
+            bombDroppedByRules,
+            bombResolve.kind == BombResolveKind::Carried);
+    if (bombPlantedNow ||
+        bombResolve.kind == BombResolveKind::Planted ||
+        bombResolve.kind == BombResolveKind::DroppedConfirmed) {
+        s_lastResolvedBombCarrierSlot = -1;
+        s_lastResolvedBombCarrierUs = 0;
+    }
     const bool lastCarrierStillFresh =
         esp::data::IsResolvedBombCarrierFresh(
             s_lastResolvedBombCarrierSlot,
@@ -499,13 +509,16 @@
         }
 
         if (!inventoryHadEvidence && previousGrenadeCount > 0) {
-            grenadeCountOut = previousGrenadeCount;
-            memset(grenadeIdsOut, 0, sizeof(grenadeIdsOut));
-            for (int g = 0; g < previousGrenadeCount; ++g)
-                grenadeIdsOut[g] = previousGrenadeIds[g];
-            return;
+            resolvedGrenadeCount = previousGrenadeCount;
+            std::copy_n(previousGrenadeIds, previousGrenadeCount, resolvedGrenadeIds);
         }
 
+        if (webRadarDemandActive) {
+            const int stock = s_flashbangStock[idx].Current(
+                pawns[idx], weaponServices[idx], pawnHandles[idx], inventoryNowUs);
+            resolvedGrenadeCount = esp::data::ApplyFlashbangStock(
+                resolvedGrenadeIds, resolvedGrenadeCount, stock);
+        }
         grenadeCountOut = resolvedGrenadeCount;
         memset(grenadeIdsOut, 0, sizeof(grenadeIdsOut));
         for (int g = 0; g < resolvedGrenadeCount; ++g)
@@ -944,6 +957,10 @@
     std::array<uint8_t, 64> helmetSamples = {};
     std::array<size_t, 64> helmetRequests;
     helmetRequests.fill(helmetBatch.invalid);
+    const bool helmetHeavyTick =
+        _playerHierarchyActiveTick || _playerAuxActiveTick ||
+        _inventoryActiveTick || _inventoryFullTick ||
+        _boneReadsActiveTick || worldScanAttempted;
     for (int i = 0; i < 64; ++i) {
         if (s_helmetPawns[i] != pawns[i] || s_helmetServices[i] != itemServices[i]) {
             s_helmetPawns[i] = pawns[i];
@@ -956,8 +973,14 @@
             ofs.CCSPlayer_ItemServices_m_bHasHelmet <= 0) {
             continue;
         }
+        const uint64_t helmetIntervalUs = helmetHeavyTick ? 500000u : 250000u;
         if (s_helmetAttemptedAtUs[i] != 0 && nowUs >= s_helmetAttemptedAtUs[i] &&
-            nowUs - s_helmetAttemptedAtUs[i] < 100000u) {
+            nowUs - s_helmetAttemptedAtUs[i] < helmetIntervalUs) {
+            continue;
+        }
+        if (helmetHeavyTick && s_helmetUpdatedAtUs[i] != 0 &&
+            nowUs >= s_helmetUpdatedAtUs[i] &&
+            nowUs - s_helmetUpdatedAtUs[i] < 500000u) {
             continue;
         }
         s_helmetAttemptedAtUs[i] = nowUs;
@@ -1158,11 +1181,7 @@
             }
 
             const bool liveMatchContext = populationLiveContext;
-            uintptr_t populationLocalPawn = 0;
-            {
-                std::lock_guard<std::mutex> lock(s_dataMutex);
-                populationLocalPawn = s_localPawn;
-            }
+            const uintptr_t populationLocalPawn = s_localPawn;
             CameraFrame populationCameraFrame = {};
             const bool hasPopulationCamera = ReadCameraFrame(populationCameraFrame);
             const uint64_t populationCameraSampledAtUs = TickNowUs();
@@ -1443,11 +1462,10 @@
     static uint64_t s_webRadarCacheSceneSerial = 0;
     if (webRadarDemandActive) {
         s_webRadarCacheLive = true;
-        std::lock_guard<std::mutex> lock(s_dataMutex);
         const uint64_t radarSceneSerial = s_sceneResetSerial.load(std::memory_order_relaxed);
         if (s_webRadarCacheSceneSerial != radarSceneSerial) {
             s_webRadarCacheSceneSerial = radarSceneSerial;
-            memset(s_webRadarPlayers, 0, sizeof(s_webRadarPlayers));
+            std::fill(std::begin(s_webRadarPlayers), std::end(s_webRadarPlayers), esp::PlayerData{});
         }
         const uint64_t radarNowUs = TickNowUs();
         const bool radarBulkRecovery = esp::render::IsWithinWebRadarBulkRecovery(
@@ -1543,14 +1561,20 @@
             }
             if (!coreReliable || !haveWebRadarPos || !teamValid) {
                 s_webRadarPlayers[i] = {};
-                if (isDead) {
-                    // Preserve authoritative death even without a drawable position;
-                    // the consumer must not resurrect its last alive cache entry.
+                if (isDead && teamValid &&
+                    coreTeamBytesRead[i] == sizeof(esp::data::PlayerTeamSample) &&
+                    liveTeamReads[i]) {
                     s_webRadarPlayers[i].valid = true;
                     s_webRadarPlayers[i].pawn = pawns[i];
                     s_webRadarPlayers[i].pawnHandle = pawnHandles[i];
                     s_webRadarPlayers[i].health = 0;
+                    s_webRadarPlayers[i].team = teams[i];
+                    s_webRadarPlayers[i].money = std::max(0, moneys[i]);
+                    s_webRadarPlayers[i].ping = static_cast<int>(pings[i]);
+                    s_webRadarPlayers[i].position = {NAN, NAN, NAN};
                     s_webRadarPlayers[i].coreUpdatedAtUs = playerCoreBatchCaptureUs;
+                    memcpy(s_webRadarPlayers[i].name, names[i], 128);
+                    s_webRadarPlayers[i].name[127] = '\0';
                 }
                 continue;
             }
@@ -1588,12 +1612,10 @@
             collectGrenadesForSlot(i, wp.grenadeIds, wp.grenadeCount);
             memcpy(wp.name, names[i], 128);
             wp.name[127] = '\0';
-            copyResolvedBones(i, wp);
         }
     } else if (s_webRadarCacheLive) {
         s_webRadarCacheLive = false;
-        std::lock_guard<std::mutex> lock(s_dataMutex);
-        memset(s_webRadarPlayers, 0, sizeof(s_webRadarPlayers));
+        std::fill(std::begin(s_webRadarPlayers), std::end(s_webRadarPlayers), esp::PlayerData{});
     }
 
     if (minimapBoundsValid)

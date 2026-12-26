@@ -287,10 +287,8 @@
     }
     if (std::isfinite(viewAngles.x) && std::isfinite(viewAngles.y) && std::isfinite(viewAngles.z))
         s_viewAngles = viewAngles;
-    if (sensValue > 0.0f && sensValue < 100.0f) {
-        std::lock_guard<std::mutex> lock(s_dataMutex);
+    if (sensValue > 0.0f && sensValue < 100.0f)
         s_sensitivity = sensValue;
-    }
     if (minimapBoundsValid) {
         s_minimapMins = minimapMins;
         s_minimapMaxs = minimapMaxs;

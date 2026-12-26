@@ -70,7 +70,6 @@ if (g::espBombInfo && g::espBombTime) {
         : -1.0f;
     if (liveTimerVisible && freshPlantBlowLeft > 5.0f) {
         s_expiredSuppressUntil = 0.0;
-        s_bombDisplayedLeft = 0.0f;
     }
     const bool timerSuppressed = liveTimerVisible && timerNow < s_expiredSuppressUntil;
 

@@ -5,6 +5,30 @@
 
 namespace esp::data
 {
+    struct HierarchyCacheContext {
+        uint64_t scene = 0;
+        uintptr_t entityList = 0;
+        uintptr_t listEntry = 0;
+
+        bool Observe(uint64_t nextScene, uintptr_t nextList, uintptr_t nextEntry) noexcept
+        {
+            const bool sceneChanged = scene != nextScene;
+            const bool complete = nextList != 0 && nextEntry != 0;
+            const bool changed = sceneChanged || (complete &&
+                (entityList != nextList || listEntry != nextEntry));
+            if (sceneChanged) {
+                scene = nextScene;
+                entityList = 0;
+                listEntry = 0;
+            }
+            if (complete) {
+                entityList = nextList;
+                listEntry = nextEntry;
+            }
+            return changed;
+        }
+    };
+
     // Missing bytes are not a null pointer. Retain an established root only
     // briefly, and never renew its age on a read gap or across a scene reset.
     struct BasePointerSample {
@@ -92,6 +116,27 @@ namespace esp::data
         return failureSinceUs > 0 &&
                nowUs >= failureSinceUs &&
                (nowUs - failureSinceUs) >= kGameRulesSanityPersistentAgeUs;
+    }
+
+    inline bool IsGameRulesReadComplete(
+        uintptr_t resolvedRules,
+        uintptr_t sampledRules,
+        bool fieldsComplete) noexcept
+    {
+        return resolvedRules != 0 && sampledRules == resolvedRules && fieldsComplete;
+    }
+
+    inline bool ShouldHoldGameRulesReadGap(bool matchActive, uintptr_t currentRules,
+        uintptr_t cachedRules, uint64_t lastReadUs, uint64_t nowUs) noexcept
+    {
+        return matchActive && currentRules != 0 && currentRules == cachedRules &&
+            lastReadUs != 0 && nowUs >= lastReadUs && nowUs - lastReadUs <= 100000u;
+    }
+
+    inline bool ShouldResetBombRoundCounter(bool matchActive, uintptr_t currentRules,
+        uintptr_t counterRules) noexcept
+    {
+        return !matchActive || (currentRules != 0 && currentRules != counterRules);
     }
 
     inline bool IsGameRulesCoreSane(

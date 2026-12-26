@@ -273,6 +273,7 @@
         screen["MappingHeight"] = g::displaySettings.mapping.height;
 
         json& ui = EnsureSection(root, "UI");
+        ui["MenuMotion"] = g::uiSettings.menuMotion;
         ui["EspPreviewOpen"] = g::espPreviewOpen;
         ui["RadarCalibrationOpen"] = g::radarCalibrationOpen;
         ui["WebRadarQrOpen"] = g::webRadarQrOpen;
@@ -281,6 +282,7 @@
         ui["OverlayToggleKey"] = g::overlayToggleKey;
         ui["OverlayMonitorIndex"] = g::overlayMonitorIndex;
         ui["InputDeviceKind"] = g::inputDeviceKind;
+        ui["InputDeviceMakcuBaud"] = g::inputDeviceMakcuBaud;
         ui["InputDeviceNetHost"] = g::inputDeviceNetHost;
         ui["InputDeviceNetPort"] = g::inputDeviceNetPort;
         ui["InputDeviceNetKey"] = g::inputDeviceNetKey;

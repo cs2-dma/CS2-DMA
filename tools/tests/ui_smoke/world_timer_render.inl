@@ -2,6 +2,7 @@ void TestWorldTimerRendering()
 {
     using esp::WorldMarker;
     using esp::WorldMarkerType;
+    using esp::kWeaponC4Id;
     using namespace esp::weapons;
     const auto saved = g::espSettings;
     g::espWorld = true;
@@ -22,6 +23,7 @@ void TestWorldTimerRendering()
     const float screenW = ImGui::GetIO().DisplaySize.x, screenH = ImGui::GetIO().DisplaySize.y;
     const int viewMatrix = 0, worldMarkerCount = 2;
     const bool localHasBomb = false;
+    const bool bombWorldBoxDrawn = false;
     esp::BombState bombState;
     esp::PlayerData players[64] = {};
     const ImU32 worldCol = IM_COL32_WHITE;
@@ -31,6 +33,7 @@ void TestWorldTimerRendering()
     for (int i = 0; i < 2; ++i) {
         worldMarkers[i].valid = true;
         worldMarkers[i].position = {screenW * 0.5f, 100.0f + i * 40.0f, 40};
+        worldMarkers[i].sourceSampleUs = 1000000;
         worldMarkers[i].expiresUs = 6000000;
     }
     struct Text { std::string value; ImU32 color; ImVec2 point; };
@@ -45,18 +48,16 @@ void TestWorldTimerRendering()
         g::espWorldSmokeTimer = g::espWorldInfernoTimer = scenario != 1;
         if (scenario == 2) nowUs = 6000000;
         #include "../../../src/Features/ESP/Render/world_esp.inl"
-        CHECK(texts.size() == (scenario == 0 ? 4u : scenario == 1 ? 2u : 0u));
-        if (scenario == 0 && texts.size() == 4) {
-            CHECK(texts[1].value == " 5.0s" && texts[3].value == " 5.0s");
-            CHECK(texts[1].color == ColorToImU32(g::espWorldSmokeTimerColor));
-            CHECK(texts[3].color == ColorToImU32(g::espWorldInfernoTimerColor));
-            CHECK(texts[0].color == IM_COL32(180, 180, 220, 255));
-            CHECK(texts[2].color == IM_COL32(255, 120, 40, 255));
-            for (int i : {0, 2}) {
-                const float nameWidth = ImGui::CalcTextSize(texts[i].value.c_str()).x;
-                const float timerWidth = ImGui::CalcTextSize(texts[i + 1].value.c_str()).x;
-                CHECK(std::fabs(texts[i].point.x + nameWidth - texts[i + 1].point.x) < 0.01f);
-                CHECK(std::fabs(texts[i].point.x + (nameWidth + timerWidth) * 0.5f - screenW * 0.5f) < 0.01f);
+        CHECK(texts.size() == (scenario == 2 ? 0u : 2u));
+        if (texts.size() == 2) {
+            const char* suffix = scenario == 0 ? " 5.0s" : "";
+            CHECK(texts[0].value == std::string(app::localization::Get("Smoke")) + suffix);
+            CHECK(texts[1].value == std::string(app::localization::Get("Molotov")) + suffix);
+            CHECK(texts[0].color == ColorToImU32(g::espWorldSmokeTimerColor));
+            CHECK(texts[1].color == ColorToImU32(g::espWorldInfernoTimerColor));
+            for (const auto& label : texts) {
+                const float width = ImGui::CalcTextSize(label.value.c_str()).x;
+                CHECK(std::fabs(label.point.x + width * 0.5f - screenW * 0.5f) < 0.01f);
             }
         }
     }

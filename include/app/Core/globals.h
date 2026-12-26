@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <mutex>
 
@@ -216,12 +217,21 @@ namespace g {
     inline int& webRadarRemoteSshPort = webRadarRemoteSettings.sshPort;
     inline std::string& webRadarRemoteLogin = webRadarRemoteSettings.login;
     inline std::string& webRadarRemotePassword = webRadarRemoteSettings.password;
+    inline uint64_t webRadarRemotePasswordRevision = 0;
+    inline void SetWebRadarRemotePassword(std::string_view password)
+    {
+        if (webRadarRemotePassword != password) {
+            webRadarRemotePassword.assign(password);
+            ++webRadarRemotePasswordRevision;
+        }
+    }
     inline std::string& webRadarRemotePath = webRadarRemoteSettings.remotePath;
 
     inline int& menuToggleKey = uiSettings.menuToggleKey;
     inline int& overlayToggleKey = uiSettings.overlayToggleKey;
     inline int& overlayMonitorIndex = uiSettings.overlayMonitorIndex;
     inline int& inputDeviceKind = uiSettings.inputDeviceKind;
+    inline int& inputDeviceMakcuBaud = uiSettings.inputDeviceMakcuBaud;
     inline std::string& inputDeviceNetHost = uiSettings.inputDeviceNetHost;
     inline int& inputDeviceNetPort = uiSettings.inputDeviceNetPort;
     inline std::string& inputDeviceNetKey = uiSettings.inputDeviceNetKey;

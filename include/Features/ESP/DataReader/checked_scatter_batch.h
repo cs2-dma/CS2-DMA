@@ -4,10 +4,66 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace esp::data
 {
+    template <std::size_t Capacity, std::size_t MaximumFieldBytes = 64>
+    class PreservedScatterReads
+    {
+        struct Request {
+            void* output = nullptr;
+            DWORD* callerOutput = nullptr;
+            std::array<uint8_t, MaximumFieldBytes> previous = {};
+            DWORD bytes = 0, expected = 0;
+        };
+        std::array<Request, Capacity> requests_ = {};
+        std::size_t count_ = 0;
+        bool setupFailed_ = false;
+
+    public:
+        void Reset() noexcept { count_ = 0; setupFailed_ = false; }
+
+        template <typename Reader, typename Handle>
+        void Add(Reader& reader, Handle handle, uintptr_t address, void* output,
+            std::size_t size, DWORD* completed = nullptr)
+        {
+            if (completed) *completed = 0;
+            if (!address || !output || !size || size > MaximumFieldBytes || size > (std::numeric_limits<DWORD>::max)() ||
+                address > (std::numeric_limits<uintptr_t>::max)() - (size - 1)) {
+                setupFailed_ = true;
+                return;
+            }
+            if (count_ == Capacity) {
+                setupFailed_ = true;
+                return;
+            }
+            auto& request = requests_[count_++];
+            request.output = output;
+            request.callerOutput = completed;
+            request.bytes = 0;
+            request.expected = static_cast<DWORD>(size);
+            std::memcpy(request.previous.data(), output, size);
+            reader.AddScatterReadRequest(handle, address, output, size, &request.bytes);
+        }
+
+        template <typename Reader, typename Handle>
+        bool Execute(Reader& reader, Handle handle)
+        {
+            const bool succeeded = reader.ExecuteReadScatter(handle) && !setupFailed_;
+            for (std::size_t i = 0; i < count_; ++i) {
+                auto& request = requests_[i];
+                if (request.bytes != request.expected)
+                    std::memcpy(request.output, request.previous.data(), request.expected);
+                if (request.callerOutput)
+                    *request.callerOutput = request.bytes <= request.expected ? request.bytes : 0;
+            }
+            Reset();
+            return succeeded;
+        }
+    };
+
     template <std::size_t Capacity>
     class CheckedScatterBatch
     {
@@ -20,7 +76,6 @@ namespace esp::data
         std::array<Request, Capacity> requests_ = {};
         std::size_t count_ = 0;
         bool executed_ = false;
-        bool succeeded_ = false;
 
     public:
         static constexpr std::size_t invalid = Capacity;
@@ -46,12 +101,12 @@ namespace esp::data
                 reader.AddScatterReadRequest(handle, request.address, request.output,
                     request.size, &request.bytes);
             }
-            succeeded_ = reader.ExecuteReadScatter(handle);
+            reader.ExecuteReadScatter(handle);
         }
 
         bool Complete(std::size_t index) const
         {
-            return executed_ && succeeded_ && index < count_ &&
+            return executed_ && index < count_ &&
                 requests_[index].bytes == requests_[index].size;
         }
     };

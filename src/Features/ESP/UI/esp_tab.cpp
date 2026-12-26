@@ -12,11 +12,6 @@ namespace ui {
 void RenderEspPreview();
 }
 
-const char* ui::tabs::EspTab::Label() const
-{
-    return "ESP";
-}
-
 void ui::tabs::EspTab::Render(MenuState& state, IStatusSink& statusSink)
 {
     (void)state;

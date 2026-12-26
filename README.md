@@ -86,7 +86,7 @@ An open-source software framework designed for the research and implementation o
  Prepare the hardware and launch on the secondary PC. </code></p>
 
 <h2>WebRadar</h2>
-<img width="1920" height="1080" alt="WebRadar" src="https://github.com/user-attachments/assets/13d3c864-22f5-4745-99db-338cb28c5ecc" style="border-radius: 8px;" />
+<img width="1920" height="1080" alt="WebRadar demo on Mirage with moving players, C4 plant and defuse" src="docs/assets/readme/webradar.webp" style="border-radius: 8px;" />
 <p><code> How WebRadar works: DMA reads data from CS2’s memory, sends it to a local backend, and 
  the backend streams player positions to the browser via WebSocket for map display. 
  The address in the browser points to the local web service, for example 192.168.x.x or localhost or 0.0.0.0 
@@ -106,27 +106,27 @@ Sequence: main PC → DMA data → second PC software → display overlay via Di
   <tr>
     <td align="center" valign="top" width="390">
       <b>Radar UI</b><br>
-      <img src="https://github.com/user-attachments/assets/c9ddb890-3a90-45d8-9168-112c5bcc8d47" height="300"/>
+      <img src="docs/assets/readme/radar.png" alt="Radar display, HUD alignment and colors" height="300"/>
     </td>
     <td align="center" valign="top" width="390">
       <b>WebRadar UI</b><br>
-      <img src="https://github.com/user-attachments/assets/f0ad880a-9e8d-4e19-bcea-5adbb2894d46" height="300"/>
+      <img src="docs/assets/readme/webradar-menu.png" alt="WebRadar connection, local QR code and debug panel" height="300"/>
     </td>
   </tr>
   <tr>
     <td align="center" valign="top" width="390">
       <b>Settings / Debug UI</b><br>
-      <img src="https://github.com/user-attachments/assets/191a62a4-a8c8-4104-9c9c-cda822c8bca0" height="190"/>
+      <img src="docs/assets/readme/settings-debug.png" alt="General settings and Debug Statistics with sample telemetry" height="144"/>
     </td>
     <td align="center" valign="top" width="390">
       <b>Main Start UI</b><br>
-      <img src="https://github.com/user-attachments/assets/07b3b3ff-d8f2-456a-9350-c7c47e8c0db9" height="190"/>
+      <img src="docs/assets/readme/main-start.png" alt="Example KevqDMA v1.0.9 startup console" height="144"/>
     </td>
   </tr>
   <tr>
     <td align="center" colspan="2">
       <b>ESP UI</b><br>
-      <img src="https://github.com/user-attachments/assets/b418ac93-01ed-4991-8eee-b26b58e7c7ac" width="790"/>
+      <img src="docs/assets/readme/esp.png" alt="ESP Preview and Player Flags Settings with text-only status labels" width="790"/>
     </td>
   </tr>
 </table>

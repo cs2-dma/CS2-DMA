@@ -20,18 +20,28 @@ namespace dma
         class Foreground
         {
         public:
-            explicit Foreground(ReadPriority& owner) : owner_(owner), startedUs_(NowUs())
+            explicit Foreground(ReadPriority& owner)
+                : owner_(owner), startedUs_(0), active_(t_depth_ == 0)
             {
+                ++t_depth_;
+                if (!active_)
+                    return;
+                startedUs_ = NowUs();
                 owner_.foreground_.fetch_add(1, std::memory_order_seq_cst);
                 try {
                     lock_ = std::shared_lock<std::shared_mutex>(owner_.gate_);
                 } catch (...) {
+                    --t_depth_;
                     owner_.foreground_.fetch_sub(1, std::memory_order_seq_cst);
                     throw;
                 }
             }
             ~Foreground()
             {
+                if (t_depth_ > 0)
+                    --t_depth_;
+                if (!active_)
+                    return;
                 const uint64_t finishedUs = NowUs();
                 if (finishedUs >= startedUs_ && finishedUs - startedUs_ >= 2000u) {
                     auto last = owner_.lastSlowUs_.load(std::memory_order_relaxed);
@@ -45,8 +55,10 @@ namespace dma
             Foreground& operator=(const Foreground&) = delete;
 
         private:
+            inline static thread_local uint32_t t_depth_ = 0;
             ReadPriority& owner_;
             uint64_t startedUs_;
+            bool active_;
             std::shared_lock<std::shared_mutex> lock_;
         };
 

@@ -19,6 +19,7 @@ namespace esp {
             const int* healths,
             const uint8_t* lifeStates,
             const Vector3* positions,
+            const bool* coreReadPlausible,
             const int* teams,
             const bool* liveTeamReads,
             const int* playerResolvedSlots,

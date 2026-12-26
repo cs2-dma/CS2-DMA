@@ -6,21 +6,26 @@
 
 namespace app::text
 {
-    inline std::string Trim(std::string_view value)
+    inline constexpr std::string_view TrimView(std::string_view value) noexcept
     {
         size_t begin = 0;
         size_t end = value.size();
 
         while (begin < end &&
-               std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
+               (value[begin] == ' ' || (value[begin] >= '\t' && value[begin] <= '\r'))) {
             ++begin;
         }
         while (end > begin &&
-               std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+               (value[end - 1] == ' ' || (value[end - 1] >= '\t' && value[end - 1] <= '\r'))) {
             --end;
         }
 
-        return std::string(value.substr(begin, end - begin));
+        return value.substr(begin, end - begin);
+    }
+
+    inline std::string Trim(std::string_view value)
+    {
+        return std::string(TrimView(value));
     }
 
     inline std::string ToLowerAscii(std::string_view value)

@@ -15,11 +15,57 @@ async function waitFor(predicate, label, timeout = 5000) {
   }
 }
 
+async function benchmarkDelivery(source, viewer, makeFrame, nextSequence) {
+  const measure = async seq => {
+    const snapshot = makeFrame(seq);
+    snapshot.p = Array.from({length:20},(_,index)=>{
+      const player = [...snapshot.p[0]];
+      player[0] = index+1;
+      player[1] = "Fixture player " + (index+1);
+      return player;
+    });
+    const bytes = JSON.stringify(snapshot);
+    return new Promise((resolve,reject)=>{
+      const onFrame = () => {
+        if (viewer.frames.at(-1)?.seq !== seq) return;
+        clearTimeout(timeout);
+        viewer.off("message",onFrame);
+        resolve(performance.now()-started);
+      };
+      const timeout = setTimeout(()=>{
+        viewer.off("message",onFrame);
+        reject(new Error("Benchmark delivery timeout at sequence " + seq));
+      },3000);
+      viewer.on("message",onFrame);
+      const started = performance.now();
+      source.send(bytes);
+    });
+  };
+  for (let i=0;i<12;++i) await measure(nextSequence++);
+  for (let run=1;run<=3;++run) {
+    const samples = [];
+    for (let i=0;i<90;++i) samples.push(await measure(nextSequence++));
+    samples.sort((a,b)=>a-b);
+    const percentile = q => samples[Math.ceil(samples.length*q)-1].toFixed(2);
+    console.log("WebRadar loopback run="+run+" players=20 delivered="+samples.length+
+      " p50_ms="+percentile(.50)+" p95_ms="+percentile(.95)+" p99_ms="+percentile(.99));
+  }
+  const afterIdle = [];
+  for (let i = 0; i < 48; ++i) {
+    await delay(37 + i % 13);
+    afterIdle.push(await measure(nextSequence++));
+  }
+  afterIdle.sort((a,b)=>a-b);
+  const idlePercentile = q => afterIdle[Math.ceil(afterIdle.length*q)-1].toFixed(2);
+  console.log("WebRadar after-idle players=20 delivered="+afterIdle.length+
+    " p50_ms="+idlePercentile(.50)+" p95_ms="+idlePercentile(.95)+" p99_ms="+idlePercentile(.99));
+  return nextSequence;
+}
+
 async function main() {
   const root = path.resolve(__dirname,"../../..");
   const assets = path.join(root,"src/Features/WebRadar/Assets");
-  const source = fs.readFileSync(path.join(root,"src/Features/WebRadar/Runtime/web_remote.cpp"),"utf8");
-  const dependencies = JSON.parse(source.match(/"dependencies":(\{[^}]+\})/)[1]);
+  const dependencies = JSON.parse(fs.readFileSync(path.join(assets,"remote/package.json"),"utf8")).dependencies;
   for (const [name,version] of Object.entries(dependencies))
     assert.equal(require(name+"/package.json").version,version,"Runtime dependency mismatch: "+name);
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(),"kevqdma-express5-"));
@@ -122,9 +168,11 @@ async function main() {
     const status=await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
     assert.equal(status.source_state,"live");
     assert.equal(status.rejected_packets,2);
+    let sequence = 301;
+    if (process.env.KEVQ_REMOTE_BENCHMARK === "1")
+      sequence = await benchmarkDelivery(source,viewer,frame,sequence);
     if (process.env.KEVQ_REMOTE_HEARTBEAT_SOAK === "1") {
       const soakDeadline = Date.now()+32000;
-      let sequence = 301;
       while (Date.now()<soakDeadline) {
         assert.equal(source.readyState,WebSocket.OPEN,"Publisher without pong was disconnected");
         source.send(JSON.stringify(frame(sequence++)));

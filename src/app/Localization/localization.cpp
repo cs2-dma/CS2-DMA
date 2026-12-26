@@ -24,6 +24,8 @@ namespace
     constexpr wchar_t kChineseResourceName[] = L"LOCALIZATION_ZH_CN_JSON";
 
     std::array<Catalog, 2> s_catalogs;
+    std::array<std::atomic<app::localization::CatalogState>, 2> s_catalogStates{
+        app::localization::CatalogState::Failed, app::localization::CatalogState::Failed};
     std::atomic<const Catalog*> s_activeCatalog{nullptr};
     std::once_flag s_initializeOnce;
 
@@ -97,12 +99,24 @@ void app::localization::Initialize() noexcept
                 s_catalogs[LanguageIndex(Language::SimplifiedChinese)] =
                     LoadCatalog(kChineseResourceName);
 
-                const Language language = LoadPersistedLanguage();
+                const bool englishAvailable = !s_catalogs[LanguageIndex(Language::English)].translations.empty();
+                for (size_t index = 0; index < s_catalogs.size(); ++index) {
+                    s_catalogStates[index].store(ResolveCatalogState(!s_catalogs[index].translations.empty(),
+                        index != LanguageIndex(Language::English) && englishAvailable), std::memory_order_release);
+                }
+
+                const Language requested = LoadPersistedLanguage();
+                const Language language = s_catalogs[LanguageIndex(requested)].translations.empty()
+                    ? Language::English : requested;
                 if (language == Language::SimplifiedChinese)
                     app::platform::EnsureConsoleCjkRendering();
                 s_activeCatalog.store(
                     &s_catalogs[LanguageIndex(language)],
                     std::memory_order_release);
+                if (!englishAvailable)
+                    app::diagnostics::WriteFallbackError("English localization unavailable; using built-in text for missing translations.");
+                if (requested != language)
+                    app::diagnostics::WriteFallbackError("Requested localization unavailable; using English text.");
             }
             catch (...) {
                 s_activeCatalog.store(
@@ -118,6 +132,12 @@ void app::localization::Initialize() noexcept
     }
 }
 
+app::localization::CatalogState app::localization::GetCatalogState(Language language) noexcept
+{
+    Initialize();
+    return s_catalogStates[LanguageIndex(language)].load(std::memory_order_acquire);
+}
+
 app::localization::Language app::localization::GetLanguage() noexcept
 {
     if (!s_activeCatalog.load(std::memory_order_acquire))
@@ -129,6 +149,8 @@ app::localization::Language app::localization::GetLanguage() noexcept
 void app::localization::SetLanguage(Language language, bool persist) noexcept
 {
     Initialize();
+    if (s_catalogs[LanguageIndex(language)].translations.empty())
+        language = Language::English;
     if (language == Language::SimplifiedChinese)
         app::platform::EnsureConsoleCjkRendering();
     s_activeCatalog.store(
@@ -141,15 +163,8 @@ void app::localization::SetLanguage(Language language, bool persist) noexcept
                     "Language preference could not be saved");
             }
         }
-        catch (const std::exception& error) {
-            app::diagnostics::WriteFallbackError(
-                "Language preference could not be saved",
-                error.what());
-        }
         catch (...) {
-            app::diagnostics::WriteFallbackError(
-                "Language preference could not be saved",
-                "unknown exception");
+            app::diagnostics::WriteFallbackError("Language preference could not be saved");
         }
     }
 }

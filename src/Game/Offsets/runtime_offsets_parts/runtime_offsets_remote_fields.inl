@@ -44,6 +44,7 @@
     };
 
     const std::vector<RemoteField> kOptionalRemoteFields = {
+        RemoteField{"cs2_dumper::schemas::client_dll::CPlayer_WeaponServices::m_iAmmo", "client_dll.hpp", &runtime_offsets::Values::CPlayer_WeaponServices_m_iAmmo},
         RemoteField{"cs2_dumper::schemas::client_dll::C_BasePlayerWeapon::m_pReserveAmmo", "client_dll.hpp", &runtime_offsets::Values::C_BasePlayerWeapon_m_pReserveAmmo},
         RemoteField{"cs2_dumper::schemas::client_dll::CBasePlayerWeaponVData::m_iMaxClip1", "client_dll.hpp", &runtime_offsets::Values::CBasePlayerWeaponVData_m_iMaxClip1},
         RemoteField{"cs2_dumper::schemas::client_dll::CBasePlayerWeaponVData::m_bReserveAmmoAsClips", "client_dll.hpp", &runtime_offsets::Values::CBasePlayerWeaponVData_m_bReserveAmmoAsClips},
@@ -125,6 +126,7 @@
         RemoteField{"cs2_dumper::schemas::client_dll::C_Inferno::m_nFireLifetime", "client_dll.hpp", &runtime_offsets::Values::C_Inferno_m_nFireLifetime},
         RemoteField{"cs2_dumper::schemas::client_dll::C_Inferno::m_fireCount", "client_dll.hpp", &runtime_offsets::Values::C_Inferno_m_fireCount},
         RemoteField{"cs2_dumper::schemas::client_dll::C_Inferno::m_firePositions", "client_dll.hpp", &runtime_offsets::Values::C_Inferno_m_firePositions},
+        RemoteField{"cs2_dumper::schemas::client_dll::C_Inferno::m_bFireIsBurning", "client_dll.hpp", &runtime_offsets::Values::C_Inferno_m_bFireIsBurning},
         RemoteField{"cs2_dumper::schemas::client_dll::C_Inferno::m_bInPostEffectTime", "client_dll.hpp", &runtime_offsets::Values::C_Inferno_m_bInPostEffectTime},
         RemoteField{"cs2_dumper::schemas::client_dll::C_SmokeGrenadeProjectile::m_nSmokeEffectTickBegin", "client_dll.hpp", &runtime_offsets::Values::C_SmokeGrenadeProjectile_m_nSmokeEffectTickBegin},
         RemoteField{"cs2_dumper::schemas::client_dll::C_SmokeGrenadeProjectile::m_vSmokeDetonationPos", "client_dll.hpp", &runtime_offsets::Values::C_SmokeGrenadeProjectile_m_vSmokeDetonationPos},

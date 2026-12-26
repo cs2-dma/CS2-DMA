@@ -4,7 +4,12 @@
 
 #include <string>
 #include <string_view>
+#include <algorithm>
+#include <charconv>
+#include <optional>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace app::localization
 {
@@ -29,10 +34,10 @@ namespace app::localization
         TranslationMap translations;
     };
 
-    inline std::string PrintfArgumentSignature(std::string_view format)
+    inline std::optional<std::string> PrintfArgumentSignature(std::string_view format)
     {
         constexpr std::string_view kFlags = "-+ #0'";
-        constexpr std::string_view kConversions = "diuoxXfFeEgGaAcspn";
+        constexpr std::string_view kConversions = "diuoxXfFeEgGaAcsp";
         std::string signature;
 
         for (size_t i = 0; i < format.size(); ++i) {
@@ -52,7 +57,7 @@ namespace app::localization
             }
             if (positionalCursor < format.size() &&
                 format[positionalCursor] == '$') {
-                cursor = positionalCursor + 1u;
+                return std::nullopt;
             }
 
             while (cursor < format.size() &&
@@ -109,7 +114,7 @@ namespace app::localization
 
             if (cursor >= format.size() ||
                 kConversions.find(format[cursor]) == std::string_view::npos) {
-                continue;
+                return std::nullopt;
             }
 
             signature.push_back('|');
@@ -121,29 +126,79 @@ namespace app::localization
         return signature;
     }
 
-    inline size_t FormatReplacementCount(std::string_view format)
+    inline bool IsFormatSpecSupported(std::string_view spec)
     {
-        size_t count = 0;
+        if (std::any_of(spec.begin(), spec.end(), [](unsigned char ch) { return ch < 32 || ch > 126; }))
+            return false;
+        size_t cursor = 0;
+        const auto align = [](char value) { return value == '<' || value == '>' || value == '^'; };
+        if (spec.size() >= 2 && align(spec[1])) cursor = 2;
+        else if (!spec.empty() && align(spec[0])) cursor = 1;
+        if (cursor < spec.size() && std::string_view("+- ").find(spec[cursor]) != std::string_view::npos) ++cursor;
+        if (cursor < spec.size() && spec[cursor] == '#') ++cursor;
+        if (cursor < spec.size() && spec[cursor] == '0') ++cursor;
+        while (cursor < spec.size() && spec[cursor] >= '0' && spec[cursor] <= '9') ++cursor;
+        if (cursor < spec.size() && spec[cursor] == '.') {
+            const size_t start = ++cursor;
+            while (cursor < spec.size() && spec[cursor] >= '0' && spec[cursor] <= '9') ++cursor;
+            if (cursor == start) return false;
+        }
+        if (cursor < spec.size() && spec[cursor] == 'L') ++cursor;
+        if (cursor < spec.size() && std::string_view("aAbBcdeEfFgGopsxX?").find(spec[cursor]) != std::string_view::npos) ++cursor;
+        return cursor == spec.size();
+    }
+
+    inline std::optional<std::vector<std::pair<unsigned, std::string>>> FormatArgumentSignature(std::string_view format)
+    {
+        std::vector<std::pair<unsigned, std::string>> arguments;
+        unsigned automaticIndex = 0;
+        bool automatic = false, explicitIndex = false;
         for (size_t i = 0; i < format.size(); ++i) {
-            if (format[i] != '{')
+            if (format[i] != '{' && format[i] != '}')
                 continue;
-            if (i + 1u < format.size() && format[i + 1u] == '{') {
+            if (i + 1u < format.size() && format[i + 1u] == format[i]) {
                 ++i;
                 continue;
             }
-            ++count;
+            if (format[i] == '}') return std::nullopt;
+            const size_t end = format.find('}', i + 1);
+            if (end == std::string_view::npos) return std::nullopt;
+            const auto body = format.substr(i + 1, end - i - 1);
+            if (body.find('{') != std::string_view::npos) return std::nullopt;
+            const size_t colon = body.find(':');
+            const auto indexText = body.substr(0, colon);
+            const auto spec = colon == std::string_view::npos ? std::string_view{} : body.substr(colon + 1);
+            if (!IsFormatSpecSupported(spec)) return std::nullopt;
+            unsigned index = 0;
+            if (indexText.empty()) {
+                automatic = true;
+                index = automaticIndex++;
+            } else {
+                explicitIndex = true;
+                if (indexText.size() > 1 && indexText.front() == '0') return std::nullopt;
+                const auto parsed = std::from_chars(indexText.data(), indexText.data() + indexText.size(), index);
+                if (parsed.ec != std::errc{} || parsed.ptr != indexText.data() + indexText.size()) return std::nullopt;
+            }
+            if ((automatic && explicitIndex) || index > 4096) return std::nullopt;
+            arguments.emplace_back(index, spec);
+            i = end;
         }
-        return count;
+        std::sort(arguments.begin(), arguments.end());
+        return arguments;
     }
 
     inline bool HasCompatibleFormatArguments(
         std::string_view source,
         std::string_view translation)
     {
-        return PrintfArgumentSignature(source) ==
-                   PrintfArgumentSignature(translation) &&
-               FormatReplacementCount(source) ==
-                   FormatReplacementCount(translation);
+        if (source.find('\0') != std::string_view::npos || translation.find('\0') != std::string_view::npos)
+            return false;
+        const auto sourcePrintf = PrintfArgumentSignature(source);
+        const auto translatedPrintf = PrintfArgumentSignature(translation);
+        const auto sourceFormat = FormatArgumentSignature(source);
+        const auto translatedFormat = FormatArgumentSignature(translation);
+        return sourcePrintf && translatedPrintf && sourceFormat && translatedFormat &&
+            *sourcePrintf == *translatedPrintf && *sourceFormat == *translatedFormat;
     }
 
     inline const char* FindTranslation(
@@ -168,13 +223,26 @@ namespace app::localization
 
     inline bool ParseCatalogJson(std::string_view jsonText, Catalog* output) noexcept
     {
-        if (!output || jsonText.empty())
+        if (!output || jsonText.empty() || jsonText.size() > 2u * 1024u * 1024u)
             return false;
 
         try {
-            const nlohmann::json root =
-                nlohmann::json::parse(jsonText.begin(), jsonText.end(), nullptr, false);
-            if (root.is_discarded() || !root.is_object())
+            bool valid = true;
+            std::vector<std::unordered_set<std::string>> objectKeys;
+            const auto callback = [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json& parsed) {
+                using Event = nlohmann::json::parse_event_t;
+                if (depth > 8) valid = false;
+                if (event == Event::object_start) objectKeys.emplace_back();
+                if (event == Event::key) {
+                    const auto& key = parsed.get_ref<const std::string&>();
+                    if (objectKeys.empty() || !objectKeys.back().insert(key).second || key.find('\0') != std::string::npos)
+                        valid = false;
+                }
+                if (event == Event::object_end && !objectKeys.empty()) objectKeys.pop_back();
+                return valid;
+            };
+            const nlohmann::json root = nlohmann::json::parse(jsonText.begin(), jsonText.end(), callback, false);
+            if (!valid || root.is_discarded() || !root.is_object())
                 return false;
 
             const auto translationsIt = root.find("translations");

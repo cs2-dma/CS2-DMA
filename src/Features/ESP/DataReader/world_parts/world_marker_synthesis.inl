@@ -12,20 +12,28 @@
         uintptr_t emittingWorldEntity = 0;
         int emittingWorldSlot = 0;
         uint64_t emittingWorldSampleUs = 0;
+        std::array<std::bitset<kMaxTrackedWorldEntities + 1>,
+            static_cast<size_t>(WorldMarkerType::DecoyProjectile) + 1> emittedWorldMarkers{};
         auto pushWorldMarker = [&](WorldMarkerType type, const Vector3& pos, uint16_t weaponId, float lifeHint, uint64_t expiresAtUs) {
             if (!IsFiniteVec(pos))
                 return;
             if (std::fabs(pos.x) < 1.0f && std::fabs(pos.y) < 1.0f && std::fabs(pos.z) < 1.0f)
                 return;
-            if (scannedMarkerCount >= static_cast<int>(std::size(scannedMarkers)))
+            if (scannedMarkerCount >= static_cast<int>(std::size(scannedMarkers))) {
+                ++worldMarkerCapacityDrops;
                 return;
+            }
             if (type == WorldMarkerType::DroppedWeapon && weaponId == kWeaponC4Id) {
-                if (scannedDroppedBombCount >= esp::data::kMaxDroppedBombMarkers)
+                if (scannedDroppedBombCount >= esp::data::kMaxDroppedBombMarkers) {
+                    ++worldMarkerCapacityDrops;
                     return;
+                }
                 ++scannedDroppedBombCount;
             } else if (type == WorldMarkerType::DroppedWeapon) {
-                if (scannedDroppedWeaponCount >= esp::data::kMaxDroppedWeaponMarkers)
+                if (scannedDroppedWeaponCount >= esp::data::kMaxDroppedWeaponMarkers) {
+                    ++worldMarkerCapacityDrops;
                     return;
+                }
                 ++scannedDroppedWeaponCount;
             } else {
                 const bool isProjectile =
@@ -33,12 +41,16 @@
                     type == WorldMarkerType::MolotovProjectile ||
                     type == WorldMarkerType::DecoyProjectile;
                 if (isProjectile) {
-                    if (scannedProjectileCount >= esp::data::kMaxProjectileMarkers)
+                    if (scannedProjectileCount >= esp::data::kMaxProjectileMarkers) {
+                        ++worldMarkerCapacityDrops;
                         return;
+                    }
                     ++scannedProjectileCount;
                 } else {
-                    if (scannedUtilityEffectCount >= esp::data::kMaxUtilityEffectMarkers)
+                    if (scannedUtilityEffectCount >= esp::data::kMaxUtilityEffectMarkers) {
+                        ++worldMarkerCapacityDrops;
                         return;
+                    }
                     ++scannedUtilityEffectCount;
                 }
             }
@@ -52,15 +64,18 @@
             m.sourceEntity = emittingWorldEntity;
             m.sourceSlot = static_cast<uint16_t>(emittingWorldSlot);
             m.sourceSampleUs = emittingWorldSampleUs;
+            emittedWorldMarkers[static_cast<size_t>(type)].set(static_cast<size_t>(emittingWorldSlot));
         };
 
         // World domains run at independent cadences. Preserve markers owned by
         // domains that were not refreshed by this scan; otherwise a bomb-only
         // rescue pass can erase a valid smoke/inferno marker between utility
         // passes.
-        for (int markerIndex = 0; markerIndex < s_worldMarkerCount && markerIndex < 256; ++markerIndex) {
+        auto retainWorldMarkers = [&] {
+        for (int markerIndex = 0; markerIndex < s_worldMarkerCount && markerIndex < std::ssize(s_worldMarkers); ++markerIndex) {
             const WorldMarker& marker = s_worldMarkers[markerIndex];
-            if (!marker.valid || (marker.expiresUs > 0 && marker.expiresUs <= nowUs))
+            if (!esp::data::IsWorldMarkerLifetimeValid(
+                    marker.valid, marker.sourceSampleUs, marker.expiresUs, nowUs))
                 continue;
 
             esp::data::WorldMarkerDomain markerDomain =
@@ -73,31 +88,54 @@
             const int sourceSlot = static_cast<int>(marker.sourceSlot);
             const bool validSourceSlot = sourceSlot >= esp::data::kFirstWorldEntitySlot &&
                 sourceSlot <= kMaxTrackedWorldEntities;
+            if (!validSourceSlot || emittedWorldMarkers[static_cast<size_t>(marker.type)].test(sourceSlot))
+                continue;
             const bool sourceReplaced = validSourceSlot &&
                 s_worldCandidateMask[sourceSlot] != 0 &&
                 worldEntityReadComplete[sourceSlot] != 0 &&
                 worldEntities[sourceSlot] != marker.sourceEntity;
             if (sourceReplaced)
                 continue;
-            const bool processedThisScan = validSourceSlot && worldProcessMask.test(sourceSlot);
+            const bool slotSampled = s_worldCandidateMask[sourceSlot] != 0 &&
+                worldEntityReadComplete[sourceSlot] != 0;
+            if (markerDomain == esp::data::WorldMarkerDomain::DroppedItem) {
+                if (!wantsDroppedItemMarkers || marker.weaponId >= espItemEnabledMaskSnapshot.size() ||
+                    !espItemEnabledMaskSnapshot.test(marker.weaponId))
+                    continue;
+                if (slotSampled && (worldSceneNodeChanged[sourceSlot] != 0u ||
+                    esp::data::ResolveWorldOwnerEvidence(ofs.C_BaseEntity_m_hOwnerEntity > 0,
+                        worldOwnerReadBytes[sourceSlot] == sizeof(uint32_t), worldOwnerHandles[sourceSlot]) ==
+                        esp::data::WorldOwnerEvidence::Held ||
+                    (worldBasicDetailsComplete[sourceSlot] != 0u &&
+                     worldClassKinds[sourceSlot] != static_cast<uint8_t>(esp::data::WorldEntityClass::Unknown) &&
+                     (!esp::data::IsDroppedWorldItem(worldItemDefs[sourceSlot],
+                        static_cast<esp::data::WorldEntityClass>(worldClassKinds[sourceSlot])) ||
+                      worldItemDefs[sourceSlot] != marker.weaponId))))
+                    continue;
+            }
             const bool ownerEvidenceAvailable = markerDomain == esp::data::WorldMarkerDomain::ActiveUtility ||
-                (validSourceSlot && esp::data::IsWorldOwnerEvidenceFresh(
+                esp::data::IsWorldOwnerEvidenceFresh(
                     static_cast<esp::data::WorldOwnerEvidence>(s_cachedWorldOwnerEvidence[sourceSlot]),
-                    s_cachedWorldOwnerSampleUs[sourceSlot], nowUs));
-            const bool currentDetailsComplete = validSourceSlot &&
-                worldBasicDetailsComplete[sourceSlot] != 0 && ownerEvidenceAvailable;
-            const bool retainIncompleteSlot = validSourceSlot &&
+                    s_cachedWorldOwnerSampleUs[sourceSlot], nowUs);
+            const bool currentDetailsComplete = worldBasicDetailsComplete[sourceSlot] != 0 && ownerEvidenceAvailable &&
+                (markerDomain != esp::data::WorldMarkerDomain::DroppedItem ||
+                    (worldPositionReadBytes[sourceSlot] == sizeof(Vector3) && isValidWorldPos(worldPositions[sourceSlot])));
+            const bool preserveByDomain = esp::data::ShouldPreserveWorldMarker(
+                markerDomain,
+                worldDomainBombRescueDue,
+                worldDomainDroppedItemsDue,
+                worldDomainActiveUtilityDue);
+            const bool retainIncompleteSlot = !preserveByDomain &&
                 esp::data::ShouldHoldWorldMarkerOnReadGap(
                     marker.sourceEntity, s_worldCandidateMask[sourceSlot] != 0,
                     worldEntityReadComplete[sourceSlot] != 0,
                     worldEntities[sourceSlot], currentDetailsComplete,
                     marker.sourceSampleUs, nowUs);
-            if (retainIncompleteSlot || (!processedThisScan && esp::data::ShouldPreserveWorldMarker(
-                    markerDomain,
-                    worldDomainBombRescueDue,
-                    worldDomainDroppedItemsDue,
-                    worldDomainActiveUtilityDue))) {
+            if (preserveByDomain || retainIncompleteSlot) {
                 const int before = scannedMarkerCount;
+                emittingWorldEntity = marker.sourceEntity;
+                emittingWorldSlot = sourceSlot;
+                emittingWorldSampleUs = marker.sourceSampleUs;
                 pushWorldMarker(
                     marker.type,
                     marker.position,
@@ -111,6 +149,7 @@
                 }
             }
         }
+        };
 
         if (s_worldWarmupScans < 2u)
             ++s_worldWarmupScans;
@@ -144,6 +183,8 @@
                                uint16_t weaponId,
                                const Vector3& pos,
                                float lifeHint) {
+            if (terminal)
+                emittedWorldMarkers[static_cast<size_t>(type)].set(static_cast<size_t>(emittingWorldSlot));
             const uint64_t expiresAt = esp::data::UpdateUtilityMarkerDeadline(
                 signal, terminal, remainingSec, nowUs, fallbackDurationUs, deadlineUs, timerSource);
             latched = expiresAt > nowUs;

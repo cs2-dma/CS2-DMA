@@ -137,12 +137,11 @@ static bool TryRecoverDma()
         if (!clientBase || !engine2Base)
             return {0, 0};
 
-        uint16_t clientMz = 0;
-        uint16_t engineMz = 0;
-        if (!mem.Read(clientBase, &clientMz, sizeof(clientMz)) ||
-            clientMz != 0x5A4D ||
-            !mem.Read(engine2Base, &engineMz, sizeof(engineMz)) ||
-            engineMz != 0x5A4D) {
+        bool clientPeOk = false;
+        bool enginePeOk = false;
+        if (!mem.IsModuleReadable("client.dll", clientBase, &clientPeOk) ||
+            !mem.IsModuleReadable("engine2.dll", engine2Base, &enginePeOk) ||
+            (!clientPeOk && !enginePeOk)) {
             return {0, 0};
         }
         return {clientBase, engine2Base};
@@ -169,6 +168,17 @@ static bool TryRecoverDma()
                     .reason = "runtime_and_local_validation_failed"
                 });
             }
+            return false;
+        }
+        const auto& offsets = runtime_offsets::Get();
+        if (!esp::recovery::ReadRecoveryEngineState(
+                [](uintptr_t address, void* destination, size_t size) {
+                    return mem.Read(address, destination, size);
+                }, engine2Base, offsets.dwNetworkGameClient,
+                offsets.dwNetworkGameClient_signOnState,
+                offsets.dwNetworkGameClient_maxClients,
+                offsets.dwNetworkGameClient_isBackgroundMap)) {
+            RecordDmaEvent({.action = "recovery_unverified", .reason = "engine_state_unreadable"});
             return false;
         }
         if (!offsetReport.cached) {
@@ -236,7 +246,8 @@ static bool TryRecoverDma()
     uintptr_t clientBase = 0;
     uintptr_t engine2Base = 0;
     const uint32_t trackedPid = GetAttachedCs2ProcessId();
-    DWORD observedPid = mem.GetPidFromName("cs2.exe");
+    bool processObservationValid = false;
+    DWORD observedPid = mem.GetPidFromName("cs2.exe", false, &processObservationValid);
 
     // Escalate progressively. Most transient failures recover from the current
     // catalog or a cheap TLB/FAST refresh and should never trigger a heavy
@@ -245,20 +256,20 @@ static bool TryRecoverDma()
     if (trackedPid != 0 &&
         observedPid == trackedPid &&
         clientBase &&
-        engine2Base) {
-        return commitResolvedModules(clientBase, engine2Base);
+        engine2Base && commitResolvedModules(clientBase, engine2Base)) {
+        return true;
     }
 
     if (mem.vHandle) {
         VMMDLL_ConfigSet(mem.vHandle, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1);
         VMMDLL_ConfigSet(mem.vHandle, VMMDLL_OPT_REFRESH_FREQ_FAST, 1);
         std::tie(clientBase, engine2Base) = resolveReadableModules();
-        observedPid = mem.GetPidFromName("cs2.exe");
+        observedPid = mem.GetPidFromName("cs2.exe", false, &processObservationValid);
         if (trackedPid != 0 &&
             observedPid == trackedPid &&
             clientBase &&
-            engine2Base) {
-            return commitResolvedModules(clientBase, engine2Base);
+            engine2Base && commitResolvedModules(clientBase, engine2Base)) {
+            return true;
         }
     }
 
@@ -278,10 +289,11 @@ static bool TryRecoverDma()
             }
             return false;
         }
-        s_lastCatalogFailureCounted = {};
         std::tie(clientBase, engine2Base) = resolveReadableModules();
-        observedPid = mem.GetPidFromName("cs2.exe");
-        if (trackedPid == 0 && observedPid == 0) {
+        observedPid = mem.GetPidFromName("cs2.exe", true, &processObservationValid);
+        if (processObservationValid)
+            s_lastCatalogFailureCounted = {};
+        if (processObservationValid && trackedPid == 0 && observedPid == 0) {
             ++s_processDiscoveryMisses;
             if (s_processDiscoveryMisses >= kFullCatalogRefreshMisses) {
                 s_processDiscoveryMisses = 0;
@@ -289,7 +301,7 @@ static bool TryRecoverDma()
                     mem.vHandle,
                     VMMDLL_OPT_REFRESH_ALL,
                     1);
-                observedPid = mem.GetPidFromName("cs2.exe");
+                observedPid = mem.GetPidFromName("cs2.exe", true, &processObservationValid);
             }
         } else {
             s_processDiscoveryMisses = 0;
@@ -300,13 +312,25 @@ static bool TryRecoverDma()
         s_processTracker,
         trackedPid,
         observedPid,
-        TickNowUs());
+        TickNowUs(),
+        esp::recovery::kProcessIdentityConfirmationSamples,
+        esp::recovery::kProcessIdentityConfirmationAgeUs,
+        processObservationValid);
+
+    if (!processObservationValid) {
+        if (catalogRefreshDue && (s_lastCatalogFailureCounted == Clock::time_point{} ||
+            now - s_lastCatalogFailureCounted >= kAttachRetryInterval)) {
+            s_lastCatalogFailureCounted = now;
+            registerRecoveryFailure("process_catalog_unreadable");
+        }
+        return false;
+    }
 
     if (identityDecision ==
             esp::recovery::ProcessIdentityDecision::Stable &&
         clientBase &&
-        engine2Base) {
-        return commitResolvedModules(clientBase, engine2Base);
+        engine2Base && commitResolvedModules(clientBase, engine2Base)) {
+        return true;
     }
 
     if (identityDecision ==
@@ -389,7 +413,10 @@ static bool TryRecoverDma()
     s_pendingModuleSince = now;
     std::tie(clientBase, engine2Base) = resolveReadableModules();
     if (clientBase && engine2Base) {
-        return commitResolvedModules(clientBase, engine2Base);
+        if (commitResolvedModules(clientBase, engine2Base))
+            return true;
+        registerRecoveryFailure("attached_context_unreadable");
+        return false;
     }
 
     if (previousClientBase != 0 || previousEngine2Base != 0)

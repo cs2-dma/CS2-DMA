@@ -1,4 +1,5 @@
-    const bool weaponC4OwnerValid = (weaponC4OwnerHandle != 0u && weaponC4OwnerHandle != 0xFFFFFFFFu);
+    const bool weaponC4OwnerValid = weaponC4MetadataFresh &&
+        (weaponC4OwnerHandle != 0u && weaponC4OwnerHandle != 0xFFFFFFFFu);
     if (weaponC4OwnerValid)
         weaponC4OwnerPlayerIndex = findPlayerIndexByEntityHandle(weaponC4OwnerHandle);
     if (weaponC4OwnerPlayerIndex >= 0 && !weaponC4DetachedCurrent) {
@@ -29,6 +30,7 @@
     constexpr uint64_t kBombOwnerAttachGraceUs = esp::data::kBombOwnerAttachGraceUs;
     const bool weaponC4OwnerFreshInventoryBomb =
         freshInventoryC4CarrierEvidence &&
+        s_freshInventoryC4Entity == weaponC4Entity &&
         weaponC4OwnerPlayerIndex >= 0 &&
         weaponC4OwnerPlayerIndex == s_freshInventoryC4CarrierSlot;
     if (weaponC4OwnerPlayerIndex >= 0) {
@@ -40,9 +42,9 @@
             std::isfinite(positions[weaponC4OwnerPlayerIndex].z);
         if (weaponC4OwnerAlive) {
             weaponC4OwnerSelectedC4 =
-                (activeWeapons[weaponC4OwnerPlayerIndex] != 0 && activeWeapons[weaponC4OwnerPlayerIndex] == weaponC4Entity) ||
-            (weaponIds[weaponC4OwnerPlayerIndex] == kWeaponC4Id);
-            weaponC4OwnerSlowInventoryBomb = inventoryHasBombBySlot[weaponC4OwnerPlayerIndex];
+                activeC4CarryBySlot[weaponC4OwnerPlayerIndex] &&
+                activeWeapons[weaponC4OwnerPlayerIndex] == weaponC4Entity;
+            weaponC4OwnerSlowInventoryBomb = weaponC4OwnerFreshInventoryBomb;
             weaponC4OwnerCarrySticky =
                 weaponC4OwnerPlayerIndex == s_cachedBombCarryOwnerSlot &&
                 s_cachedBombCarryOwnerUs > 0 &&
@@ -145,7 +147,7 @@
             bombDroppedByRules,
             weaponC4OwnerAlive,
             weaponC4OwnerSelectedC4,
-            freshInventoryC4CarrierEvidence,
+            freshInventoryC4CarrierEvidence && s_freshInventoryC4Entity == weaponC4Entity,
             weaponC4RecentOwnerAttach,
             weaponC4OwnerAttachedByHandle)) {
         weaponC4DetachedCurrent = false;
@@ -172,6 +174,7 @@
         s_freshInventoryC4CarrierSlot = -1;
         s_freshInventoryC4Entity = 0;
         s_freshInventoryC4CarrierUs = 0;
+        s_inventoryC4Sample = {};
         for (int resolvedIdx = 0;
              resolvedIdx < playerResolvedSlotCount;
              ++resolvedIdx) {
@@ -223,9 +226,8 @@
         }
         return
             bombCarrierBySlot[idx] ||
-            inventoryHasBombBySlot[idx] ||
-            weaponIds[idx] == kWeaponC4Id ||
-            idx == weaponC4OwnerPlayerIndex ||
+            activeC4CarryBySlot[idx] ||
+            (weaponC4OwnerValid && idx == weaponC4OwnerPlayerIndex) ||
             (idx == s_cachedBombCarryOwnerSlot &&
              s_cachedBombCarryOwnerUs > 0 &&
              (nowUs - s_cachedBombCarryOwnerUs) <= kBombOwnerCarryStickyUs) ||

@@ -297,7 +297,7 @@ namespace esp::render
             uint64_t dropGeneration, uintptr_t positionEntity) noexcept
         {
             constexpr uint64_t maxGapUs = 100000;
-            if (!dropped || !currentSource || dropGeneration == 0 || positionEntity == 0 ||
+            if (!dropped || dropGeneration == 0 || positionEntity == 0 ||
                 !std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
                 !IsFreshTimestamp(positionUs, nowUs, maxGapUs)) {
                 Reset();
@@ -305,7 +305,20 @@ namespace esp::render
             }
             const bool contextChanged = !initialized || scene != sceneSerial ||
                 generation != dropGeneration || entity != positionEntity ||
-                positionUs < sampleUs || nowUs < lastFrameUs || nowUs - lastFrameUs > maxGapUs;
+                nowUs < lastFrameUs || nowUs - lastFrameUs > maxGapUs;
+            if (!contextChanged && positionUs < sampleUs && IsFreshTimestamp(sampleUs, nowUs, maxGapUs)) {
+                lastFrameUs = nowUs;
+                return Blend(nowUs);
+            }
+            if (!currentSource) {
+                if (contextChanged || positionUs != sampleUs ||
+                    position.x != target.x || position.y != target.y || position.z != target.z) {
+                    Reset();
+                    return position;
+                }
+                lastFrameUs = nowUs;
+                return Blend(nowUs);
+            }
             bool discontinuous = contextChanged;
             if (!contextChanged && positionUs > sampleUs) {
                 const uint64_t interval = positionUs - sampleUs;

@@ -4,13 +4,13 @@
         auto tickInterval = std::chrono::microseconds(1000000 / CAMERA_WORKER_HZ);
         auto nextTick = Clock::now() - (tickInterval / 2);
         auto previousCycleStart = Clock::time_point::min();
-        auto recentPeakWindowStart = nextTick;
-        std::array<uint64_t, esp::worker::kCycleLatencyUpperBoundsUs.size()>
-            cycleLatencyBuckets = {};
-        uint64_t cycleLatencySamples = 0;
-        s_cameraWorkerRecentWindowStartUs.store(
-            TickNowUs(),
-            std::memory_order_relaxed);
+        auto rollingStats = std::make_unique<esp::worker::RollingCycleStats>();
+        const uint64_t initialCameraStatsUs = TickNowUs();
+        rollingStats->Reset(initialCameraStatsUs);
+        uint64_t lastCameraStatsPublishUs = 0;
+        uint64_t displayTotalUs = 0;
+        uint64_t displaySamples = 0;
+        PublishCameraMetrics({});
         uint32_t consecutiveViewMisses = 0;
         uint32_t consecutiveLocalPosMisses = 0;
         uint64_t lastSuccessfulViewReadUs = 0;
@@ -76,28 +76,31 @@
                     s_dmaRecovering.load(std::memory_order_relaxed));
                 const int targetHz = readCamera ? CAMERA_WORKER_HZ : esp::worker::kCameraIdlePollHz;
                 const auto selectedInterval = std::chrono::microseconds(1000000 / targetHz);
-                if (selectedInterval != tickInterval) {
+                const bool rateChanged = selectedInterval != tickInterval;
+                if (rateChanged) {
                     tickInterval = selectedInterval;
                     previousCycleStart = Clock::time_point::min();
                     nextTick = cycleStart;
                 }
                 s_cameraWorkerTargetHz.store(targetHz, std::memory_order_relaxed);
                 s_cameraReadsEnabled.store(readCamera, std::memory_order_relaxed);
-                if (previousCycleStart != Clock::time_point::min() &&
+                const bool cameraSkippedDeadline = previousCycleStart != Clock::time_point::min() &&
                     esp::worker::IsWorkerScheduleSkipped(
                         previousCycleStart,
                         cycleStart,
-                        tickInterval)) {
-                    s_cameraWorkerDeadlineMissCount.fetch_add(
-                        1,
-                        std::memory_order_relaxed);
-                }
+                        tickInterval);
                 previousCycleStart = cycleStart;
                 const auto& ofs = runtime_offsets::Get();
                 const uintptr_t clientBase = g::clientBase;
                 const uint64_t nowUs = TickNowUs();
                 const uint64_t sampleSceneSerial =
                     s_sceneResetSerial.load(std::memory_order_relaxed);
+                if (rateChanged || cachedSceneSerial != sampleSceneSerial) {
+                    rollingStats->Reset(nowUs);
+                    lastCameraStatsPublishUs = 0;
+                    displayTotalUs = displaySamples = 0;
+                    s_cameraDisplayAvgUs.store(0, std::memory_order_relaxed);
+                }
                 if (cachedSceneSerial != sampleSceneSerial) {
                     idleSnapshotCleared = false;
                     cachedSceneSerial = sampleSceneSerial;
@@ -123,6 +126,7 @@
                     SetSubsystemUnknown(RuntimeSubsystem::CameraView);
                     ResetCameraSnapshot();
                 } else if (readCamera && clientBase) {
+                    dma::ReadPriority::Foreground cameraTickForeground(mem.READ_PRIORITY);
                     idleSnapshotCleared = false;
                     if (cameraHandleInvalidatedByRecovery) {
                         if (cameraHandle)
@@ -216,7 +220,7 @@
                             recreateCameraHandle();
                     }
 
-                    if (primaryScatterOk) {
+                    {
                         gotMatrix =
                             (ofs.dwViewMatrix > 0) &&
                             liveViewMatrixBytesRead == sizeof(liveViewMatrix) &&
@@ -263,16 +267,15 @@
                             &rawLiveSceneNode,
                             sizeof(uintptr_t),
                             &liveSceneNodeBytesRead);
-                        if (mem.ExecuteReadScatter(cameraHandle)) {
-                            const uintptr_t sanitized = sanitizeCameraPointer(rawLiveSceneNode);
-                            sceneNodeReadComplete =
-                                app::memory_address::IsCompleteGamePointerSample(
-                                    rawLiveSceneNode, liveSceneNodeBytesRead);
-                            if (sceneNodeReadComplete)
-                                liveLocalSceneNode = sanitized;
-                        } else {
+                        const bool sceneNodeBatchOk = mem.ExecuteReadScatter(cameraHandle);
+                        const uintptr_t sanitized = sanitizeCameraPointer(rawLiveSceneNode);
+                        sceneNodeReadComplete =
+                            app::memory_address::IsCompleteGamePointerSample(
+                                rawLiveSceneNode, liveSceneNodeBytesRead);
+                        if (sceneNodeReadComplete)
+                            liveLocalSceneNode = sanitized;
+                        if (!sceneNodeBatchOk)
                             recreateCameraHandle();
-                        }
                     }
 
                     if (!gotLocalPos &&
@@ -286,12 +289,11 @@
                             &liveLocalPos,
                             sizeof(Vector3),
                             &livePositionBytesRead);
-                        if (mem.ExecuteReadScatter(cameraHandle)) {
-                            gotLocalPos = livePositionBytesRead == sizeof(liveLocalPos) &&
-                                isValidLivePos(liveLocalPos);
-                        } else {
+                        const bool positionBatchOk = mem.ExecuteReadScatter(cameraHandle);
+                        gotLocalPos = livePositionBytesRead == sizeof(liveLocalPos) &&
+                            isValidLivePos(liveLocalPos);
+                        if (!positionBatchOk)
                             recreateCameraHandle();
-                        }
                     }
 
                     if (localPawnReadComplete && liveLocalPawn != cachedLocalPawn) {
@@ -450,6 +452,7 @@
                 }
 
                 const auto cycleEnd = Clock::now();
+                const uint64_t cycleEndUs = TickNowUs();
                 const uint64_t cycleUs = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(cycleEnd - cycleStart).count());
                 s_cameraWorkerCycleUs.store(cycleUs, std::memory_order_relaxed);
@@ -457,47 +460,21 @@
                 while (cycleUs > prevMax &&
                        !s_cameraWorkerMaxCycleUs.compare_exchange_weak(prevMax, cycleUs, std::memory_order_relaxed))
                     ;
-                const bool resetRecentWindow =
-                    cycleEnd - recentPeakWindowStart >=
-                    std::chrono::microseconds(esp::worker::kWorkerRecentPeakWindowUs);
-                if (resetRecentWindow) {
-                    recentPeakWindowStart = cycleEnd;
-                    cycleLatencyBuckets.fill(0);
-                    cycleLatencySamples = 0;
-                    s_cameraWorkerRecentWindowStartUs.store(
-                        nowUs,
-                        std::memory_order_relaxed);
-                    s_cameraWorkerRecentMaxCycleUs.store(cycleUs, std::memory_order_relaxed);
-                    s_cameraWorkerDeadlineMissCount.store(0, std::memory_order_relaxed);
-                    s_cameraWorkerCycleSampleCount.store(0, std::memory_order_relaxed);
-                    s_cameraWorkerCycleOverBudgetCount.store(0, std::memory_order_relaxed);
-                    s_cameraWorkerCycleOver5msCount.store(0, std::memory_order_relaxed);
-                    s_cameraWorkerCycleOver16msCount.store(0, std::memory_order_relaxed);
-                } else {
-                    UpdatePeak(s_cameraWorkerRecentMaxCycleUs, cycleUs);
-                }
-                s_cameraWorkerCycleSampleCount.fetch_add(1, std::memory_order_relaxed);
-                if (cycleUs > (1000000u / CAMERA_WORKER_HZ))
-                    s_cameraWorkerCycleOverBudgetCount.fetch_add(1, std::memory_order_relaxed);
-                if (cycleUs > 5000u)
-                    s_cameraWorkerCycleOver5msCount.fetch_add(1, std::memory_order_relaxed);
-                if (cycleUs > 16667u)
-                    s_cameraWorkerCycleOver16msCount.fetch_add(1, std::memory_order_relaxed);
-                ++cycleLatencyBuckets[esp::worker::LatencyBucketIndex(cycleUs)];
-                ++cycleLatencySamples;
-                if (cycleLatencySamples == 1u || (cycleLatencySamples % 64u) == 0u) {
-                    s_cameraWorkerCycleP50Us.store(
-                        esp::worker::LatencyPercentileUpperBound(
-                            cycleLatencyBuckets, cycleLatencySamples, 50u),
-                        std::memory_order_relaxed);
-                    s_cameraWorkerCycleP95Us.store(
-                        esp::worker::LatencyPercentileUpperBound(
-                            cycleLatencyBuckets, cycleLatencySamples, 95u),
-                        std::memory_order_relaxed);
-                    s_cameraWorkerCycleP99Us.store(
-                        esp::worker::LatencyPercentileUpperBound(
-                            cycleLatencyBuckets, cycleLatencySamples, 99u),
-                        std::memory_order_relaxed);
+                const uint64_t cameraBudgetUs = targetHz > 0
+                    ? (1000000u / static_cast<uint64_t>(targetHz))
+                    : (1000000u / CAMERA_WORKER_HZ);
+                rollingStats->Record(cycleEndUs, cycleUs, cameraBudgetUs, cameraSkippedDeadline);
+                displayTotalUs += cycleUs;
+                ++displaySamples;
+                const bool cameraPublishDue = lastCameraStatsPublishUs == 0 ||
+                    cycleEndUs < lastCameraStatsPublishUs ||
+                    (cycleEndUs - lastCameraStatsPublishUs) >= esp::worker::kSlowCycleSnapshotIntervalUs;
+                if (cameraPublishDue) {
+                    s_cameraDisplayAvgUs.store(displayTotalUs / displaySamples, std::memory_order_relaxed);
+                    displayTotalUs = displaySamples = 0;
+                    lastCameraStatsPublishUs = cycleEndUs;
+                    const auto summary = rollingStats->Summarize(cycleEndUs, true, false);
+                    PublishCameraMetrics(summary);
                 }
 
                 if (esp::worker::ShouldLogWorkerStall(cycleUs, lastCameraStallLogUs, nowUs)) {

@@ -11,8 +11,11 @@
     <Link><SubSystem>Console</SubSystem><AdditionalDependencies>ws2_32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ResourceCompile Include="webmenu_test.rc" />
     <ClCompile Include="webradar_runtime_tests.cpp" />
+    <ClCompile Include="..\..\..\src\Features\WebRadar\Runtime\web_menu.cpp" />
     <ClCompile Include="..\..\..\src\Features\WebRadar\Runtime\webradar.cpp" />
+    <ClCompile Include="..\..\..\src\Features\WebRadar\Runtime\diagnostics_endpoint.cpp" />
     <ClCompile Include="..\..\..\src\Features\WebRadar\Runtime\runtime_utils.cpp" />
     <ClCompile Include="..\..\..\src\Features\WebRadar\Runtime\embedded_assets.cpp" />
     <ClCompile Include="..\..\..\src\Features\Radar\map_registry.cpp" />

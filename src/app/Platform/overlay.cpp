@@ -6,8 +6,12 @@
 #include "app/Localization/localization.h"
 #include "app/Input/input_device.h"
 #include "app/Platform/win_handle.h"
+#include "app/Platform/font_files.h"
+#include <optional>
+#include "app/Platform/window_wait.h"
 #include "app/Platform/graphics_recovery.h"
 #include "Features/ESP/esp.h"
+#include "Features/ESP/Worker/hdr_histogram.h"
 #include "Features/ESP/Render/weapon_icon_atlas.h"
 #include "Features/ESP/Render/bar_labels.h"
 #include "Features/Target/target.h"
@@ -53,20 +57,21 @@ static ComPtr<ID3D11DeviceContext> s_context;
 static ComPtr<IDXGISwapChain1>    s_swapChain;
 static ComPtr<IDXGISwapChain2>    s_swapChain2;
 static ComPtr<ID3D11RenderTargetView> s_rtv;
+static SIZE s_backBufferSize{};
 static bool                    s_tearingSupported = false;
 static bool                    s_waitableSwapChainEnabled = false;
-static bool                    s_overlayVisible = true;
+static std::atomic_bool s_overlayVisible{true};
 static bool                    s_windowClassRegistered = false;
 static bool                    s_imguiContextCreated = false;
+static std::optional<app::platform::FontFiles> s_fontFiles;
 static bool                    s_imguiWin32Initialized = false;
 static bool                    s_imguiDx11Initialized = false;
 static app::platform::UniqueWinHandle s_frameLatencyWaitableObject;
-static std::atomic<uint64_t>   s_overlayFrameUs = 0;
-static std::atomic<uint64_t>   s_overlayMaxFrameUs = 0;
-static std::atomic<uint64_t>   s_overlaySyncUs = 0;
-static std::atomic<uint64_t>   s_overlayDrawUs = 0;
-static std::atomic<uint64_t>   s_overlayPresentUs = 0;
-static std::atomic<uint64_t>   s_overlayPacingWaitUs = 0;
+static std::mutex s_overlayHistoryMutex;
+static overlay::FrameHistory s_overlayHistory;
+static ui::metrics::MenuHistory s_menuHistory;
+static esp::telemetry::RollingLatencyWindow<5u, 16u> s_overlayFrameWindow;
+static esp::telemetry::RollingLatencyWindow<5u, 16u> s_overlayDrawWindow;
 static std::atomic<uint64_t>   s_graphicsRecoveries = 0;
 static std::atomic<int32_t>    s_graphicsLastError = 0;
 static app::platform::GraphicsRecovery s_graphicsRecovery;
@@ -88,55 +93,54 @@ public:
     OverlayDeadlineTimer() noexcept
     {
         constexpr DWORD kHighResolutionTimerFlag = 0x00000002u;
-        timer_ = CreateWaitableTimerExW(
+        timer_.Reset(CreateWaitableTimerExW(
             nullptr,
             nullptr,
             kHighResolutionTimerFlag,
-            TIMER_MODIFY_STATE | SYNCHRONIZE);
+            TIMER_MODIFY_STATE | SYNCHRONIZE));
         if (!timer_)
-            timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-    }
-
-    ~OverlayDeadlineTimer() noexcept
-    {
-        if (timer_)
-            CloseHandle(timer_);
+            timer_.Reset(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     }
 
     template <typename Duration>
-    bool WaitFor(Duration duration) noexcept
+    HANDLE Arm(Duration duration) noexcept
     {
         if (!timer_ || duration <= Duration::zero())
-            return false;
+            return nullptr;
         using HundredNanoseconds =
             std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
         LARGE_INTEGER dueTime = {};
         dueTime.QuadPart = -(std::max)(
             static_cast<LONGLONG>(1),
             std::chrono::duration_cast<HundredNanoseconds>(duration).count());
-        if (!SetWaitableTimer(timer_, &dueTime, 0, nullptr, nullptr, FALSE))
-            return false;
-        return WaitForSingleObject(timer_, INFINITE) == WAIT_OBJECT_0;
+        if (!SetWaitableTimer(timer_.Get(), &dueTime, 0, nullptr, nullptr, FALSE))
+            return nullptr;
+        return timer_.Get();
     }
 
 private:
-    HANDLE timer_ = nullptr;
+    app::platform::UniqueWinHandle timer_;
 };
 
-static void WaitForOverlayDeadline(
-    const std::chrono::steady_clock::time_point deadline)
+template<class Pump>
+static bool WaitForOverlayDeadline(
+    const std::chrono::steady_clock::time_point deadline, Pump&& pump)
 {
     using Clock = std::chrono::steady_clock;
-    constexpr auto kSpinWindow = std::chrono::microseconds(150);
+    constexpr auto kSpinWindow = std::chrono::microseconds(450);
     const auto waitTarget = deadline - kSpinWindow;
     const auto now = Clock::now();
     if (waitTarget > now) {
         static thread_local OverlayDeadlineTimer timer;
-        if (!timer.WaitFor(waitTarget - now))
+        const auto result = app::platform::WaitWithMessages(timer.Arm(waitTarget - now), waitTarget, pump);
+        if (result == app::platform::WindowWait::Stopped)
+            return false;
+        if (result == app::platform::WindowWait::Failed)
             std::this_thread::sleep_until(waitTarget);
     }
     while (Clock::now() < deadline)
         _mm_pause();
+    return true;
 }
 
 static bool RecreateRenderTarget(UINT width, UINT height)
@@ -170,6 +174,7 @@ static bool RecreateRenderTarget(UINT width, UINT height)
         GraphicsFailed(FAILED(viewResult) ? viewResult : E_FAIL);
         return false;
     }
+    s_backBufferSize = {static_cast<LONG>(width), static_cast<LONG>(height)};
     return true;
 }
 
@@ -177,43 +182,27 @@ static void ApplyOverlayWindowMode(bool show)
 {
     if (!s_hwnd)
         return;
+    if (!show) {
+        std::lock_guard lock(s_overlayHistoryMutex);
+        s_menuHistory.Close();
+    }
     s_overlayVisible = show;
     if (!s_swapChain) {
         ShowWindow(s_hwnd, show ? SW_SHOWNA : SW_HIDE);
         return;
     }
 
+    BOOL fullscreen = FALSE;
+    if (SUCCEEDED(s_swapChain->GetFullscreenState(&fullscreen, nullptr)) && fullscreen &&
+        SUCCEEDED(s_swapChain->SetFullscreenState(FALSE, nullptr)))
+        s_backBufferSize = {};
     if (show) {
         ShowWindow(s_hwnd, SW_SHOW);
         SetWindowPos(s_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        ComPtr<IDXGISwapChain> baseSwapChain;
-        if (SUCCEEDED(s_swapChain.As(&baseSwapChain))) {
-            BOOL fullscreen = FALSE;
-            if (SUCCEEDED(baseSwapChain->GetFullscreenState(&fullscreen, nullptr)) &&
-                fullscreen) {
-                baseSwapChain->SetFullscreenState(FALSE, nullptr);
-            }
-        }
-
-        
-        
-        s_rtv.Reset();
-        s_context->OMSetRenderTargets(0, nullptr, nullptr);
-        ComPtr<ID3D11Texture2D> backBuffer;
-        HRESULT result = s_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-        if (SUCCEEDED(result) && backBuffer)
-            result = s_device->CreateRenderTargetView(backBuffer.Get(), nullptr, &s_rtv);
-        if (FAILED(result) || !s_rtv)
-            GraphicsFailed(FAILED(result) ? result : E_FAIL);
     } else {
-        ComPtr<IDXGISwapChain> baseSwapChain;
-        if (SUCCEEDED(s_swapChain.As(&baseSwapChain)))
-            baseSwapChain->SetFullscreenState(FALSE, nullptr);
         ShowWindow(s_hwnd, SW_HIDE);
     }
-
-    s_overlayVisible = show;
 }
 
 namespace
@@ -381,13 +370,41 @@ namespace
         s_monitorCacheDirty.store(true, std::memory_order_release);
     }
 
+    std::jthread s_monitorRefreshThread;
+    bool s_monitorRefreshActive = false;
+    std::atomic<uint64_t> s_monitorCacheVersion{1};
+
+    void RefreshMonitorCacheLocked()
+    {
+        if (s_monitorCache.empty()) {
+            s_monitorCacheDirty.store(false, std::memory_order_release);
+            s_monitorCache = EnumerateMonitors();
+            s_monitorCacheVersion.fetch_add(1, std::memory_order_release);
+        } else if (!s_monitorRefreshActive &&
+            s_monitorCacheDirty.exchange(false, std::memory_order_acq_rel)) {
+            s_monitorRefreshActive = true;
+            try {
+                s_monitorRefreshThread = std::jthread([] {
+                    std::vector<MonitorData> refreshed;
+                    try { refreshed = EnumerateMonitors(); } catch (...) {}
+                    std::lock_guard<std::mutex> cacheLock(s_monitorCacheMutex);
+                    if (!refreshed.empty()) {
+                        s_monitorCache = std::move(refreshed);
+                        s_monitorCacheVersion.fetch_add(1, std::memory_order_release);
+                    }
+                    s_monitorRefreshActive = false;
+                });
+            } catch (...) {
+                s_monitorRefreshActive = false;
+                s_monitorCacheDirty.store(true, std::memory_order_release);
+            }
+        }
+    }
+
     std::vector<MonitorData> GetMonitors()
     {
         std::lock_guard<std::mutex> lock(s_monitorCacheMutex);
-        if (s_monitorCache.empty() ||
-            s_monitorCacheDirty.exchange(false, std::memory_order_acq_rel)) {
-            s_monitorCache = EnumerateMonitors();
-        }
+        RefreshMonitorCacheLocked();
         return s_monitorCache;
     }
 
@@ -400,29 +417,64 @@ namespace
 
     OverlayTargetBounds ResolveOverlayTargetBounds()
     {
-        const std::vector<MonitorData> monitors = GetMonitors();
-        int selectedIndex = g::overlayMonitorIndex;
-        if (selectedIndex < 0 || selectedIndex >= static_cast<int>(monitors.size())) {
-            selectedIndex = 0;
-            for (int i = 0; i < static_cast<int>(monitors.size()); ++i) {
-                if (monitors[i].isPrimary) {
-                    selectedIndex = i;
-                    break;
-                }
-            }
+        int requestedIndex = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
+            requestedIndex = g::overlayMonitorIndex;
+        }
+
+        static thread_local uint64_t s_cachedVersion = 0;
+        static thread_local int s_cachedMonitorIndex = (std::numeric_limits<int>::min)();
+        static thread_local OverlayTargetBounds s_cachedBounds = {};
+
+        const uint64_t currentVersion =
+            s_monitorCacheVersion.load(std::memory_order_acquire);
+        const bool dirty = s_monitorCacheDirty.load(std::memory_order_acquire);
+        if (!dirty &&
+            s_cachedVersion == currentVersion &&
+            s_cachedMonitorIndex == requestedIndex &&
+            s_cachedBounds.width > 0 &&
+            s_cachedBounds.height > 0) {
+            return s_cachedBounds;
         }
 
         OverlayTargetBounds bounds;
-        if (!monitors.empty()) {
+        bool resolvedFromCache = false;
+        auto selectFromList = [&](const std::vector<MonitorData>& monitors) {
+            if (monitors.empty())
+                return;
+            int selectedIndex = requestedIndex;
+            if (selectedIndex < 0 || selectedIndex >= static_cast<int>(monitors.size())) {
+                selectedIndex = 0;
+                for (int i = 0; i < static_cast<int>(monitors.size()); ++i) {
+                    if (monitors[i].isPrimary) {
+                        selectedIndex = i;
+                        break;
+                    }
+                }
+            }
             const MonitorData& monitor = monitors[selectedIndex];
             bounds.x = monitor.rect.left;
             bounds.y = monitor.rect.top;
             bounds.width = monitor.rect.right - monitor.rect.left;
             bounds.height = monitor.rect.bottom - monitor.rect.top;
-        } else {
+            resolvedFromCache = true;
+        };
+
+        {
+            std::lock_guard<std::mutex> lock(s_monitorCacheMutex);
+            RefreshMonitorCacheLocked();
+            selectFromList(s_monitorCache);
+            s_cachedVersion = s_monitorCacheVersion.load(std::memory_order_relaxed);
+        }
+
+        if (!resolvedFromCache) {
             bounds.width = GetSystemMetrics(SM_CXSCREEN);
             bounds.height = GetSystemMetrics(SM_CYSCREEN);
         }
+
+        s_cachedMonitorIndex = requestedIndex;
+        s_cachedBounds = bounds;
         return bounds;
     }
 
@@ -513,24 +565,27 @@ static void SyncOverlayBounds()
         return;
 
     RECT windowRect = {};
-    GetWindowRect(s_hwnd, &windowRect);
+    if (!GetWindowRect(s_hwnd, &windowRect))
+        return;
     const int currentWidth = windowRect.right - windowRect.left;
     const int currentHeight = windowRect.bottom - windowRect.top;
 
+    const UINT posFlags =
+        SWP_NOACTIVATE | (s_overlayVisible ? SWP_SHOWWINDOW : 0u);
     if (currentWidth != targetWidth || currentHeight != targetHeight ||
         windowRect.left != targetX || windowRect.top != targetY) {
-        SetWindowPos(s_hwnd, HWND_TOPMOST,
-            targetX, targetY, targetWidth, targetHeight,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        RecreateRenderTarget(
-            static_cast<UINT>(targetWidth),
-            static_cast<UINT>(targetHeight));
-    } else if (!s_rtv) {
-        RecreateRenderTarget(
-            static_cast<UINT>(targetWidth),
-            static_cast<UINT>(targetHeight));
+        if (!SetWindowPos(s_hwnd, HWND_TOPMOST,
+                targetX, targetY, targetWidth, targetHeight, posFlags))
+            return;
+    }
+    if (!s_rtv || s_backBufferSize.cx != targetWidth || s_backBufferSize.cy != targetHeight) {
+        if (!RecreateRenderTarget(
+                static_cast<UINT>(targetWidth),
+                static_cast<UINT>(targetHeight)))
+            return;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
     g::screenWidth = targetWidth;
     g::screenHeight = targetHeight;
 }
@@ -573,6 +628,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return true;
 
     switch (msg) {
+    case WM_ERASEBKGND:
+        if (s_rtv && s_overlayVisible)
+            return 1;
+        break;
     case WM_DISPLAYCHANGE:
     case WM_DEVICECHANGE:
         InvalidateMonitorCache();
@@ -601,6 +660,7 @@ static void ReleaseGraphics()
     if (s_swapChain)
         s_swapChain->SetFullscreenState(FALSE, nullptr);
     s_rtv.Reset();
+    s_backBufferSize = {};
     s_swapChain2.Reset();
     s_swapChain.Reset();
     if (s_context)
@@ -689,15 +749,13 @@ static bool CreateGraphics(int width, int height, std::string* outErrorMessage)
     }
 
     s_swapChain2.Reset();
-    s_waitableSwapChainEnabled = false;
+    s_waitableSwapChainEnabled = (swapChainFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0u;
     s_frameLatencyWaitableObject.Reset();
-    if ((swapChainFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0u &&
-        SUCCEEDED(s_swapChain.As(&s_swapChain2)) &&
+    if (s_waitableSwapChainEnabled && SUCCEEDED(s_swapChain.As(&s_swapChain2)) &&
         s_swapChain2 &&
         SUCCEEDED(s_swapChain2->SetMaximumFrameLatency(1))) {
         s_frameLatencyWaitableObject.Reset(s_swapChain2->GetFrameLatencyWaitableObject());
-        s_waitableSwapChainEnabled = static_cast<bool>(s_frameLatencyWaitableObject);
-        if (!s_waitableSwapChainEnabled)
+        if (!s_frameLatencyWaitableObject)
             s_swapChain2.Reset();
     }
 
@@ -715,6 +773,7 @@ static bool CreateGraphics(int width, int height, std::string* outErrorMessage)
         GraphicsFailed(hr);
         return false;
     }
+    s_backBufferSize = {width, height};
     return true;
 }
 
@@ -759,19 +818,37 @@ void overlay::Run()
 overlay::PerfStats overlay::GetPerfStats()
 {
     PerfStats stats = {};
-    stats.frameUs = s_overlayFrameUs.load(std::memory_order_relaxed);
-    stats.maxFrameUs = s_overlayMaxFrameUs.load(std::memory_order_relaxed);
-    stats.syncUs = s_overlaySyncUs.load(std::memory_order_relaxed);
-    stats.drawUs = s_overlayDrawUs.load(std::memory_order_relaxed);
-    stats.presentUs = s_overlayPresentUs.load(std::memory_order_relaxed);
-    stats.pacingWaitUs = s_overlayPacingWaitUs.load(std::memory_order_relaxed);
     stats.graphicsRecoveries = s_graphicsRecoveries.load(std::memory_order_relaxed);
     stats.graphicsLastError = s_graphicsLastError.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(s_overlayHistoryMutex);
+        stats.sampledAtUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        stats.history = s_overlayHistory;
+        stats.menu = s_menuHistory.Read();
+        stats.visible = s_overlayVisible.load(std::memory_order_relaxed);
+        stats.frameUs = stats.history.last.frameUs;
+        stats.maxFrameUs = stats.history.worst.frameUs;
+        stats.syncUs = stats.history.last.syncUs;
+        stats.drawUs = stats.history.last.drawUs;
+        stats.presentUs = stats.history.last.presentUs;
+        stats.pacingWaitUs = stats.history.last.pacingWaitUs;
+        const auto frameSummary = s_overlayFrameWindow.Summarize(stats.sampledAtUs);
+        const auto drawSummary = s_overlayDrawWindow.Summarize(stats.sampledAtUs);
+        stats.avgFrameUs = frameSummary.avgUs;
+        stats.p50FrameUs = frameSummary.p50Us;
+        stats.p95FrameUs = frameSummary.p95Us;
+        stats.p99FrameUs = frameSummary.p99Us;
+        stats.p95DrawUs = drawSummary.p95Us;
+        stats.frameSamples10s = frameSummary.samples;
+    }
     return stats;
 }
 
 void overlay::Destroy()
 {
+    if (s_monitorRefreshThread.joinable())
+        s_monitorRefreshThread.join();
     ReleaseGraphics();
     if (s_imguiWin32Initialized) {
         ImGui_ImplWin32_Shutdown();
@@ -781,6 +858,7 @@ void overlay::Destroy()
         ImGui::DestroyContext();
         s_imguiContextCreated = false;
     }
+    s_fontFiles.reset();
 
     s_graphicsRecovery.Recovered();
 

@@ -1,5 +1,7 @@
         auto isTrackedBombWorldEntitySlot = [&](int idx) {
-            return s_worldEntityItemIds[idx] == kWeaponC4Id;
+            return bombPlantedByRules
+                ? s_worldEntityClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::PlantedC4)
+                : s_worldEntityItemIds[idx] == kWeaponC4Id;
         };
         auto isTrackedDroppedWorldEntitySlot = [&](int idx) {
             const uint16_t itemId = s_worldEntityItemIds[idx];
@@ -56,7 +58,9 @@
                 for (int idx = esp::data::kFirstWorldEntitySlot; idx <= worldLimit; ++idx)
                     pushWorldCandidate(idx);
             } else {
-                for (int idx = esp::data::kFirstWorldEntitySlot + static_cast<int>(activeWorldDiscoveryShard); idx <= worldLimit; idx += static_cast<int>(worldDiscoveryShardCount))
+                const auto shardRange = esp::data::ResolveWorldDiscoveryRange(
+                    esp::data::kFirstWorldEntitySlot, worldLimit, activeWorldDiscoveryShard, worldDiscoveryShardCount);
+                for (int idx = shardRange.first; idx <= shardRange.last; ++idx)
                     pushWorldCandidate(idx);
             }
         }

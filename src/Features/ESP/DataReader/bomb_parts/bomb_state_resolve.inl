@@ -5,8 +5,10 @@
         worldScanFoundC4 &&
         worldScanC4Entity &&
         worldScanC4Entity == weaponC4Entity &&
-        weaponC4PosValid) {
+        weaponC4PositionFresh &&
+        s_cachedWeaponPositionUs >= worldScanC4PositionUs) {
         worldScanC4Pos = weaponC4WorldPos;
+        worldScanC4PositionUs = s_cachedWeaponPositionUs;
     }
 
     bool bombEntityTainted =
@@ -50,7 +52,7 @@
     const bool bombPlantedNow = plantedBombFromEntity;
     const bool bombPlantTransitionPending =
         bombPlantedByRules &&
-        !bombTerminalSignal;
+        !bombTerminalSignal && !s_bombTerminalAwaitingRulesClear;
     Vector3 droppedBombPos = { NAN, NAN, NAN };
     Vector3 droppedBombBoundsMins = {};
     Vector3 droppedBombBoundsMaxs = {};
@@ -135,7 +137,7 @@
     //    Fully disabling it caused Hidden with raw dropped bit set (status
     //    raw=0x2002, source=0, confidence=0) when world scan missed C4.
     //  - otherwise: previous unowned / distance heuristics.
-    const bool weaponC4TrulyUnowned = !weaponC4OwnerValid;
+    const bool weaponC4TrulyUnowned = weaponC4MetadataFresh && !weaponC4OwnerValid;
     const bool weaponC4DroppedByRulesNow =
         weaponC4PositionFresh &&
         bombDroppedByRules &&
@@ -146,12 +148,12 @@
         weaponC4DetachedCurrent &&
         isDroppedC4WeakPositionPlausible(weaponC4WorldPos);
     const bool weaponC4DroppedByOwnerLoss =
-        weaponC4PosValid &&
+        weaponC4PositionFresh &&
         weakWeaponDropAllowed &&
         !bombDroppedByRules &&
         weaponC4TrulyUnowned;
     const bool weaponC4DroppedByDistance =
-        weaponC4PosValid &&
+        weaponC4PositionFresh &&
         weakWeaponDropAllowed &&
         weaponC4OwnerAlive &&
         weaponC4OwnerDist2D > 160.0f &&
@@ -215,20 +217,25 @@
             preferDetachedWorldC4);
     if (worldScanFoundC4 &&
         worldC4CompatibleWithWeapon &&
+        esp::data::IsBombPositionSampleFresh(
+            worldScanC4PositionUs, nowUs, esp::data::kWeaponC4PositionFreshUs) &&
         (bombDroppedByRules ? isDroppedC4PositionPlausible(worldScanC4Pos)
                             : isDroppedC4WeakPositionPlausible(worldScanC4Pos)) &&
         worldScanC4Score >= kDroppedC4AcceptScore &&
         worldScanC4DetachedFromLiveOwner) {
         s_lastWorldC4Pos = worldScanC4Pos;
-        s_lastWorldC4PosUs = nowUs;
+        s_lastWorldC4PosUs = worldScanC4PositionUs;
         s_lastWorldC4Entity = worldScanC4Entity;
         s_lastWorldC4NoOwner = worldScanC4NoOwner;
         s_lastWorldC4OwnerIdx = worldScanC4OwnerIdx;
         s_lastWorldC4OwnerAlive = worldScanC4OwnerAlive;
         s_lastWorldC4OwnerNearby = worldScanC4OwnerNearby;
     } else if (s_lastWorldC4PosUs > 0 &&
+               nowUs >= s_lastWorldC4PosUs &&
                (nowUs - s_lastWorldC4PosUs) <= worldC4StickyUs &&
                s_lastWorldC4Entity != 0 &&
+               !(weaponC4PositionFresh &&
+                 (s_lastWorldC4Entity == weaponC4Entity || weaponC4DetachedCurrent)) &&
                esp::data::ShouldWorldC4ReplaceWeaponPosition(
                    weaponC4PositionFresh,
                    weaponC4Entity != 0 && s_lastWorldC4Entity == weaponC4Entity,
@@ -245,6 +252,7 @@
         worldC4PositionFromCache = true;
         worldScanC4Entity = s_lastWorldC4Entity;
         worldScanC4Pos = s_lastWorldC4Pos;
+        worldScanC4PositionUs = s_lastWorldC4PosUs;
         worldScanC4NoOwner = s_lastWorldC4NoOwner;
         worldScanC4OwnerIdx = s_lastWorldC4OwnerIdx;
         worldScanC4OwnerAlive = s_lastWorldC4OwnerAlive;
@@ -291,7 +299,10 @@
         return score;
     };
 
-    if (worldScanFoundC4) {
+    if (worldScanFoundC4 &&
+        esp::data::IsBombPositionSampleFresh(
+            worldScanC4PositionUs, nowUs, worldC4StickyUs) &&
+        (worldC4PositionFromCache || worldC4CompatibleWithWeapon)) {
         bool worldOwnerCarrySignal = false;
         int worldCandidateScore = (std::numeric_limits<int>::min)();
         if (!bombDroppedByRules &&
@@ -363,13 +374,27 @@
                 (bombDroppedByRules ? isDroppedC4PositionPlausible(worldScanC4Pos)
                                     : isDroppedC4WeakPositionPlausible(worldScanC4Pos)) &&
                 !bombPositionInsideAlivePlayer(worldScanC4Pos)) {
+                const bool preserveWeaponEntitySource =
+                    !worldC4PositionFromCache &&
+                    worldC4MatchesWeapon &&
+                    weaponC4PositionFresh &&
+                    (droppedBombSourceFlags & BombResolveSourceWeaponEntity) != 0u;
+                const uint32_t preservedWeaponFlags =
+                    preserveWeaponEntitySource
+                        ? (droppedBombSourceFlags &
+                           (BombResolveSourceWeaponEntity |
+                            BombResolveSourcePickable |
+                            BombResolveSourceDropTickEdge))
+                        : 0u;
                 droppedBombPos = worldScanC4Pos;
                 droppedBombPosValid = true;
-                droppedBombBoundsMins = {};
-                droppedBombBoundsMaxs = {};
-                droppedBombBoundsValid = false;
+                if (!preserveWeaponEntitySource) {
+                    droppedBombBoundsMins = {};
+                    droppedBombBoundsMaxs = {};
+                    droppedBombBoundsValid = false;
+                }
                 droppedBombScore = (std::max)(worldCandidateScore, droppedBombScore + 1);
-                droppedBombSourceFlags = BombResolveSourceWorldC4;
+                droppedBombSourceFlags = BombResolveSourceWorldC4 | preservedWeaponFlags;
                 if (worldC4PositionFromCache)
                     droppedBombSourceFlags |= BombResolveSourcePositionFallback;
                 if (bombDroppedByRules)
@@ -387,7 +412,8 @@
     BombResolveResult bombResolve = {};
     if (bombPlantedNow) {
         bombResolve.kind = BombResolveKind::Planted;
-        bombResolve.sourceFlags = BombResolveSourceRules | BombResolveSourceWeaponEntity;
+        bombResolve.sourceFlags = BombResolveSourceWeaponEntity |
+            (plantedFromRecentEntity ? 0u : static_cast<uint32_t>(BombResolveSourceRules));
         bombResolve.confidence = 255;
         bombResolve.position = bombWorldPos;
         bombResolve.positionSampleTimeUs = nowUs;
@@ -396,6 +422,11 @@
         bombResolve.boundsValid = isValidBombBounds(bombCollisionMins, bombCollisionMaxs);
     } else if (bombPlantTransitionPending) {
         const bool usePositionFallback =
+            s_lastConfirmedBombState.planted &&
+            !s_lastConfirmedBombState.dropped &&
+            esp::data::IsBombPositionIdentityCompatible(
+                plantedC4Entity, s_lastConfirmedBombState.positionEntity,
+                s_bombDropGeneration, s_lastConfirmedBombState.positionGeneration) &&
             esp::data::ShouldUsePlantedC4PositionFallback(
                 true,
                 bombEpochJustWiped,
@@ -465,10 +496,10 @@
             // often still carries the previous owner's motion and flings ESP
             // to an "unreal" location.
             bombResolve.velocity = {};
-            if ((droppedBombSourceFlags & BombResolveSourceWeaponEntity) != 0u)
+            if ((droppedBombSourceFlags & BombResolveSourceWorldC4) != 0u)
+                bombResolve.positionSampleTimeUs = worldScanC4PositionUs;
+            else if ((droppedBombSourceFlags & BombResolveSourceWeaponEntity) != 0u)
                 bombResolve.positionSampleTimeUs = s_cachedWeaponPositionUs;
-            else
-                bombResolve.positionSampleTimeUs = s_lastWorldC4PosUs;
             bombResolve.boundsMins = droppedBombBoundsMins;
             bombResolve.boundsMaxs = droppedBombBoundsMaxs;
             bombResolve.boundsValid =

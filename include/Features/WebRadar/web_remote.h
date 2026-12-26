@@ -17,6 +17,8 @@ struct Settings {
     std::string login = "root";
     std::string password;
     std::string remotePath = "/opt/kevqdma-webradar";
+
+    bool operator==(const Settings&) const = default;
 };
 
 inline void ParseSettingsJson(const nlohmann::json& root, Settings& settings)
@@ -69,7 +71,8 @@ Stats GetStats();
 bool HasActiveConsumerDemand();
 
 bool LoadSettings(std::string_view profileName);
-bool SaveSettings(std::string_view profileName, const Settings& settings);
+bool SaveProtectedSettings(std::string_view profileName, const Settings& settings,
+    std::string_view protectedPassword);
 
 bool TestPing(const Settings& settings, int* outMs, std::string* outError);
 bool TestHttpStatus(const Settings& settings, std::string* outError);
@@ -82,7 +85,7 @@ bool DeployToServer(
     std::filesystem::path* outPath,
     std::string* outError,
     const DeployProgressCallback& progress = {});
-Settings CaptureSettingsFromGlobals();
+Settings CaptureSettingsFromGlobals(bool includePassword = true);
 void ApplySettingsToGlobals(const Settings& settings);
 
 }

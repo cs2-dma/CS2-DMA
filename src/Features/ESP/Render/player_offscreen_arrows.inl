@@ -25,7 +25,7 @@ if (g::espOffscreenArrows && IsFiniteVec(renderLocalPos)) {
 
     const float* baseColor = g::espOffscreenColor;
     if (g::espVisibilityColoring && g::espSettings.presentation.visibilityArrows) {
-        const int state=esp::render::VisibilityState(p.visible,p.visibilityUpdatedAtUs,nowUs);
+        const int state=esp::render::VisibilityState(effectiveVisible,effectiveVisibilityUpdatedAtUs,nowUs);
         baseColor=state==1 ? g::espVisibleColor : state==0 ? g::espHiddenColor : g::espSettings.presentation.unknownColor;
     }
 

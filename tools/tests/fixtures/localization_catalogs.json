@@ -1,0 +1,16 @@
+[
+  ["compact", "{\"translations\":{\"x\":\"y\"}}", true],
+  ["separate-scopes", "{\"x\":1,\"translations\":{\"x\":\"y\"}}", true],
+  ["reordered-args", "{\"translations\":{\"{0} {1}\":\"{1} {0}\"}}", true],
+  ["duplicate", "{\"translations\":{\"x\":\"y\", \"x\":\"z\"}}", false],
+  ["escaped-duplicate", "{\"translations\":{\"x\":\"y\",\"\\u0078\":\"z\"}}", false],
+  ["duplicate-root", "{\"translations\":{},\"translations\":{\"x\":\"y\"}}", false],
+  ["empty-key", "{\"translations\":{\"\":\"y\"}}", false],
+  ["wrong-value-type", "{\"translations\":{\"x\":null}}", false],
+  ["wrong-root", "[]", false],
+  ["empty", "{\"translations\":{}}", false],
+  ["truncated", "{\"translations\":{\"x\":\"y\"}", false],
+  ["nul-key", "{\"translations\":{\"x\\u0000\":\"y\"}}", false],
+  ["nul-value", "{\"translations\":{\"x\":\"y\\u0000\"}}", false],
+  ["format-mismatch", "{\"translations\":{\"%d\":\"%s\"}}", false]
+]

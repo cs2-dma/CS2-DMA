@@ -132,6 +132,8 @@ $embeddedResourcePaths = @([regex]::Matches(
 $expectedEmbeddedResourcePaths = @(
     Join-Path $projectRoot 'src\assets\app.ico'
     Join-Path $projectRoot 'src\assets\fonts\bootstrap-icons.ttf'
+    Join-Path $projectRoot 'src\assets\fonts\lucide-menu.ttf'
+    Join-Path $projectRoot 'src\assets\fonts\lucide-menu.LICENSE'
     Join-Path $projectRoot 'src\assets\locales\en.json'
     Join-Path $projectRoot 'src\assets\locales\zh-CN.json'
 ) + @(Get-ChildItem `

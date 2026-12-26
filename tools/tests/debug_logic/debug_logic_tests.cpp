@@ -2,7 +2,9 @@
 #include <WS2tcpip.h>
 
 #include "app/Platform/file_replace.h"
+#include "app/Platform/user_secret.h"
 #include "app/Platform/graphics_recovery.h"
+#include "app/Platform/overlay.h"
 #include "app/Platform/display_mapping.h"
 #include "app/Bootstrap/startup_offsets.h"
 #include "app/Bootstrap/startup_process.h"
@@ -23,6 +25,7 @@
 #include "Features/ESP/DataReader/bomb_policy.h"
 #include "Features/ESP/DataReader/player_commit_policy.h"
 #include "Features/ESP/DataReader/player_core_policy.h"
+#include "Features/ESP/esp_helpers.h"
 #include "Features/ESP/DataReader/player_flag_policy.h"
 #include "Features/ESP/DataReader/player_hierarchy_policy.h"
 #include "Features/ESP/DataReader/player_repair_policy.h"
@@ -46,6 +49,7 @@
 #include "Features/ESP/Render/weapon_icon_atlas_data.generated.h"
 #include "Features/ESP/State/snapshot_ring.h"
 #include "Features/ESP/Worker/worker_policy.h"
+#include "Features/Settings/UI/debug_metric_animation.h"
 #include "app/Core/memory_address.h"
 #include "DMALibrary/Memory/ScatterReadTracker.h"
 #include "DMALibrary/Memory/ProcessProbePolicy.h"
@@ -54,6 +58,7 @@
 #pragma warning(push)
 #pragma warning(disable: 4996)
 #include "Features/ESP/Diagnostics/narrow_debug.h"
+#include "Features/ESP/Diagnostics/world_timing.h"
 #pragma warning(pop)
 #include "Game/Offsets/runtime_offsets.h"
 #include "Features/Target/target_policy.h"
@@ -96,6 +101,91 @@ namespace
 
 #define CHECK(expr) Check((expr), #expr, __FILE__, __LINE__)
 
+    void TestDebugMetricAnimation()
+    {
+        using ui::debug_display::MetricAnimation;
+        for (int offset = 0; offset < 10; ++offset) {
+            esp::worker::DisplayInterval interval;
+            CHECK(interval.Mean(0) == 0.0f);
+            for (int i = 0; i < 50; ++i) {
+                esp::worker::DataCycleStages lanes{};
+                lanes[7] = i % 10 == offset ? 5000 : 0;
+                interval.Record(1500 + lanes[7], lanes);
+            }
+            CHECK(interval.samples == 50);
+            CHECK(interval.Mean(interval.lanes[7]) == 500.0f);
+            CHECK(interval.Mean(interval.totalUs) == 2000.0f);
+            interval = {};
+            interval.Record(100, {});
+            CHECK(interval.samples == 1 && interval.lanes[7] == 0);
+        }
+        overlay::FrameHistory history;
+        history.Record({1, 4200, 10, 20, 570, 100, 3500, 0, 193, true}, false);
+        history.Record({2, 53000, 100, 0, 1000, 900, 51000, 0, 215, true}, false);
+        CHECK(history.lastSlow.menuUs == 215 && history.lastSlow.unaccountedUs == 0);
+        CHECK(history.menuFirstFrameUs == 193 && history.slowFrames == 1);
+        history.Record({3, 4100, 10, 0, 500, 90, 3500}, false);
+        history.Record({4, 4100, 10, 0, 500, 90, 3500, 0, 165, true}, false);
+        CHECK(history.menuFirstFrameUs == 165 && history.lastSlow.menuUs == 215);
+        overlay::PerfStats snapshot{};
+        CHECK(snapshot.LastFrameAgeUs() == -1);
+        snapshot.history = history;
+        CHECK(snapshot.history.framesRecorded == 4 && snapshot.LastFrameAgeUs() == -1);
+        snapshot.sampledAtUs = 4;
+        CHECK(snapshot.LastFrameAgeUs() == 0);
+        snapshot.sampledAtUs += 10100000;
+        CHECK(snapshot.LastFrameAgeUs() == 10100000 && snapshot.history.framesRecorded == 4);
+        const auto riseForOneSecond = [](int frameRate) {
+            MetricAnimation metric;
+            metric.Reset(400.0f);
+            metric.SetTarget(2800.0f);
+            for (int i = 0; i < frameRate; ++i)
+                metric.Advance(1.0f / static_cast<float>(frameRate), 0.44f);
+            return metric.Value();
+        };
+        CHECK(std::abs(riseForOneSecond(30) - riseForOneSecond(60)) < 0.01f);
+        CHECK(std::abs(riseForOneSecond(60) - riseForOneSecond(240)) < 0.01f);
+
+        MetricAnimation metric;
+        metric.Reset(400.0f);
+        metric.SetTarget(2800.0f);
+        CHECK(metric.Value() == 400.0f);
+        for (int frame = 0; frame < 12; ++frame) {
+            const float previous = metric.Value();
+            metric.Advance(1.0f / 240.0f, 0.44f);
+            CHECK(metric.Value() > previous && metric.Value() < 2800.0f);
+            CHECK(metric.Value() - previous < 3.0f);
+        }
+        const float beforeGap = metric.Value();
+        metric.Advance(0.0f, 0.44f);
+        CHECK(metric.Value() == beforeGap);
+        metric.Advance(0.9f, 0.44f);
+        CHECK(metric.Value() > beforeGap && metric.Value() - beforeGap < 45.0f);
+        for (int frame = 0; frame < 456; ++frame)
+            metric.Advance(1.0f / 240.0f, 0.44f);
+        CHECK(metric.Value() > 2650.0f);
+
+        metric.Reset(1600.0f);
+        float low = 2800.0f;
+        float high = 400.0f;
+        for (int frame = 0; frame < 1200; ++frame) {
+            if (frame % 12 == 0)
+                metric.SetTarget(frame % 24 == 0 ? 2800.0f : 400.0f);
+            metric.Advance(1.0f / 240.0f, 0.44f);
+            if (frame >= 960) {
+                low = (std::min)(low, metric.Value());
+                high = (std::max)(high, metric.Value());
+            }
+        }
+        CHECK(high - low < 6.0f);
+        CHECK(std::abs((low + high) * 0.5f - 1600.0f) < 1.0f);
+
+        metric.Reset(0.0f);
+        CHECK(metric.Value() == 0.0f);
+        metric.Advance(1.0f / 60.0f, 0.44f);
+        CHECK(metric.Value() == 0.0f);
+    }
+
     void TestTrim()
     {
         using runtime_offsets::parse_utils::Trim;
@@ -121,12 +211,12 @@ namespace
         CHECK(ParseBoolString("unknown", true));
         CHECK(!ParseBoolString("unknown", false));
         CHECK(ParseIntString(" 42 ", -1) == 42);
-        CHECK(ParseIntString("42px", -1) == 42);
+        CHECK(ParseIntString("42px", -1) == -1);
         CHECK(ParseIntString("+42", -1) == 42);
         CHECK(ParseIntString("999999999999999999999", -1) == -1);
         CHECK(ParseIntString("bad", -1) == -1);
         CHECK(ParseFloatString(" 1.5 ", -1.0f) == 1.5f);
-        CHECK(ParseFloatString("1.5f", -1.0f) == 1.5f);
+        CHECK(ParseFloatString("1.5f", -1.0f) == -1.0f);
         CHECK(ParseFloatString("+1.5", -1.0f) == 1.5f);
         CHECK(ParseFloatString("nan", -1.0f) == -1.0f);
         CHECK(ParseFloatString("bad", -1.0f) == -1.0f);
@@ -383,7 +473,13 @@ namespace
         esp::data::CheckedScatterBatch<1> failed;
         failed.Add(0x10000, output, 4);
         failed.Execute(reader, 0);
-        CHECK(!failed.Complete(0));
+        CHECK(failed.Complete(0));
+        reader.partial = 0;
+        esp::data::CheckedScatterBatch<1> incomplete;
+        incomplete.Add(0x10000,output,4);
+        incomplete.Execute(reader,0);
+        CHECK(!incomplete.Complete(0));
+        reader.partial = -1;
         reader.success = true;
         reader.overread = 0;
         esp::data::CheckedScatterBatch<1> overread;
@@ -400,6 +496,46 @@ namespace
         CHECK(reader.calls == before + 1);
         for (size_t i = 0; i < helmets.size(); ++i)
             CHECK(allPlayers.Complete(i) && helmets[i] == 1);
+        for (int scenario = 0; scenario < 3; ++scenario) {
+            esp::data::PreservedScatterReads<3> preserved;
+            uint32_t values[] = {123, 456};
+            DWORD completed[2] = {};
+            reader.partial = scenario == 0 ? 0 : -1;
+            reader.overread = scenario == 1 ? 0 : -1;
+            reader.success = scenario != 2;
+            preserved.Add(reader, 0, 0x10000, &values[0], 4, &completed[0]);
+            preserved.Add(reader, 0, 0x10008, &values[1], 4, &completed[1]);
+            const int priorCalls = reader.calls;
+            CHECK(preserved.Execute(reader, 0) == (scenario != 2));
+            CHECK(reader.calls == priorCalls + 1);
+            CHECK(values[0] == (scenario == 2 ? 0x01010101u : 123u));
+            CHECK(values[1] == 0x01010101u);
+            CHECK(completed[0] == (scenario == 0 ? 3u : scenario == 1 ? 0u : 4u));
+            CHECK(completed[1] == 4u);
+            reader.partial = reader.overread = -1; reader.success = true;
+            preserved.Add(reader, 0, 0x10000, &values[0], 4);
+            CHECK(preserved.Execute(reader, 0) && values[0] == 0x01010101u);
+        }
+        esp::data::PreservedScatterReads<1> bounded;
+        DWORD invalidCompleted = 99;
+        bounded.Add(reader, 0, 0, output, 4, &invalidCompleted);
+        CHECK(!bounded.Execute(reader, 0) && invalidCompleted == 0);
+        bounded.Add(reader, 0, 0x10000, output, 4);
+        bounded.Add(reader, 0, 0x10008, output + 1, 4, &invalidCompleted);
+        CHECK(!bounded.Execute(reader, 0) && invalidCompleted == 0);
+        uint8_t oversized[65] = {};
+        bounded.Add(reader, 0, 0x10000, oversized, sizeof(oversized));
+        CHECK(!bounded.Execute(reader, 0));
+        auto maximum = std::make_unique<esp::data::PreservedScatterReads<2432>>();
+        std::array<uint32_t, 2432> maximumValues;
+        maximumValues.fill(123);
+        for (size_t i = 0; i < maximumValues.size(); ++i)
+            maximum->Add(reader, 0, 0x10000 + i * 8, &maximumValues[i], 4);
+        reader.partial = 2429;
+        const int priorCalls = reader.calls;
+        CHECK(maximum->Execute(reader, 0) && reader.calls == priorCalls + 1);
+        for (size_t i = 0; i < maximumValues.size(); ++i)
+            CHECK(maximumValues[i] == (i == 2429 ? 123u : 0x01010101u));
     }
 
     void TestKeyboardReadPolicy()
@@ -1794,6 +1930,19 @@ namespace
                 CHECK(point.z >= 10 && point.z <= 30);
             }
             CHECK(point.x == 30 && point.z == 10);
+            smoothing.Reset();
+            smoothing.Update({100,200,300}, true, true, 3000000, 3000000, 1, 1, 0x1000);
+            smoothing.Update({112,200,300}, true, true, 3012000, 3012000, 1, 1, 0x1000);
+            point = smoothing.Update({112,200,300}, true, false, 3012000, 3018000, 1, 1, 0x1000);
+            CHECK(std::fabs(point.x - 106) < 0.0001f);
+            CHECK(smoothing.initialized);
+            point = smoothing.Update({100,200,300}, true, false, 3000000, 3020000, 1, 1, 0x1000);
+            CHECK(std::fabs(point.x - 108) < 0.0001f);
+            CHECK(smoothing.sampleUs == 3012000);
+            point = smoothing.Update({100,200,300}, true, true, 3000000, 3024000, 1, 1, 0x1000);
+            CHECK(point.x == 112 && smoothing.sampleUs == 3012000);
+            point = smoothing.Update({500,600,700}, true, false, 3000000, 3028000, 2, 1, 0x1000);
+            CHECK(point.x == 500 && !smoothing.initialized);
         }
         CHECK(std::fabs(esp::render::ResolveBombDefuseTotal(10.0f) - 10.0f) < 0.0001f);
         CHECK(std::fabs(
@@ -1905,6 +2054,141 @@ namespace
         CHECK(!ShouldApplyCameraLocalPosition(3, 3, 0x1000, 0x1000, true, 251, 250, 100));
         CHECK(ShouldApplyCameraLocalPosition(3, 3, 0x1000, 0x1000, true, 200, 300, 100));
         CHECK(!ShouldApplyCameraLocalPosition(3, 3, 0x1000, 0x1000, true, 200, 301, 100));
+
+        // Lock-free AtomicSlot + zero-copy SnapshotLease contract tests.
+        {
+            struct Payload {
+                uint64_t seq = 0;
+                uint64_t guard = 0;
+            };
+            esp::state::AtomicSlot<Payload> slots[8]{};
+            std::atomic<int> published{-1};
+            int nextWrite = 0;
+
+            CHECK(!esp::state::TryAcquirePublishedLease(slots, published));
+            CHECK(esp::state::ReadPublishedAtomicSlot(slots, published, [](const Payload&) {}) ==
+                esp::state::FrameReadResult::Unavailable);
+
+            CHECK(esp::state::TryPublishAtomicSlot(slots, published, nextWrite, [](Payload& p) {
+                p.seq = 101;
+                p.guard = 101 ^ 0xA5A5A5A5A5A5A5A5ull;
+            }));
+            CHECK(published.load() == 0);
+
+            auto lease1 = esp::state::TryAcquirePublishedLease(slots, published);
+            auto lease2 = esp::state::TryAcquirePublishedLease(slots, published);
+            CHECK(static_cast<bool>(lease1) && static_cast<bool>(lease2));
+            CHECK(lease1->seq == 101 && lease2->seq == 101);
+            CHECK(slots[0].state.load() == 2u);
+
+            // Publish while 2 readers hold slot 0 -> writer must skip slot 0 cleanly.
+            CHECK(esp::state::TryPublishAtomicSlot(slots, published, nextWrite, [](Payload& p) {
+                p.seq = 202;
+                p.guard = 202 ^ 0xA5A5A5A5A5A5A5A5ull;
+            }));
+            CHECK(published.load() == 1);
+            CHECK(lease1->seq == 101); // Held lease remains immutable & untouched!
+            lease1.Reset();
+            CHECK(slots[0].state.load() == 1u);
+            lease2.Reset();
+            CHECK(slots[0].state.load() == 0u);
+
+            // Multi-threaded 1-writer + 4-reader torn-read stress test (50,000 publications).
+            std::atomic<int> readyReaders{0};
+            std::atomic<bool> stop{false};
+            std::atomic<uint64_t> tornReads{0};
+            std::atomic<uint64_t> totalReads{0};
+            std::atomic<uint64_t> publishDrops{0};
+            std::vector<std::thread> readers;
+            for (int r = 0; r < 4; ++r) {
+                readers.emplace_back([&] {
+                    readyReaders.fetch_add(1, std::memory_order_release);
+                    uint64_t localReads = 0;
+                    while (!stop.load(std::memory_order_relaxed)) {
+                        const auto lease = esp::state::TryAcquirePublishedLease(slots, published);
+                        if (!lease)
+                            continue;
+                        const uint64_t s = lease->seq;
+                        const uint64_t g = lease->guard;
+                        if (g != (s ^ 0xA5A5A5A5A5A5A5A5ull))
+                            tornReads.fetch_add(1, std::memory_order_relaxed);
+                        ++localReads;
+                    }
+                    totalReads.fetch_add(localReads, std::memory_order_relaxed);
+                });
+            }
+            while (readyReaders.load(std::memory_order_acquire) < 4)
+                std::this_thread::yield();
+            for (uint64_t seq = 1; seq <= 50000; ++seq) {
+                const bool ok = esp::state::TryPublishAtomicSlot(slots, published, nextWrite, [seq](Payload& p) {
+                    p.seq = seq;
+                    p.guard = seq ^ 0xA5A5A5A5A5A5A5A5ull;
+                });
+                if (!ok)
+                    publishDrops.fetch_add(1, std::memory_order_relaxed);
+            }
+            stop.store(true, std::memory_order_relaxed);
+            for (auto& t : readers)
+                t.join();
+            CHECK(tornReads.load() == 0);
+            CHECK(publishDrops.load() == 0);
+            CHECK(totalReads.load() > 0);
+            std::cout << "[STRESS] AtomicSlot 1W+4R (50k publishes): reads=" << totalReads.load()
+                      << " torn=" << tornReads.load() << " drops=" << publishDrops.load() << "\n";
+        }
+
+        // Benchmark: legacy shared_mutex + 252 KB EntitySnapshot copy vs zero-copy lock-free SnapshotLease.
+        {
+            struct LargeSnapshot {
+                uint64_t seq = 0;
+                uint8_t payload[252832]{};
+            };
+            static_assert(sizeof(LargeSnapshot) == 252840);
+            struct LegacySlot {
+                mutable std::shared_mutex mutex;
+                LargeSnapshot data{};
+            };
+
+            auto legacyRing = std::make_unique<LegacySlot[]>(8);
+            std::atomic<int> legacyPublished{0};
+            legacyRing[0].data.seq = 42;
+            legacyRing[0].data.payload[12345] = 7;
+
+            auto atomicRing = std::make_unique<esp::state::AtomicSlot<LargeSnapshot>[]>(8);
+            std::atomic<int> atomicPublished{0};
+            atomicRing[0].data.seq = 42;
+            atomicRing[0].data.payload[12345] = 7;
+
+            auto copySink = std::make_unique<LargeSnapshot>();
+            constexpr int kReads = 5000;
+            uint64_t legacyAcc = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kReads; ++i) {
+                const int idx = legacyPublished.load(std::memory_order_acquire);
+                std::shared_lock<std::shared_mutex> lock(legacyRing[idx].mutex, std::try_to_lock);
+                if (lock.owns_lock()) {
+                    *copySink = legacyRing[idx].data;
+                    legacyAcc += copySink->seq + copySink->payload[12345];
+                }
+            }
+            const auto legacyUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+
+            auto& atomicArr = *reinterpret_cast<esp::state::AtomicSlot<LargeSnapshot>(*)[8]>(atomicRing.get());
+            uint64_t leaseAcc = 0;
+            const auto t1 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kReads; ++i) {
+                const auto lease = esp::state::TryAcquirePublishedLease(atomicArr, atomicPublished);
+                if (lease)
+                    leaseAcc += lease->seq + lease->payload[12345];
+            }
+            const auto leaseUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t1).count();
+
+            CHECK(legacyAcc == leaseAcc && legacyAcc == static_cast<uint64_t>(kReads) * 49u);
+            std::cout << "[BENCH] Snapshot read x" << kReads << " (252 KB): legacy shared_mutex+copy="
+                      << legacyUs << " us vs lock-free zero-copy SnapshotLease=" << leaseUs << " us\n";
+        }
     }
 
     void TestPlayerSlotPolicy()
@@ -2141,6 +2425,20 @@ namespace
             sizeof(esp::data::PlayerTeamSample),
         };
         CHECK(IsPlayerCoreReadComplete(completeCoreRead));
+        CHECK(PlayerCoreMissingFields(completeCoreRead) == 0u);
+        auto missingCoreRead = completeCoreRead;
+        missingCoreRead.healthBytes = 0;
+        CHECK(PlayerCoreMissingFields(missingCoreRead) == 1u);
+        missingCoreRead.armorBytes = 0;
+        CHECK(PlayerCoreMissingFields(missingCoreRead) == 3u);
+        missingCoreRead.lifeStateBytes = 0;
+        CHECK(PlayerCoreMissingFields(missingCoreRead) == 7u);
+        missingCoreRead.positionBytes = sizeof(Vector3) - 1u;
+        CHECK(PlayerCoreMissingFields(missingCoreRead) == 15u);
+        missingCoreRead.teamBytes = 0;
+        CHECK(PlayerCoreMissingFields(missingCoreRead) == 31u);
+        missingCoreRead.teamReadRequired = false;
+        CHECK(PlayerCoreMissingFields(missingCoreRead) == 15u);
         auto wrongWidthTeamRead = completeCoreRead;
         wrongWidthTeamRead.teamBytes = sizeof(int);
         CHECK(!IsPlayerCoreReadComplete(wrongWidthTeamRead));
@@ -3169,14 +3467,21 @@ namespace
         previous.valid = true; previous.pawn = 0x10000; previous.pawnHandle = 0x10001;
         previous.health = 100; previous.position = {100, 200, 0};
         CHECK(!esp::data::HasBoneCoreDiscontinuity(previous, previous.pawn,
-            previous.pawnHandle, 100, 0, {102, 200, 0}));
+            previous.pawnHandle, 100, 0, {102, 200, 0}, true));
         CHECK(esp::data::HasBoneCoreDiscontinuity(previous, previous.pawn,
-            previous.pawnHandle, 100, 0, {100, 200, 600})); // vertical teleport too
+            previous.pawnHandle, 100, 0, {100, 200, 600}, true));
+        previous.position = {2000, 3000, 100};
+        CHECK(!esp::data::HasBoneCoreDiscontinuity(previous, previous.pawn,
+            previous.pawnHandle, 100, 0, {}, false));
+        CHECK(!esp::data::HasBoneCoreDiscontinuity(previous, previous.pawn,
+            previous.pawnHandle, 100, 0, {NAN, NAN, NAN}, false));
         previous.health = 0;
         CHECK(esp::data::HasBoneCoreDiscontinuity(previous, previous.pawn,
-            previous.pawnHandle, 100, 0, previous.position));
+            previous.pawnHandle, 100, 0, previous.position, true));
         CHECK(!esp::data::HasBoneCoreDiscontinuity(previous, previous.pawn,
-            previous.pawnHandle + 1, 100, 0, previous.position));
+            previous.pawnHandle, 100, 0, previous.position, false));
+        CHECK(!esp::data::HasBoneCoreDiscontinuity(previous, previous.pawn,
+            previous.pawnHandle + 1, 100, 0, previous.position, true));
         CHECK(SelectBoneReadBatchSlotLimit(0) == 0);
         CHECK(SelectBoneReadBatchSlotLimit(1) == 1);
         CHECK(SelectBoneReadBatchSlotLimit(5) == 5);
@@ -3696,6 +4001,7 @@ namespace
             uint64_t expiresUs = 0;
             int tier = 3;
             int id = 0;
+            uint64_t sourceSampleUs = 1000000u;
         };
         struct GuardedDestination {
             uint64_t before = 0x12345678u;
@@ -3725,6 +4031,13 @@ namespace
         CHECK(!IsWorldMarkerSourceFresh(1000000u, 1350001u));
         CHECK(!IsWorldMarkerSourceFresh(0u, 1u));
         CHECK(!IsWorldMarkerSourceFresh(1000000u, 999999u));
+        CHECK(IsWorldMarkerLifetimeValid(true, 1000000u, 0u, 1350000u));
+        CHECK(!IsWorldMarkerLifetimeValid(true, 1000000u, 0u, 1350001u));
+        CHECK(IsWorldMarkerLifetimeValid(true, 1000000u, 9000000u, 8000000u));
+        CHECK(!IsWorldMarkerLifetimeValid(true, 1000000u, 9000000u, 9000000u));
+        CHECK(!IsWorldMarkerLifetimeValid(true, 0u, 9000000u, 2000000u));
+        CHECK(!IsWorldMarkerLifetimeValid(true, 3000000u, 9000000u, 2000000u));
+        CHECK(!IsWorldMarkerLifetimeValid(false, 1000000u, 9000000u, 2000000u));
         CHECK(ShouldProcessDroppedItem(true, false, true));
         CHECK(!ShouldProcessDroppedItem(true, false, false));
         CHECK(ShouldProcessDroppedItem(true, true, false));
@@ -3972,7 +4285,9 @@ namespace
             WorldEntityClass::Inferno,
             true,
             true));
-        CHECK(esp::data::kFirstWorldEntitySlot == 64);
+        CHECK(esp::data::kFirstWorldEntitySlot == 1);
+        CHECK(esp::data::ExpandHighestEntityIndexForAllocatedBlocks(51, 0, 2047) == 51);
+        CHECK(esp::data::ExpandHighestEntityIndexForAllocatedBlocks(64, 0, 2047) == 511);
         CHECK(!ShouldRetainWorldEntity(false, false, true, false, true, true,
             WorldEntityClass::DroppedWeapon, true, true));
         CHECK(ShouldRetainWorldEntity(false, true, true, false, true, true,
@@ -4057,6 +4372,30 @@ namespace
             true,
             1000u,
             1000u + esp::data::kWorldBombFullDiscoverySafetyUs));
+        CHECK(esp::data::ShouldRunBombDiscovery(true, false, 0, 1000000));
+        CHECK(!esp::data::ShouldRunBombDiscovery(true, false, 1000000, 1030000));
+        CHECK(esp::data::ShouldRunBombDiscovery(true, false, 1000000, 1250000));
+        CHECK(esp::data::ShouldRunBombDiscovery(true, true, 1000000, 1030000));
+        CHECK(!esp::data::ShouldRunBombDiscovery(false, true, 0, 1000000));
+        CHECK(esp::data::WorldDiscoverySliceIntervalUs(50000, 2) == 25000);
+        CHECK(esp::data::WorldDiscoverySliceIntervalUs(70000, 3) == 23334);
+        esp::data::WorldSlotPageSpan slotSpan;
+        for (uintptr_t n = 0; n < 8; ++n) slotSpan.Include(0x20F000u + n * 0x70u);
+        CHECK(slotSpan.Size() == 7u * 0x70u + sizeof(uintptr_t));
+        slotSpan.Include(0x210000u);
+        CHECK(slotSpan.Size() == 0);
+        esp::data::WorldReadReservation reservation;
+        reservation.Request(4, 100000);
+        CHECK(!reservation.Consume(5, 104000));
+        reservation.Request(4, 100000);
+        CHECK(reservation.Consume(4, 104000) && !reservation.Consume(4, 108000));
+        reservation.Request(4, 100000);
+        CHECK(!reservation.Consume(4, 117000));
+        CHECK(!esp::data::NeedsWeaponC4RootReread(true, true, false, 0));
+        CHECK(!esp::data::NeedsWeaponC4RootReread(true, true, true, 0x10000));
+        CHECK(esp::data::NeedsWeaponC4RootReread(true, true, true, 0));
+        CHECK(esp::data::NeedsWeaponC4RootReread(true, false, false, 0));
+        CHECK(!esp::data::NeedsWeaponC4RootReread(false, false, true, 0));
 
         {
             const auto cadence = CalculateWorldDomainCadence(1000, true, false, false, 2u);
@@ -4092,6 +4431,17 @@ namespace
     void TestBombPolicy()
     {
         using esp::data::ShouldHoldPlantedC4Entity;
+        using esp::data::ShouldReusePlantedC4Resolution;
+        for (const uint64_t start : {1000000ULL, 2400000000ULL, 4294967000ULL, 86400000000ULL}) {
+            CHECK(ShouldReusePlantedC4Resolution(100, 100, 200, 0, start, start, start + 1));
+            CHECK(!ShouldReusePlantedC4Resolution(100, 100, 200, 0, start, start, start + 125001));
+            CHECK(!ShouldReusePlantedC4Resolution(100, 100, 200, 0, start, start + 250001, start + 250001));
+            CHECK(!ShouldReusePlantedC4Resolution(101, 100, 200, 0, start, start, start + 1));
+            CHECK(!ShouldReusePlantedC4Resolution(100, 100, 200, 200, start, start, start + 1));
+            CHECK(!ShouldReusePlantedC4Resolution(0, 100, 200, 0, start, start, start + 1));
+            CHECK(!ShouldReusePlantedC4Resolution(100, 100, 200, 0, start, start, start - 1));
+            CHECK(!ShouldReusePlantedC4Resolution(100, 100, 200, 0, start, 0, start));
+        }
         CHECK(ShouldHoldPlantedC4Entity(true, 0, 100, 200, false, 1000, 1001));
         CHECK(ShouldHoldPlantedC4Entity(true, 100, 100, 200, false, 1000, 251000));
         CHECK(!ShouldHoldPlantedC4Entity(true, 0, 100, 200, false, 1000, 251001));
@@ -4102,6 +4452,13 @@ namespace
         CHECK(!ShouldHoldPlantedC4Entity(true, 0, 0, 200, false, 1000, 1001));
         CHECK(!ShouldHoldPlantedC4Entity(true, 0, 100, 200, false, 0, 1001));
         CHECK(!ShouldHoldPlantedC4Entity(true, 0, 100, 200, false, 1000, 999));
+        using esp::data::CanContinueKnownPlantedC4;
+        CHECK(CanContinueKnownPlantedC4(true, true, false, 100, 100, 1000, 1001, 120.0f, 90.0f));
+        CHECK(!CanContinueKnownPlantedC4(false, true, false, 100, 100, 1000, 1001, 120.0f, 90.0f));
+        CHECK(!CanContinueKnownPlantedC4(true, true, true, 100, 100, 1000, 1001, 120.0f, 90.0f));
+        CHECK(!CanContinueKnownPlantedC4(true, true, false, 100, 200, 1000, 1001, 120.0f, 90.0f));
+        CHECK(!CanContinueKnownPlantedC4(true, true, false, 100, 100, 1000, 126001, 120.0f, 90.0f));
+        CHECK(!CanContinueKnownPlantedC4(true, true, false, 100, 100, 1000, 1001, 120.0f, 120.0f));
         using esp::data::IsAuthoritativeBombTimer;
         using esp::data::IsAuthoritativeDetachedWeaponC4;
         using esp::data::IsAuthoritativeDefuseTimer;
@@ -4219,16 +4576,34 @@ namespace
         CHECK(IsWeaponC4ProbeDue(true, 100u, 100u + esp::data::kWeaponC4ProbeCooldownUs));
         CHECK(IsDroppedC4EntityCacheFresh(
             true, false, false, 0x1000u, 100u,
-            99u + esp::data::kWeaponC4ProbeUrgentCooldownUs));
+            99u + esp::data::kDroppedC4EntityCacheHoldUs));
         CHECK(!IsDroppedC4EntityCacheFresh(
             true, false, false, 0x1000u, 100u,
-            100u + esp::data::kWeaponC4ProbeUrgentCooldownUs));
+            100u + esp::data::kDroppedC4EntityCacheHoldUs));
+        CHECK(esp::data::kDroppedC4EntityCacheHoldUs >
+              esp::data::CalculateWorldScanIntervalUs(4096));
         CHECK(!IsDroppedC4EntityCacheFresh(
             true, true, false, 0x1000u, 100u, 101u));
         CHECK(!IsDroppedC4EntityCacheFresh(
             true, false, true, 0x1000u, 100u, 101u));
         CHECK(!IsDroppedC4EntityCacheFresh(
             false, false, false, 0x1000u, 100u, 101u));
+        CHECK(esp::data::kWeaponC4UtlVectorSizeOffset == -8);
+        CHECK(esp::data::kWeaponC4UtlVectorAllocOffset == 8);
+        CHECK(esp::data::IsValidWeaponC4UtlVectorHeader(1, 1));
+        CHECK(esp::data::IsValidWeaponC4UtlVectorHeader(2, 4));
+        CHECK(esp::data::IsValidWeaponC4UtlVectorHeader(32, 1024));
+        CHECK(!esp::data::IsValidWeaponC4UtlVectorHeader(0, 4));
+        CHECK(!esp::data::IsValidWeaponC4UtlVectorHeader(-1, 4));
+        CHECK(!esp::data::IsValidWeaponC4UtlVectorHeader(33, 64));
+        CHECK(!esp::data::IsValidWeaponC4UtlVectorHeader(4, 3));
+        CHECK(!esp::data::IsValidWeaponC4UtlVectorHeader(4, 1025));
+        CHECK(esp::data::ShouldSuppressBombCarrierFromResolve(true, false, false, false, true));
+        CHECK(esp::data::ShouldSuppressBombCarrierFromResolve(false, true, false, false, false));
+        CHECK(esp::data::ShouldSuppressBombCarrierFromResolve(false, false, true, false, false));
+        CHECK(esp::data::ShouldSuppressBombCarrierFromResolve(false, false, false, true, false));
+        CHECK(!esp::data::ShouldSuppressBombCarrierFromResolve(false, false, false, true, true));
+        CHECK(!esp::data::ShouldSuppressBombCarrierFromResolve(false, false, false, false, false));
 
         CHECK(SelectWeaponC4DynamicRefreshUs(true, false, false) == esp::data::kWeaponC4DynamicDroppedRefreshUs);
         CHECK(SelectWeaponC4DynamicRefreshUs(false, true, true) == esp::data::kWeaponC4DynamicDroppedRefreshUs);
@@ -4429,6 +4804,21 @@ namespace
                       unknownTicks, sparseEligible, 3) == 2);
             CHECK(SelectNewestC4DropCandidateIndex(
                       nullptr, sparseEligible, 3) == -1);
+            // Higher dropTick still beats an older unowned ghost, while ties
+            // and zero dropTicks prefer newest-first unowned entries.
+            const bool olderUnowned[] = { true, false, false };
+            CHECK(SelectNewestC4DropCandidateIndex(
+                      dropTicks, allEligible, 3, olderUnowned) == 1);
+            const uint32_t tiedTicks[] = { 1200u, 1200u, 900u };
+            const bool secondUnowned[] = { false, true, true };
+            CHECK(SelectNewestC4DropCandidateIndex(
+                      tiedTicks, allEligible, 3, secondUnowned) == 1);
+            const bool firstTwoUnowned[] = { true, true, false };
+            CHECK(SelectNewestC4DropCandidateIndex(
+                      unknownTicks, allEligible, 3, firstTwoUnowned) == 1);
+            const bool noneUnowned[] = { false, false, false };
+            CHECK(SelectNewestC4DropCandidateIndex(
+                      unknownTicks, allEligible, 3, noneUnowned) == 2);
 
             CHECK(ShouldReplaceWorldC4Candidate(
                 false, 0u, 0u, 0, 0, true, false));
@@ -4931,6 +5321,18 @@ namespace
 
         CHECK(ShouldResolveMatchmakingBase(0u));
         CHECK(!ShouldResolveMatchmakingBase(0x123u));
+        esp::data::HierarchyCacheContext hierarchyContext;
+        CHECK(hierarchyContext.Observe(1, 0x10000, 0x20000));
+        CHECK(!hierarchyContext.Observe(1, 0x10000, 0x20000));
+        CHECK(!hierarchyContext.Observe(1, 0, 0));
+        CHECK(!hierarchyContext.Observe(1, 0x30000, 0));
+        CHECK(hierarchyContext.entityList == 0x10000);
+        CHECK(hierarchyContext.Observe(1, 0x30000, 0x40000));
+        CHECK(!hierarchyContext.Observe(1, 0x30000, 0x40000));
+        CHECK(hierarchyContext.Observe(1, 0x30000, 0x50000));
+        CHECK(hierarchyContext.Observe(2, 0, 0));
+        CHECK(hierarchyContext.entityList == 0 && hierarchyContext.listEntry == 0);
+        CHECK(hierarchyContext.Observe(2, 0x30000, 0x50000));
         CHECK(!ShouldAcceptEntityListCandidate(
             true,
             esp::data::kEntityListRuntimeConfirmSamples,
@@ -5221,6 +5623,20 @@ namespace
         CHECK(DataWorkerTargetHz(false, true, true, true, true, 250) == 90);
         CHECK(DataWorkerTargetHz(false, true, false, true, false, 250) == 180);
         CHECK(DataWorkerTargetHz(false, false, false, false, false, 250) == 45);
+
+        esp::worker::SlowCycleWindow slow;
+        esp::worker::DataCycleStages sample{};
+        sample[2] = 900;
+        sample[7] = 3500;
+        slow.Observe(4000, 4000, sample);
+        CHECK(slow.count == 0);
+        slow.Observe(5000, 4000, sample);
+        CHECK(slow.count == 1 && slow.dominantCounts[7] == 1 && slow.worst[7] == 3500);
+        CHECK(slow.worst[esp::worker::kCycleOutsideLane] == 600);
+        sample = {};
+        slow.Observe(6000, 4000, sample);
+        CHECK(slow.count == 2 && slow.dominantCounts[esp::worker::kCycleOutsideLane] == 1);
+        CHECK(slow.worstUs == 6000 && slow.worst[7] == 0 && slow.sumUs[7] == 3500);
         CHECK(DataWorkerTargetHz(true, false, false, false, true, 250) == 220);
 
         esp::worker::CounterInterval<4> quality;
@@ -5289,6 +5705,104 @@ namespace
         CHECK(IsCameraPauseOrphaned(1u, false, false));
         CHECK(!IsCameraPauseOrphaned(1u, true, false));
         CHECK(!IsCameraPauseOrphaned(1u, false, true));
+
+        // HDR histogram accuracy, overflow handling, and RollingCycleStats with stage tracking.
+        {
+            esp::telemetry::HdrHistogram<5u, 16u> h;
+            h.Reset();
+            CHECK(h.Count() == 0 && h.Mean() == 0 && h.ComputeQuantiles().p99 == 0);
+            for (uint64_t v = 0; v < 64u; ++v)
+                CHECK(h.BucketMid(h.BucketIndex(v)) == v);
+            for (uint64_t i = 1; i <= 10000u; ++i)
+                h.Record(i); // Uniform 1..10000 us (> old 4096 cap!)
+            CHECK(h.Count() == 10000u);
+            CHECK(h.Min() == 1u && h.Max() == 10000u);
+            CHECK(h.Mean() == 5000u);
+            const auto q = h.ComputeQuantiles();
+            CHECK(q.p50 >= 4850u && q.p50 <= 5150u);
+            CHECK(q.p95 >= 9250u && q.p95 <= 9750u);
+            CHECK(q.p99 >= 9650u && q.p99 <= 10000u);
+            CHECK(q.p999 >= 9800u && q.p999 <= 10000u);
+            h.Record(2500000u); // Overflow bucket (>1.05s)
+            CHECK(h.Max() == 2500000u);
+            CHECK(h.QuantilePermille(1000u) == 2500000u);
+
+            esp::worker::RollingCycleStats rolling(true);
+            rolling.Reset(1000000u);
+            for (uint64_t i = 0; i < 6000u; ++i) {
+                esp::worker::DataCycleStages stages{};
+                stages[0] = 100u; // engine
+                stages[1] = 300u; // base
+                stages[2] = 600u; // players
+                stages[3] = 50u;  // commit
+                const bool worldActive = (i % 10u) == 0u;
+                stages[7] = worldActive ? 2200u : 0u; // world
+                const uint64_t total = 1100u + (worldActive ? 2200u : 0u);
+                const uint32_t mask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 3u) |
+                    (worldActive ? (1u << 7u) : 0u) | (1u << esp::worker::kCycleOutsideLane);
+                rolling.Record(1000000u + i * 1000u, total, 3000u, false, &stages, mask);
+            }
+            const auto s = rolling.Summarize(7000000u, true, true, true);
+            CHECK(s.samples == 6000u);
+            CHECK(s.DurationUs() == 6000000u);
+            CHECK(s.ObservedHz() == 1000.0);
+            CHECK(rolling.Summarize(7150000u, true, true, true).ObservedHz() == 1000.0);
+            {
+                esp::worker::RollingCycleStats rates;
+                rates.Reset(150000u);
+                rates.Record(150000u, 1000, 4000, false);
+                CHECK(rates.Summarize(151000u, true, true).ObservedHz() == 0.0);
+                for (uint64_t n = 1; n <= 3000; ++n)
+                    rates.Record(150000u + n * 4000u, 1000, 4000, false);
+                const auto wrapped = rates.Summarize(12150000u, true, true);
+                CHECK(wrapped.samples == 2251);
+                CHECK(wrapped.ObservedHz() == 250.0);
+                CHECK(wrapped.DurationUs() == 9000000u);
+                CHECK(rates.Summarize(23150000u, true, true).ObservedHz() == 0.0);
+            }
+            CHECK(s.overBudget == 600u);
+            CHECK(s.slow.count == 600u);
+            CHECK(s.stages.samples == 6000u);
+            // World ran 600 times (not diluted by 5400 skipped ticks!)
+            CHECK(s.stages.lanes[7].activeCount == 600u);
+            CHECK(s.stages.lanes[7].avgActiveUs == 2200u);
+            CHECK(s.stages.lanes[7].p50Us == 2200u);
+            CHECK(s.stages.lanes[2].activeCount == 6000u);
+            CHECK(s.stages.lanes[2].p50Us == 600u);
+            CHECK(s.stages.lanes[esp::worker::kCycleOutsideLane].activeCount == 6000u);
+            CHECK(s.stages.lanes[esp::worker::kCycleOutsideLane].avgActiveUs == 50u);
+            CHECK(s.stages.lanes[2].sharePermille > 400u && s.stages.lanes[2].sharePermille < 500u);
+
+            // Microbenchmark: HDR Summarize vs legacy nth_element x3 on 4096 samples.
+            std::vector<uint32_t> legacy(4096u);
+            for (size_t i = 0; i < legacy.size(); ++i)
+                legacy[i] = static_cast<uint32_t>((i * 2654435761u) % 12000u);
+            std::vector<uint32_t> scratch(4096u);
+            constexpr int kBenchIters = 200;
+            const auto t0 = std::chrono::steady_clock::now();
+            volatile uint64_t sinkLegacy = 0;
+            for (int it = 0; it < kBenchIters; ++it) {
+                scratch = legacy;
+                std::nth_element(scratch.begin(), scratch.begin() + 4055, scratch.end());
+                const uint32_t p99 = scratch[4055];
+                std::nth_element(scratch.begin(), scratch.begin() + 3891, scratch.begin() + 4056);
+                const uint32_t p95 = scratch[3891];
+                std::nth_element(scratch.begin(), scratch.begin() + 2048, scratch.begin() + 3892);
+                sinkLegacy += p99 + p95 + scratch[2048];
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            volatile uint64_t sinkHdr = 0;
+            for (int it = 0; it < kBenchIters; ++it) {
+                const auto sum = rolling.Summarize(7000000u, true, true, false);
+                sinkHdr += sum.p99Us + sum.p95Us + sum.p50Us;
+            }
+            const auto t2 = std::chrono::steady_clock::now();
+            const auto legacyUs = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            const auto hdrUs = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+            std::cout << "[BENCH] Percentiles x" << kBenchIters
+                      << ": legacy nth_element(4096)=" << legacyUs
+                      << " us vs HDR(10 slices, 6000 samples)=" << hdrUs << " us\n";
+        }
 
         CHECK(IsDataSupervisorDue(0u, 100u));
         CHECK(IsDataSupervisorDue(100u, 99u));
@@ -5717,10 +6231,75 @@ namespace
 
         CHECK(ObserveProcessIdentity(tracker, 0u, 99u, 5000u, 1u, 0u) ==
               ProcessIdentityDecision::ConfirmedNewProcess);
+        CHECK(ObserveProcessIdentity(tracker, 42u, 0u, 1000000u) ==
+              ProcessIdentityDecision::PendingConfirmation);
+        CHECK(ObserveProcessIdentity(tracker, 42u, 0u, 1200000u, 2u, 100000u, false) ==
+              ProcessIdentityDecision::PendingConfirmation);
+        CHECK(tracker.observationCount == 0u);
+        CHECK(ObserveProcessIdentity(tracker, 42u, 0u, 1500000u) ==
+              ProcessIdentityDecision::PendingConfirmation);
+        CHECK(ObserveProcessIdentity(tracker, 42u, 42u, 1600000u) ==
+              ProcessIdentityDecision::Stable);
+        CHECK(ObserveProcessIdentity(tracker, 0u, 0u, 1700000u, 2u, 100000u, false) ==
+              ProcessIdentityDecision::PendingConfirmation);
     }
 
     void TestDmaRecoveryPolicy()
     {
+        const uintptr_t module = 0x100000, client = 0x200000;
+        bool readable = true;
+        uintptr_t root = client;
+        int32_t signOn = 6, maxClients = 64;
+        uint8_t background = 0;
+        auto read = [&](uintptr_t address, void* target, size_t size) {
+            if (!readable) return false;
+            const void* value = nullptr;
+            size_t expected = 0;
+            if (address == module + 0x10) { value = &root; expected = sizeof(root); }
+            if (address == client + 0x20) { value = &signOn; expected = sizeof(signOn); }
+            if (address == client + 0x30) { value = &maxClients; expected = sizeof(maxClients); }
+            if (address == client + 0x40) { value = &background; expected = sizeof(background); }
+            if (!value || size != expected) return false;
+            std::memcpy(target, value, size);
+            return true;
+        };
+        auto verify = [&] { return esp::recovery::ReadRecoveryEngineState(read, module, 0x10, 0x20, 0x30, 0x40); };
+        CHECK(verify());
+        readable = false;
+        CHECK(!verify());
+        readable = true;
+        root = 0;
+        CHECK(verify());
+        root = 8;
+        CHECK(!verify());
+        root = client;
+        background = 2;
+        CHECK(!verify());
+        background = 1;
+        maxClients = 1;
+        CHECK(verify());
+        signOn = -1;
+        CHECK(!verify());
+        signOn = 6;
+        maxClients = 500;
+        CHECK(!verify());
+
+        esp::data::SceneTransitionState scene;
+        CHECK(esp::data::ObserveSceneTransition(scene, true, client, 1, 1000000).transition);
+        for (uint64_t time = 2000000; time < 10000000; time += 12000) {
+            CHECK(!esp::data::ObserveSceneTransition(scene, false, client, 1, time, false, false).transition);
+            CHECK(scene.committedMatchLike);
+        }
+        CHECK(!esp::data::ObserveSceneTransition(scene, true, client, 1, 10000000).transition);
+        CHECK(esp::data::ObserveSceneTransition(scene, false, 0, 1, 11000000, true).transition);
+        for (const uint64_t start : {2147483000ULL, 2400000000ULL, 4294967000ULL, 86400000000ULL}) {
+            scene = {};
+            CHECK(esp::data::ObserveSceneTransition(scene, true, client, 1, start).transition);
+            CHECK(!esp::data::ObserveSceneTransition(scene, false, client, 1, start + 1000000, false, false).transition);
+            CHECK(!esp::data::ObserveSceneTransition(scene, true, client, 1, start + 2000000).transition);
+            CHECK(esp::data::ObserveSceneTransition(scene, false, 0, 1, start + 3000000, true).transition);
+        }
+
         using esp::recovery::ShouldHardReinitializeDma;
 
         CHECK(!ShouldHardReinitializeDma(0));
@@ -5947,8 +6526,138 @@ namespace
         }
     }
 
+    void TestMakcuSerialProtocol()
+    {
+        using namespace app::input;
+        CHECK(kMakcuEnableButtonsCommand == "km.buttons(1)\r\nkm.version()\r\n");
+        const std::array<std::string, 4> replies = {
+            "km.MAKCU\r\n>>> ",
+            "km.buttons(1)\r\n>>> km.version()\r\nkm.MAKCU\r\n>>> ",
+            std::string("km.\x10\r\n>>> km.MAKCU\r\nkm.") + '\0' + "\r\n>>> ",
+            "notkm.MAKCU\r\n>>> km.MAKCU-extra\r\n>>> km.MAKCU\r\n>>> "
+        };
+        for (const auto& reply : replies) {
+            for (size_t chunk = 1; chunk <= reply.size(); ++chunk) {
+                SerialReplyAccumulator result(SerialReplyKind::MakcuIdentity);
+                for (size_t offset = 0; offset < reply.size(); offset += chunk) {
+                    result.Append(std::string_view(reply).substr(offset, chunk));
+                    CHECK(result.Response().size() <= SerialReplyAccumulator::kCapacity);
+                }
+                CHECK(result.Complete());
+                CHECK(!result.HasError());
+            }
+        }
+        SerialReplyAccumulator silent(SerialReplyKind::MakcuIdentity);
+        silent.Append("");
+        CHECK(!silent.Complete());
+        silent.Append("km.buttons(1)\r\n>>> ");
+        CHECK(!silent.Complete());
+        silent.Append("km.version()\r\n>>> ");
+        CHECK(!silent.Complete());
+        silent.Append("km.MAKCU");
+        CHECK(!silent.Complete());
+        silent.Append("\r\n>");
+        CHECK(!silent.Complete());
+        silent.Append(">>");
+        CHECK(silent.Complete() && !silent.HasError());
+
+        for (const std::string_view error : {"ERR\r\n", "km.ERR\r\n", "ERR: unsupported\r\n",
+                "Traceback: unknown command\r\n", "Error\r\n"}) {
+            SerialReplyAccumulator rejected(SerialReplyKind::MakcuIdentity);
+            for (const char byte : error)
+                rejected.Append(std::string_view(&byte, 1));
+            CHECK(rejected.HasError() && !rejected.Complete());
+            rejected.Append(std::string(20000, 'x'));
+            rejected.Append("\r\nkm.MAKCU\r\n>>> ");
+            CHECK(rejected.Complete() && rejected.HasError());
+            CHECK(rejected.Response().size() <= SerialReplyAccumulator::kCapacity);
+        }
+        SerialReplyAccumulator large(SerialReplyKind::MakcuIdentity);
+        large.Append("km.MAKCU\r\n");
+        large.Append(std::string(1'000'000, 'x'));
+        CHECK(!large.Complete() && !large.HasError());
+        CHECK(large.Response().size() <= SerialReplyAccumulator::kCapacity);
+        large.Append("\r\n>>> ");
+        CHECK(large.Complete());
+        for (size_t tail = 1; tail <= 12; ++tail) {
+            SerialReplyAccumulator boundary(SerialReplyKind::MakcuIdentity);
+            boundary.Append(std::string(SerialReplyAccumulator::kCapacity - tail, 'x') + "\r\n");
+            for (const char byte : std::string_view("km.MAKCU\r\n>>> "))
+                boundary.Append(std::string_view(&byte, 1));
+            CHECK(boundary.Complete() && !boundary.HasError());
+        }
+        SerialReplyAccumulator generic(SerialReplyKind::Prompt);
+        generic.Append("km.move(0,0)\r\n>>");
+        CHECK(!generic.Complete());
+        generic.Append("> ");
+        CHECK(generic.Complete() && !generic.HasError());
+        CHECK(!IsMakcuVersionResponse("notkm.MAKCU\r\n>>> "));
+        CHECK(!IsMakcuVersionResponse("km.MAKCU-extra\r\n>>> "));
+        CHECK(!IsSuccessfulKmCommandResponse("ERR\r\n>>> "));
+        CHECK(!IsSuccessfulKmCommandResponse("km.ERR\r\n>>> "));
+        CHECK(IsSuccessfulKmCommandResponse("BERRY\r\n>>> "));
+
+        MakcuButtonStreamParser buttons;
+        uint8_t mask = 0;
+        unsigned samples = 0;
+        for (const auto byte : replies[2])
+            samples += buttons.Consume(static_cast<uint8_t>(byte), &mask) ? 1u : 0u;
+        CHECK(buttons.HasSample() && mask == 0 && samples == 2);
+        buttons.Reset();
+        for (const auto byte : replies[0])
+            CHECK(!buttons.Consume(static_cast<uint8_t>(byte), &mask));
+        CHECK(!buttons.HasSample());
+
+        using Probe = MakcuBaudProbe;
+        const auto discover = [](uint32_t requested, uint32_t configured, std::vector<Probe> answers,
+            std::vector<uint32_t> expectedRates, uint32_t expectedBaud) {
+            std::vector<uint32_t> rates;
+            const auto baud = DiscoverMakcuBaud(requested, configured, [&](uint32_t rate) {
+                rates.push_back(rate);
+                CHECK(rates.size() <= answers.size());
+                return rates.size() <= answers.size() ? answers[rates.size() - 1] : Probe::Unavailable;
+            });
+            CHECK(baud == expectedBaud);
+            CHECK(rates == expectedRates);
+        };
+        discover(0, 0, {Probe::Identified}, {115200}, 115200);
+        discover(0, 0, {Probe::NoIdentity, Probe::Identified}, {115200, 4000000}, 4000000);
+        discover(0, 4000000, {Probe::NoIdentity, Probe::Identified}, {4000000, 115200}, 115200);
+        discover(0, 115200, {Probe::NoIdentity, Probe::Identified}, {115200, 4000000}, 4000000);
+        discover(0, 921600, {Probe::Identified}, {921600}, 921600);
+        discover(0, 921600, {Probe::ConfigureFailed, Probe::NoIdentity, Probe::Identified},
+            {921600, 115200, 4000000}, 4000000);
+        discover(0, 0, {Probe::Unavailable}, {115200}, 0);
+        discover(921600, 115200, {Probe::Identified}, {921600}, 921600);
+        discover(921600, 115200, {Probe::NoIdentity}, {921600}, 0);
+        discover(40000000, 0, {}, {}, 0);
+    }
+
+    void TestUserSecretProtection()
+    {
+        using namespace app::platform;
+        CHECK(ProtectUserSecret("").value_or("unexpected").empty());
+        CHECK(UnprotectUserSecret("").value_or("unexpected").empty());
+        CHECK(!ProtectUserSecret(std::string(kMaximumUserSecretBytes + 1, 'x')));
+        CHECK(!UnprotectUserSecret("not valid base64!"));
+        CHECK(!UnprotectUserSecret("dGVzdA=="));
+        constexpr char fixture[] = "audit-fixture\0utf8-\xc2\xa3";
+        const std::string password(fixture, sizeof(fixture) - 1);
+        const auto first = ProtectUserSecret(password);
+        const auto second = ProtectUserSecret(password);
+        CHECK(first && second && *first != *second);
+        if (first) {
+            CHECK(first->find(password) == std::string::npos);
+            CHECK(UnprotectUserSecret(*first) == password);
+            std::string tampered = *first;
+            tampered[tampered.size() / 2] = tampered[tampered.size() / 2] == 'A' ? 'B' : 'A';
+            CHECK(!UnprotectUserSecret(tampered));
+        }
+    }
+
     void TestInputDevicePolicy()
     {
+        TestMakcuSerialProtocol();
         app::input::LatestMoveMailbox mailbox;
         CHECK(!mailbox.HasPending());
         CHECK(!mailbox.Take().has_value());
@@ -7634,6 +8343,26 @@ void TestEspPresentation()
     CHECK(ClipProjectedSegment({0,0,-1},{0,0,2},matrix,1920,1080,a,b));
     CHECK(std::fabs(a.x-960)<0.01f && std::fabs(b.x-960)<0.01f);
     CHECK(!ClipProjectedSegment({0,0,-1},{0,0,-2},matrix,1920,1080,a,b));
+    std::memset(matrix,0,sizeof(matrix));
+    matrix[0][0]=matrix[1][1]=matrix[3][3]=1;
+    CHECK(ProjectPlayerExtent({0,2,0},{0,-2,0},matrix,1920,1080,a,b));
+    CHECK(a.y<0 && b.y>1080);
+    CHECK(ProjectPlayerExtent({1.1f,0.5f,0},{1.1f,-0.5f,0},matrix,1920,1080,a,b));
+    CHECK(!ProjectPlayerExtent({3,0.5f,0},{3,-0.5f,0},matrix,1920,1080,a,b));
+    CHECK(!ProjectPlayerExtent({0,-0.5f,0},{0,0.5f,0},matrix,1920,1080,a,b));
+    CHECK(!ProjectPlayerExtent({NAN,1,0},{0,-1,0},matrix,1920,1080,a,b));
+    CHECK(ProjectWorldBounds({}, {-2,-2,-1}, {2,2,1},matrix,1920,1080,a,b));
+    CHECK(a.x==0 && a.y==0 && b.x==1920 && b.y==1080);
+    CHECK(ProjectWorldBounds({}, {0.8f,-0.2f,-1}, {1.4f,0.2f,1},matrix,1920,1080,a,b));
+    CHECK(std::fabs(a.x-1728)<0.01f && b.x==1920);
+    CHECK(!ProjectWorldBounds({}, {2,2,-1}, {3,3,1},matrix,1920,1080,a,b));
+    CHECK(!ProjectWorldBounds({}, {NAN,0,0}, {1,1,1},matrix,1920,1080,a,b));
+    CHECK(!ProjectWorldBounds({}, {1,1,1}, {-1,-1,-1},matrix,1920,1080,a,b));
+    CHECK(!ProjectWorldBounds({}, {-1,-1,-1}, {1,1,1},matrix,NAN,1080,a,b));
+    matrix[3][3]=0; matrix[3][2]=1;
+    CHECK(ProjectWorldBounds({}, {-0.1f,-0.1f,-1}, {0.1f,0.1f,1},matrix,1920,1080,a,b));
+    CHECK(a.x==0 && a.y==0 && b.x==1920 && b.y==1080);
+    CHECK(!ProjectWorldBounds({}, {-1,-1,-2}, {1,1,-1},matrix,1920,1080,a,b));
 }
 
 #include "audit_regressions.inl"
@@ -7644,6 +8373,60 @@ void TestEspPresentation()
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--debug-display") {
+        TestDebugMetricAnimation();
+        std::cout << "Debug display failures=" << g_failedChecks << '\n';
+        return g_failedChecks != 0;
+    }
+    TestUserSecretProtection();
+    if (argc == 2 && std::string_view(argv[1]) == "--makcu-protocol") {
+        TestMakcuSerialProtocol();
+        std::cout << "MAKCU serial protocol failures=" << g_failedChecks << '\n';
+        return g_failedChecks != 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--inventory-only") == 0) {
+        TestFullInventoryReadContinuity();
+        std::cout << "Inventory replay failures=" << g_failedChecks << '\n';
+        return g_failedChecks != 0;
+    }
+    {
+        struct Mutex {
+            int attempts = 0;
+            int releases = 0;
+            bool available = false;
+            std::atomic<int>* publication = nullptr;
+            int nextIndex = 0;
+            bool try_lock_shared() noexcept {
+                ++attempts;
+                if (available && publication) publication->store(nextIndex);
+                return available;
+            }
+            void unlock_shared() noexcept { ++releases; }
+        };
+        struct Slot { Mutex mutex; int data = 0; } slots[3];
+        std::atomic<int> published{1};
+        int copies = 0, value = -1;
+        auto read = [&] {
+            return esp::state::ReadPublishedSlot(slots,published,
+                [&](int next) { ++copies; value=next; });
+        };
+        CHECK(read()==esp::state::FrameReadResult::Busy);
+        CHECK(slots[1].mutex.attempts==3 && copies==0 && value==-1);
+        slots[1].mutex.available=true; slots[1].data=42;
+        CHECK(read()==esp::state::FrameReadResult::Read);
+        CHECK(copies==1 && value==42);
+        published=-1;
+        CHECK(read()==esp::state::FrameReadResult::Unavailable && copies==1);
+        published=3;
+        CHECK(read()==esp::state::FrameReadResult::Unavailable && copies==1);
+        slots[0].mutex.available = true;
+        slots[0].mutex.publication = slots[1].mutex.publication = &published;
+        slots[0].mutex.nextIndex = 1; slots[1].mutex.nextIndex = 0;
+        const int priorReleases = slots[0].mutex.releases + slots[1].mutex.releases;
+        published=0;
+        CHECK(read()==esp::state::FrameReadResult::Busy && copies==1);
+        CHECK(slots[0].mutex.releases + slots[1].mutex.releases == priorReleases + 3);
+    }
     if (argc == 2 && std::strcmp(argv[1], "--world-only") == 0) {
         TestWorldIdentityReplay();
         TestWorldPipelineReplay();
@@ -7699,6 +8482,9 @@ int main(int argc, char** argv)
     TestWorldStabilityGuards();
     TestWorldFaultStress();
     TestObserverAndInfernoReads();
+    TestPlayerAuxiliaryReads();
+    TestSpectatorListReplay();
+    TestFullInventoryReadContinuity();
     {
         using namespace app::display;
         const auto close = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
@@ -7761,6 +8547,8 @@ int main(int argc, char** argv)
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--readers-bvh") {
+        TestPlayerCoreReadReplay();
+        TestPlayerRepairReplay();
         TestKeyboardReadPolicy();
         TestStartupOffsets();
         TestStartupOffsetRecovery();
@@ -7786,6 +8574,7 @@ int main(int argc, char** argv)
     TestStartupAddressSpaceProbe();
     TestSchemaScopeStartup();
     TestDmaReadCompletionContracts();
+    TestDebugMetricAnimation();
     TestTrim();
     TestConfigParseUtils();
     TestWeaponCatalog();
@@ -7810,9 +8599,15 @@ int main(int argc, char** argv)
     TestPlayerFlagPolicy();
     TestPlayerHierarchyPolicy();
     TestPlayerRepairPolicy();
+    TestPlayerCoreReadReplay();
     TestPlayerRepairReplay();
     TestVisibilityPolicy();
     TestBoneReadPolicy();
+    TestBonePipelineReadIsolation();
+    TestEngineReadContinuity();
+    TestBombReadContinuityAndFrameHistory();
+    TestBombPublicationContinuity();
+    TestGameRulesReadIsolation();
     TestPopulationWatchdogPolicy();
     TestWorldMarkerPolicy();
     TestWorldPublicationAndUtilityReadGaps();

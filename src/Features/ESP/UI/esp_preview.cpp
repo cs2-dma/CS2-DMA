@@ -1,4 +1,5 @@
 #include "app/Core/globals.h"
+#include "app/UI/MenuShell/ui_widgets.h"
 #include "app/Localization/localization.h"
 #include "Features/ESP/esp.h"
 #include "Features/ESP/weapon_catalog.h"
@@ -277,20 +278,10 @@ void ui::RenderEspPreview()
         ImVec2(triMode ? 480.0f : 240.0f, 320),
         ImVec2(triMode ? 780.0f : 400.0f, 520));
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 12.0f));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.025f, 0.035f, 0.052f, 0.98f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.14f, 0.22f, 0.34f, 0.72f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.035f, 0.047f, 0.065f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.045f, 0.065f, 0.095f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.035f, 0.047f, 0.065f, 1.0f));
-
-    if (!ImGui::Begin(KEVQ_TR("ESP Preview"), &g::espPreviewOpen,
+    const ui::widgets::PanelStyle panelStyle;
+    if (!ui::widgets::BeginPanel(KEVQ_TR("ESP Preview"), &g::espPreviewOpen,
                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar)) {
         ImGui::End();
-        ImGui::PopStyleColor(5);
-        ImGui::PopStyleVar(3);
         return;
     }
 
@@ -301,76 +292,56 @@ void ui::RenderEspPreview()
     const float ph = avail.y;
 
     const ImVec2 panelMax(winPos.x + pw, winPos.y + ph);
-    dl->AddRectFilled(winPos, panelMax, IM_COL32(5, 11, 20, 248), 10.0f);
-    dl->AddRectFilled(
-        ImVec2(winPos.x + 1.0f, winPos.y + 1.0f),
-        ImVec2(panelMax.x - 1.0f, winPos.y + 34.0f),
-        IM_COL32(12, 27, 46, 92),
-        9.0f,
-        ImDrawFlags_RoundCornersTop);
-    dl->AddRect(winPos, panelMax, IM_COL32(43, 77, 124, 125), 10.0f, 0.75f, 0);
+    const auto border = ImGui::GetColorU32(ImGuiCol_Border);
+    dl->AddRectFilled(winPos, panelMax, ImGui::GetColorU32(IM_COL32(7,7,9,255)), 12);
+    dl->AddRect(winPos, panelMax, border, 12);
 
     if (triMode) {
-        
         const float thirdW = pw / 3.0f;
-        const float boxH = ph * 0.36f;
-        const float boxW = boxH * 0.48f;
-        const float boneScale = boxH / 160.0f;
-        const float boxTop = winPos.y + ph * 0.16f;
-
-        
-        float div1 = winPos.x + thirdW;
-        float div2 = winPos.x + thirdW * 2.0f;
-        dl->AddLine(ImVec2(div1, winPos.y + 4), ImVec2(div1, winPos.y + ph - 4),
-                    IM_COL32(50, 50, 50, 180), 1.0f);
-        dl->AddLine(ImVec2(div2, winPos.y + 4), ImVec2(div2, winPos.y + ph - 4),
-                    IM_COL32(50, 50, 50, 180), 1.0f);
-
-        
-        float cx1 = winPos.x + thirdW * 0.5f;
-        ImU32 defCol = Col4(g::espBoxColor);
-        DrawPlayerSilhouette(dl, cx1, boxTop, boxW, boxH, boneScale,
-                             defCol, true, winPos.y + ph - 22, false);
-
-        
-        float cx2 = winPos.x + thirdW * 1.5f;
-        ImU32 visCol = Col4(g::espVisibleColor);
-        DrawPlayerSilhouette(dl, cx2, boxTop, boxW, boxH, boneScale,
-                             visCol, true, winPos.y + ph - 22);
-
-        
-        float cx3 = winPos.x + thirdW * 2.5f;
-        ImU32 hidCol = Col4(g::espHiddenColor);
-        DrawPlayerSilhouette(dl, cx3, boxTop, boxW, boxH, boneScale,
-                             hidCol, true, winPos.y + ph - 22);
-
-        
-    const char* defLabel = KEVQ_TR("Default");
-    const char* visLabel = KEVQ_TR("Visible");
-    const char* hidLabel = KEVQ_TR("Hidden");
-        ImVec2 dlSize = ImGui::CalcTextSize(defLabel);
-        ImVec2 vlSize = ImGui::CalcTextSize(visLabel);
-        ImVec2 hlSize = ImGui::CalcTextSize(hidLabel);
-        float labelY = winPos.y + ph - dlSize.y - 6;
-
-        TextShadow(dl, ImVec2(cx1 - dlSize.x * 0.5f, labelY),
-                   IM_COL32(180, 180, 180, 255), defLabel);
-        TextShadow(dl, ImVec2(cx2 - vlSize.x * 0.5f, labelY), visCol, visLabel);
-        TextShadow(dl, ImVec2(cx3 - hlSize.x * 0.5f, labelY), hidCol, hidLabel);
+        const float footer = panelMax.y - ImGui::GetFontSize() - 18;
+        const auto& settings = g::espSettings;
+        const auto& options = settings.presentation;
+        const float previewFont = std::min(ImGui::GetFontSize(),std::max(13.f,thirdW*0.09f));
+        const bool hasFlags = settings.flags || settings.distance;
+        const float flagSize = settings.flagDefusingSize > 4 ? settings.flagDefusingSize : previewFont;
+        auto* labelFont = g::fontOverlayText ? g::fontOverlayText : ImGui::GetFont();
+        const float textWidth = settings.flags && settings.flagDefusing
+            ? labelFont->CalcTextSizeA(flagSize,FLT_MAX,0,"Defuse 4.5s").x : previewFont*3.5f;
+        const float iconWidth = options.flagsStyle && g::fontUiIcons ? flagSize+3 : 0;
+        const float gutter = hasFlags ? std::min(textWidth+iconWidth+12,thirdW*0.61f) : 18.f;
+        const float boxW = std::max(1.f,std::min(ph*0.19f,thirdW-gutter-18));
+        const float boxH = boxW/0.48f;
+        const float boxTop = winPos.y + (footer-winPos.y-boxH)*0.38f;
+        const float shift = (options.flagsSide == 0 ? 1.f : -1.f)*(gutter-18)*0.5f;
+        dl->AddLine({winPos.x+1,footer},{panelMax.x-1,footer},border);
+        const char* labels[] = { KEVQ_TR("Default"), KEVQ_TR("Visible"), KEVQ_TR("Hidden") };
+        const ImU32 colors[] = { Col4(g::espBoxColor), Col4(g::espVisibleColor), Col4(g::espHiddenColor) };
+        for (int i=0; i<3; ++i) {
+            const float left = winPos.x + thirdW*i;
+            const float center = left + thirdW*0.5f;
+            if (i) dl->AddLine({left,winPos.y+10},{left,footer-10},border);
+            dl->PushClipRect({left+3,winPos.y+3},{left+thirdW-3,footer-3},true);
+            ImGui::PushFont(nullptr,previewFont);
+            DrawPlayerSilhouette(dl,center+shift,boxTop,boxW,boxH,boxH/160.f,
+                colors[i],true,footer-4,i!=0);
+            ImGui::PopFont();
+            dl->PopClipRect();
+            const auto labelSize = ImGui::CalcTextSize(labels[i]);
+            const float x = center - (labelSize.x + 13)*0.5f;
+            const float cy = (footer+panelMax.y)*0.5f;
+            dl->AddCircleFilled({x+3,cy},3,colors[i],16);
+            dl->AddText({x+13,cy-labelSize.y*0.5f},ImGui::GetColorU32(ImGuiCol_Text),labels[i]);
+        }
     } else {
-        
         const float boxH = ph * 0.44f;
         const float boxW = boxH * 0.48f;
         const float boneScale = boxH / 160.0f;
         const float cx = winPos.x + pw * 0.5f;
         const float boxTop = winPos.y + ph * 0.18f;
-
-        ImU32 entityCol = Col4(g::espBoxColor);
-
+        dl->PushClipRect({winPos.x+3,winPos.y+3},{panelMax.x-3,panelMax.y-3},true);
         DrawPlayerSilhouette(dl, cx, boxTop, boxW, boxH, boneScale,
-                             entityCol, true, winPos.y + ph);
+                             Col4(g::espBoxColor), true, panelMax.y);
 
-        
         if (g::espOffscreenArrows) {
             ImU32 arrowCol = Col4(g::espOffscreenColor);
             const float sz = std::clamp(g::espOffscreenSize, 6.0f, 36.0f);
@@ -382,10 +353,9 @@ void ui::RenderEspPreview()
             dl->AddTriangleFilled(p1, p2, p3, arrowCol);
             dl->AddTriangle(p1, p2, p3, IM_COL32(0, 0, 0, 200), 1.5f);
         }
+        dl->PopClipRect();
     }
 
     ImGui::Dummy(avail);
     ImGui::End();
-    ImGui::PopStyleColor(5);
-    ImGui::PopStyleVar(3);
 }

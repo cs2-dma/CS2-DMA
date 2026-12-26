@@ -4,6 +4,7 @@
 #include "app/Core/build_info.h"
 #include "app/Localization/localization.h"
 #include "app/UI/MenuShell/menu_utils.h"
+#include "app/UI/MenuShell/ui_widgets.h"
 #include <imgui.h>
 
 namespace ui
@@ -32,15 +33,22 @@ namespace ui
                 ImGui::TextDisabled("HTTP %u | OS %u | %llu ms", status.httpStatus, status.systemError,
                     static_cast<unsigned long long>(status.elapsedMs));
             ImGui::BeginDisabled(!status.canCheck);
-            if (ImGui::Button(KEVQ_TR("Check releases"))) app::updates::RequestCheck();
+            if (widgets::Button(KEVQ_TR("Check releases"), {0,0})) app::updates::RequestCheck();
             ImGui::EndDisabled();
-            ImGui::TextWrapped("%s", KEVQ_TR("Checked in the background at startup and every 30 minutes. Manual checks have a 60-second cooldown."));
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                const char* hint = KEVQ_TR("Check now. Automatic checks run at startup and every 30 minutes.");
+                if (status.checking) hint = KEVQ_TR("Checking releases...");
+                else if (!status.canCheck) hint = status.state == State::RateLimited
+                    ? KEVQ_TR("GitHub rate limit; check will retry later")
+                    : KEVQ_TR("Release check unavailable; application can continue");
+                ImGui::SetTooltip("%s", hint);
+            }
         } else if (status.updateAvailable) {
             ImGui::TextColored(ImVec4(0.95f, 0.77f, 0.35f, 1.0f), "%s: %s",
                 KEVQ_TR("A new version is available"), status.latestTag.c_str());
         }
         if (status.updateAvailable && !status.releaseUrl.empty()) {
-            if (ImGui::Button(KEVQ_TR("Open release page")))
+            if (widgets::Button(KEVQ_TR("Open release page"), {0,0}))
                 ui::menu_utils::OpenExternal(status.releaseUrl);
         }
         ImGui::PopID();

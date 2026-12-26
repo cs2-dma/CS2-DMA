@@ -185,8 +185,13 @@ namespace esp::data
         uintptr_t networkClient,
         uint64_t sessionGeneration,
         uint64_t nowUs,
-        bool inactiveAlreadyConfirmed = false)
+        bool inactiveAlreadyConfirmed = false,
+        bool sampleValid = true)
     {
+        if (!sampleValid) {
+            ClearPendingSceneTransition(state);
+            return {};
+        }
         if (!state.initialized) {
             state.initialized = true;
             state.committedMatchLike = false;

@@ -22,7 +22,7 @@
                 const int i = inventoryPlayerSlots[inventorySlotIdx];
                 if (!pawns[i])
                     continue;
-                mem.AddScatterReadRequest(handle,
+                queueInventoryRead(handle,
                     pawns[i] + ofs.C_BasePlayerPawn_m_pWeaponServices,
                     &weaponServices[i], sizeof(uintptr_t));
                 queuedActiveReads = true;
@@ -32,7 +32,7 @@
             const int i = inventoryPlayerSlots[inventorySlotIdx];
             if (!s_cachedWeaponServicesResolved[i])
                 continue;
-            mem.AddScatterReadRequest(handle,
+            queueInventoryRead(handle,
                 s_cachedWeaponServicesResolved[i] + ofs.CPlayer_WeaponServices_m_hActiveWeapon,
                 &activeWeaponHandles[i], sizeof(uint32_t),
                 &activeWeaponHandleBytesRead[i]);
@@ -56,12 +56,12 @@
                     ofs.C_EconEntity_m_AttributeManager +
                     ofs.C_AttributeContainer_m_Item +
                     ofs.C_EconItemView_m_iItemDefinitionIndex;
-                mem.AddScatterReadRequest(handle, itemDefAddr, &activeMetaWeaponIds[i], sizeof(uint16_t),
+                queueInventoryRead(handle, itemDefAddr, &activeMetaWeaponIds[i], sizeof(uint16_t),
                     &activeWeaponIdBytesRead[i]);
                 activeMetaRefreshSlots[i] = true;
             }
             if (ofs.C_BasePlayerWeapon_m_iClip1 > 0)
-                mem.AddScatterReadRequest(
+                queueInventoryRead(
                     handle,
                     cachedEntity + ofs.C_BasePlayerWeapon_m_iClip1,
                     &ammoClips[i],
@@ -71,7 +71,7 @@
         }
 
         if (queuedActiveReads) {
-            if (!mem.ExecuteReadScatter(handle)) {
+            if (!executeInventoryReads(handle)) {
                 weaponHandleChainFailures = 1;
                 memcpy(weaponServices, s_cachedWeaponServicesResolved, sizeof(weaponServices));
                 memcpy(activeWeaponHandles, s_cachedActiveWeaponHandles, sizeof(activeWeaponHandles));
@@ -132,13 +132,13 @@
                         if (!weaponServiceChanged[i] || !weaponServices[i])
                             continue;
                         activeWeaponHandleBytesRead[i] = 0;
-                        mem.AddScatterReadRequest(handle,
+                        queueInventoryRead(handle,
                             weaponServices[i] + ofs.CPlayer_WeaponServices_m_hActiveWeapon,
                             &activeWeaponHandles[i], sizeof(uint32_t),
                             &activeWeaponHandleBytesRead[i]);
                         queuedHandleRefresh = true;
                     }
-                    if (queuedHandleRefresh && !mem.ExecuteReadScatter(handle)) {
+                    if (queuedHandleRefresh && !executeInventoryReads(handle)) {
                         weaponHandleChainFailures = std::max(weaponHandleChainFailures, 1);
                         for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
                             const int i = inventoryPlayerSlots[inventorySlotIdx];
@@ -219,12 +219,12 @@
                                 if (!missingEntityBlocks[block])
                                     continue;
                                 s_entityBlockCache.Invalidate(block);
-                                mem.AddScatterReadRequest(handle,
+                                queueInventoryRead(handle,
                                     entityList + 0x10 + 8 * block,
                                     &s_entityBlockCache.blocks[block], sizeof(uintptr_t));
                                 queuedEntryRefresh = true;
                             }
-                            if (queuedEntryRefresh && !mem.ExecuteReadScatter(handle)) {
+                            if (queuedEntryRefresh && !executeInventoryReads(handle)) {
                                 weaponEntryFailures = 1;
                                 for (uint32_t block = 0; block < EntityBlockCache::kBlockCount; ++block) {
                                     if (missingEntityBlocks[block])
@@ -273,12 +273,12 @@
                                 if (!isValidEntityHandle(weaponHandle) || !activeWeaponEntries[i])
                                     continue;
                                 const uint32_t slot = weaponHandle & kEntitySlotMask;
-                                mem.AddScatterReadRequest(handle,
+                                queueInventoryRead(handle,
                                     activeWeaponEntries[i] + s_activeEntitySlotSize * slot,
                                     &activeWeapons[i], sizeof(uintptr_t));
                                 queuedEntityRefresh = true;
                             }
-                            if (queuedEntityRefresh && !mem.ExecuteReadScatter(handle)) {
+                            if (queuedEntityRefresh && !executeInventoryReads(handle)) {
                                 weaponEntityFailures = 1;
                                 for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
                                     const int i = inventoryPlayerSlots[inventorySlotIdx];
@@ -327,18 +327,18 @@
                                     ofs.C_AttributeContainer_m_Item +
                                     ofs.C_EconItemView_m_iItemDefinitionIndex;
                                 activeWeaponIdBytesRead[i] = 0;
-                                mem.AddScatterReadRequest(handle, itemDefAddr, &weaponIds[i], sizeof(uint16_t),
+                                queueInventoryRead(handle, itemDefAddr, &weaponIds[i], sizeof(uint16_t),
                                     &activeWeaponIdBytesRead[i]);
                                 queuedMetaRefresh = true;
                                 if (ofs.C_BasePlayerWeapon_m_iClip1 > 0)
-                                    mem.AddScatterReadRequest(
+                                    queueInventoryRead(
                                         handle,
                                         weaponEntity + ofs.C_BasePlayerWeapon_m_iClip1,
                                         &ammoClips[i],
                                         sizeof(int),
                                         &activeAmmoClipBytesRead[i]);
                             }
-                            if (queuedMetaRefresh && !mem.ExecuteReadScatter(handle)) {
+                            if (queuedMetaRefresh && !executeInventoryReads(handle)) {
                                 weaponMetaFailures = 1;
                                 for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
                                     const int i = inventoryPlayerSlots[inventorySlotIdx];

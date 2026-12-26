@@ -4,6 +4,7 @@
 #include "Features/ESP/esp_helpers.h"
 #include "Features/ESP/weapon_catalog.h"
 #include "Features/ESP/Render/draw_policy.h"
+#include "Features/ESP/DataReader/world_marker_policy.h"
 #include "Features/ESP/Render/bar_labels.h"
 #include "Features/ESP/Render/player_bars.h"
 #include "Features/ESP/Render/player_labels.h"
@@ -20,7 +21,6 @@
 #include "Features/Radar/map_registry.h"
 #include "Game/Offsets/runtime_offsets.h"
 #include "Game/Schema/structs.h"
-#include <DMALibrary/Memory/Memory.h>
 #include <imgui.h>
 #include <algorithm>
 #include <array>

@@ -1,7 +1,9 @@
     
     bool worldScanFoundC4 = false;
     uintptr_t worldScanC4Entity = 0;
+    uintptr_t worldScanPlantedC4Entity = 0;
     Vector3 worldScanC4Pos = {};
+    uint64_t worldScanC4PositionUs = 0;
     int worldScanC4OwnerIdx = -1;
     bool worldScanC4OwnerAlive = false;
     bool worldScanC4OwnerNearby = false;
@@ -27,9 +29,12 @@
     const bool wantsWorldProjectiles = wantsEspWorld && wantsEspWorldProjectiles;
     const bool wantsWorldUtilityMarkers = wantsEspWorld || webRadarDemandActive;
     const bool wantsWorldUtilityData = wantsWorldUtilityMarkers || wantsWorldProjectiles;
-    const bool wantsWorldIdentityData =
-        wantsWorldUtilityData || wantsDroppedItemMarkers;
     const bool wantsBombConsumers = wantsEspBombInfo || wantsRadarShowBomb || webRadarDemandActive;
+    const bool plantedBombRescueNeeded =
+        wantsBombConsumers && bombPlantedByRules &&
+        (!s_bombState.planted || !s_bombState.ticking || !isValidWorldPos(s_bombState.position));
+    const bool wantsWorldIdentityData =
+        wantsWorldUtilityData || wantsDroppedItemMarkers || plantedBombRescueNeeded;
     const bool wantsWorldOwnerHandles =
         wantsWorldProjectiles ||
         wantsDroppedItemMarkers ||
@@ -37,12 +42,19 @@
     bool worldScanAttempted = false;
     bool worldScanOk = false;
     uint64_t worldMarkerReadGapHolds = 0;
+    uint64_t worldMarkerCapacityDrops = 0;
     uint64_t worldPositionReadMisses = 0;
     static int s_worldBombCandidateSlots[8] = {};
     static uint8_t s_worldBombCandidateSlotCount = 0;
 
     #include "world_parts/world_domain_scheduler.inl"
     if (shouldScanWorld && entityList && ofs.CGameSceneNode_m_vecAbsOrigin > 0 && highestEntityIndex >= esp::data::kFirstWorldEntitySlot) {
+        if (reservedWorldLane && heavyWorldScanDue)
+            s_worldReadScheduleStats[esp::data::WorldReservedScans].fetch_add(1, std::memory_order_relaxed);
+        if (worldUrgentNow && optionalWorldLaneCollision)
+            s_worldReadScheduleStats[esp::data::WorldUrgentCollisions].fetch_add(1, std::memory_order_relaxed);
+        if (forceBombWorldDiscovery)
+            s_lastWorldBombDiscoveryAttemptUs = nowUs;
         static bool s_warnedSmokeTickOffset = false;
         static bool s_warnedSmokeActiveOffset = false;
         static bool s_warnedInfernoTickOffset = false;
@@ -69,6 +81,9 @@
             logUpdateDataIssue("scatter_20", "missing_offset_explode_tick_begin");
         }
 
+        QueryThreadCycleTime(GetCurrentThread(), &worldBeginCycles);
+        worldPass.sinceUs = _stageBoneEnd;
+        worldPass.Step(WorldPhase::Primary, TickNowUs());
         #include "world_parts/world_read_context.inl"
 
         
@@ -76,7 +91,8 @@
             worldDomainActiveUtilityDue &&
             (!heavyWorldCadence || (nowUs - s_lastWorldUtilityDetailScanUs) >= effectiveWorldUtilityDetailIntervalUs);
         const bool shouldReadWorldIdentityProbeDetails =
-            (worldDomainActiveUtilityDue || worldDomainDroppedItemsDue) &&
+            (worldDomainActiveUtilityDue || worldDomainDroppedItemsDue ||
+                (plantedBombRescueNeeded && worldDomainBombRescueDue)) &&
             (!heavyWorldCadence ||
              (nowUs - s_lastWorldUtilityProbeScanUs) >=
                  effectiveWorldUtilityProbeIntervalUs);
@@ -87,12 +103,20 @@
         
         
         static uintptr_t s_cachedWorldSceneNodes[kMaxTrackedWorldEntities + 1] = {};
+        static uintptr_t s_cachedWorldIdentities[kMaxTrackedWorldEntities + 1] = {};
+        static uintptr_t s_cachedWorldDesignerNamePtrs[kMaxTrackedWorldEntities + 1] = {};
+        static uintptr_t s_cachedWorldNullNodeRefs[kMaxTrackedWorldEntities + 1] = {};
+        static uint64_t s_cachedWorldNullNodeAtUs[kMaxTrackedWorldEntities + 1] = {};
+        static uint8_t s_cachedWorldConfirmedIrrelevant[kMaxTrackedWorldEntities + 1] = {};
         static uint32_t s_cachedWorldOwnerHandles[kMaxTrackedWorldEntities + 1] = {};
         static uint8_t s_cachedWorldOwnerEvidence[kMaxTrackedWorldEntities + 1] = {};
         static uint64_t s_cachedWorldOwnerSampleUs[kMaxTrackedWorldEntities + 1] = {};
         static Vector3 s_cachedWorldPositions[kMaxTrackedWorldEntities + 1] = {};
         static uint64_t s_cachedWorldPositionSampleUs[kMaxTrackedWorldEntities + 1] = {};
         static uint64_t s_worldIdentityRetryUs[kMaxTrackedWorldEntities + 1] = {};
+        static uint64_t s_cachedWorldUnspecifiedFirstSeenUs[kMaxTrackedWorldEntities + 1] = {};
+        static uint64_t s_cachedWorldUnspecifiedLastProbeUs[kMaxTrackedWorldEntities + 1] = {};
+        static uint64_t s_lastUnspecifiedEntitySeenUs = 0;
         static uint32_t s_worldIdentityValidationCursor = 0;
         static uint64_t s_worldDetailCacheResetSerial = 0;
         {
@@ -100,12 +124,20 @@
             if (s_worldDetailCacheResetSerial != detailResetSerial) {
                 s_worldDetailCacheResetSerial = detailResetSerial;
                 memset(s_cachedWorldSceneNodes, 0, sizeof(s_cachedWorldSceneNodes));
+                memset(s_cachedWorldIdentities, 0, sizeof(s_cachedWorldIdentities));
+                memset(s_cachedWorldDesignerNamePtrs, 0, sizeof(s_cachedWorldDesignerNamePtrs));
+                memset(s_cachedWorldNullNodeRefs, 0, sizeof(s_cachedWorldNullNodeRefs));
+                memset(s_cachedWorldNullNodeAtUs, 0, sizeof(s_cachedWorldNullNodeAtUs));
+                memset(s_cachedWorldConfirmedIrrelevant, 0, sizeof(s_cachedWorldConfirmedIrrelevant));
                 memset(s_cachedWorldOwnerHandles, 0, sizeof(s_cachedWorldOwnerHandles));
                 memset(s_cachedWorldOwnerEvidence, 0, sizeof(s_cachedWorldOwnerEvidence));
                 memset(s_cachedWorldOwnerSampleUs, 0, sizeof(s_cachedWorldOwnerSampleUs));
                 memset(s_cachedWorldPositions, 0, sizeof(s_cachedWorldPositions));
                 memset(s_cachedWorldPositionSampleUs, 0, sizeof(s_cachedWorldPositionSampleUs));
                 memset(s_worldIdentityRetryUs, 0, sizeof(s_worldIdentityRetryUs));
+                memset(s_cachedWorldUnspecifiedFirstSeenUs, 0, sizeof(s_cachedWorldUnspecifiedFirstSeenUs));
+                memset(s_cachedWorldUnspecifiedLastProbeUs, 0, sizeof(s_cachedWorldUnspecifiedLastProbeUs));
+                s_lastUnspecifiedEntitySeenUs = 0;
                 s_worldIdentityValidationCursor = 0;
             }
         }
@@ -212,6 +244,7 @@
         int cachedUnknownIdentityRefreshCount = 0;
         constexpr int kMaxWorldIdentityRefreshesPerScan = 12;
         constexpr uint64_t kUnknownIdentityRetryIntervalUs = 1000000u;
+        constexpr uint64_t kPendingDroppedIdentityRetryIntervalUs = 200000u;
         constexpr uint64_t kKnownIdentityValidationIntervalUs = 250000u;
 
         
@@ -228,6 +261,53 @@
         
         {
             
+            constexpr int kMaxPagesPerBlock = 17;
+            constexpr int kSlotPageCount = kMaxTrackedWorldBlocks * kMaxPagesPerBlock;
+            struct SlotPageRead {
+                std::array<std::byte, esp::data::kWorldSlotPageBytes> data;
+                DWORD completed;
+            };
+            static thread_local SlotPageRead slotPageReads[kSlotPageCount];
+            std::array<esp::data::WorldSlotPageSpan, kSlotPageCount> slotSpans{};
+            std::array<size_t, kSlotPageCount> spanSizes{};
+            const bool canBatchSlots = worldCandidateCount >= 32 &&
+                s_activeEntitySlotSize >= 0x70 && s_activeEntitySlotSize <= 0x78 &&
+                (s_activeEntitySlotSize % sizeof(uintptr_t)) == 0;
+            auto slotAddress = [&](int idx) -> uintptr_t {
+                const int b = idx >> 9;
+                return b < s_cachedWorldBlockCount && s_cachedWorldBlocks[b] != 0
+                    ? app::memory_address::SanitizeGamePointer(
+                        s_cachedWorldBlocks[b] + s_activeEntitySlotSize * (idx & kEntitySlotMask)) : 0;
+            };
+            auto slotPageKey = [&](int idx, uintptr_t address) {
+                const int b = idx >> 9;
+                const auto page = address / esp::data::kWorldSlotPageBytes -
+                    s_cachedWorldBlocks[b] / esp::data::kWorldSlotPageBytes;
+                return b * kMaxPagesPerBlock + static_cast<int>(page);
+            };
+            if (canBatchSlots) {
+                for (int c = 0; c < worldCandidateCount; ++c) {
+                    const int idx = s_worldCandidateIndices[c];
+                    const auto address = slotAddress(idx);
+                    if (app::memory_address::IsLikelyGamePointer(address))
+                        slotSpans[slotPageKey(idx, address)].Include(address);
+                }
+                uint64_t pages = 0, collapsed = 0;
+                for (int i = 0; i < kSlotPageCount; ++i) {
+                    const auto size = slotSpans[i].Size();
+                    if (!size) continue;
+                    spanSizes[i] = size;
+                    mem.AddScatterReadRequest(handle, slotSpans[i].first, slotPageReads[i].data.data(),
+                        size, &slotPageReads[i].completed);
+                    ++pages;
+                    collapsed += slotSpans[i].count - 1u;
+                }
+                if (pages != 0) {
+                    s_worldReadScheduleStats[esp::data::WorldPageSpans].fetch_add(pages, std::memory_order_relaxed);
+                    s_worldReadScheduleStats[esp::data::WorldSlotsCollapsed].fetch_add(collapsed, std::memory_order_relaxed);
+                }
+            }
+
             for (int b = 0; b < blockCount; ++b) {
                 mem.AddScatterReadRequest(
                     handle,
@@ -240,15 +320,14 @@
             
             for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
                 const int idx = s_worldCandidateIndices[candidateIdx];
-                const int blockIdx = idx >> 9;
-                if (blockIdx < 0 || blockIdx >= s_cachedWorldBlockCount)
+                const auto address = slotAddress(idx);
+                if (!address)
                     continue;
-                const uintptr_t cachedBlock = s_cachedWorldBlocks[blockIdx];
-                if (!cachedBlock)
+                if (canBatchSlots && spanSizes[slotPageKey(idx, address)] != 0)
                     continue;
                 mem.AddScatterReadRequest(
                     handle,
-                    cachedBlock + s_activeEntitySlotSize * (static_cast<uint32_t>(idx) & kEntitySlotMask),
+                    address,
                     &worldEntities[idx],
                     sizeof(uintptr_t),
                     &worldEntityReadBytes[idx]);
@@ -299,6 +378,9 @@
                 const bool cachedDroppedItemCandidate =
                     worldDomainDroppedItemsDue &&
                     esp::data::IsDroppedWorldItem(cachedItemId, cachedExactClass);
+                const bool pendingDroppedIdentity = worldDomainDroppedItemsDue &&
+                    cachedExactClass == esp::data::WorldEntityClass::Unknown &&
+                    esp::weapons::IsDroppedWeaponItemId(cachedItemId);
                 const bool cachedUtilityCandidate =
                     worldDomainActiveUtilityDue &&
                     (isUtilityWorldItemId(cachedItemId) ||
@@ -308,6 +390,18 @@
                      cachedKnownInfernoSubclass ||
                      cachedKnownMolotovProjectileSubclass ||
                      s_worldUtilityHasHistory[idx]);
+                const bool cachedWeaponHeld =
+                    cachedDroppedItemCandidate &&
+                    !cachedBombCandidate &&
+                    !cachedUtilityCandidate &&
+                    ofs.C_BaseEntity_m_hOwnerEntity > 0 &&
+                    static_cast<esp::data::WorldOwnerEvidence>(s_cachedWorldOwnerEvidence[idx]) ==
+                        esp::data::WorldOwnerEvidence::Held &&
+                    esp::data::IsWorldOwnerEvidenceFresh(
+                        esp::data::WorldOwnerEvidence::Held,
+                        s_cachedWorldOwnerSampleUs[idx], nowUs);
+                const uint64_t knownValidationIntervalUs =
+                    cachedWeaponHeld ? 1000000u : kKnownIdentityValidationIntervalUs;
                 const bool cachedIdentityRetryDue =
                     esp::data::ShouldRetryWorldIdentity(
                         shouldReadWorldIdentityProbeDetails,
@@ -316,11 +410,13 @@
                         wantsWorldIdentityData,
                         s_worldIdentityRetryUs[idx],
                         nowUs,
-                        kUnknownIdentityRetryIntervalUs) ||
+                        pendingDroppedIdentity ? kPendingDroppedIdentityRetryIntervalUs :
+                            (s_cachedWorldConfirmedIrrelevant[idx] != 0u ? 5000000u :
+                                kUnknownIdentityRetryIntervalUs)) ||
                     ((worldDomainDroppedItemsDue || worldDomainActiveUtilityDue || worldDomainSlowDiscoveryDue) &&
                      cachedExactClass != esp::data::WorldEntityClass::Unknown &&
                      (s_worldIdentityRetryUs[idx] == 0u || nowUs < s_worldIdentityRetryUs[idx] ||
-                      nowUs - s_worldIdentityRetryUs[idx] >= kKnownIdentityValidationIntervalUs));
+                      nowUs - s_worldIdentityRetryUs[idx] >= knownValidationIntervalUs));
                 const bool cachedIdentityRefreshCandidate =
                     cachedIdentityRetryDue &&
                     cachedIdentityRetryCount <
@@ -332,7 +428,8 @@
                     continue;
 
                 
-                if (ofs.CGameSceneNode_m_vecAbsOrigin > 0 && isLikelyGamePointer(cachedSceneNode)) {
+                if ((cachedBombCandidate || (cachedDroppedItemCandidate && !cachedWeaponHeld) || cachedUtilityCandidate) &&
+                    ofs.CGameSceneNode_m_vecAbsOrigin > 0 && isLikelyGamePointer(cachedSceneNode)) {
                     mem.AddScatterReadRequest(
                         handle,
                         cachedSceneNode + ofs.CGameSceneNode_m_vecAbsOrigin,
@@ -343,7 +440,7 @@
                 }
                 // Revalidate cached coordinate owners in the existing batch. A
                 // stable entity address does not guarantee a stable scene node.
-                if ((cachedBombCandidate || cachedDroppedItemCandidate ||
+                if ((cachedBombCandidate || (cachedDroppedItemCandidate && !cachedWeaponHeld) ||
                      (cachedUtilityCandidate && shouldReadWorldUtilityDetails)) &&
                     ofs.C_BaseEntity_m_pGameSceneNode > 0) {
                     worldSceneNodeRefreshRequested[idx] = 1u;
@@ -380,7 +477,7 @@
                         sizeof(uint32_t),
                         &worldDropTickReadBytes[idx]);
                 }
-                if (cachedBombCandidate || cachedDroppedItemCandidate) {
+                if (cachedBombCandidate || (cachedDroppedItemCandidate && !cachedWeaponHeld)) {
                     mem.AddScatterReadRequest(
                         handle,
                         cachedSceneNode + 0x10u,
@@ -443,6 +540,24 @@
                             &worldIdentities[idx],
                             sizeof(uintptr_t),
                             &worldIdentityReadBytes[idx]);
+                        if (wantsWorldIdentityData && ofs.CEntityIdentity_m_designerName > 0 &&
+                            isLikelyGamePointer(s_cachedWorldIdentities[idx])) {
+                            mem.AddScatterReadRequest(
+                                handle,
+                                s_cachedWorldIdentities[idx] + ofs.CEntityIdentity_m_designerName,
+                                &worldDesignerNamePtrs[idx],
+                                sizeof(uintptr_t),
+                                &worldDesignerNamePtrReadBytes[idx]);
+                            if (esp::data::IsWorldDesignerNamePointerSample(
+                                    s_cachedWorldDesignerNamePtrs[idx], sizeof(uintptr_t))) {
+                                mem.AddScatterReadRequest(
+                                    handle,
+                                    s_cachedWorldDesignerNamePtrs[idx],
+                                    worldDesignerNames[idx],
+                                    sizeof(worldDesignerNames[idx]) - 1u,
+                                    &worldDesignerNameReadBytes[idx]);
+                            }
+                        }
                         ++cachedIdentityRefreshCount;
                     }
                 }
@@ -526,6 +641,33 @@
                         entityRefreshBatchOk,
                         completedEntityReads);
                 } else {
+                    uint64_t retriedSlots = 0;
+                    if (canBatchSlots) {
+                        for (int c = 0; c < worldCandidateCount; ++c) {
+                            const int idx = s_worldCandidateIndices[c];
+                            const auto address = slotAddress(idx);
+                            if (!address)
+                                continue;
+                            const int page = slotPageKey(idx, address);
+                            if (spanSizes[page] == 0)
+                                continue;
+                            if (slotPageReads[page].completed == spanSizes[page]) {
+                                std::memcpy(&worldEntities[idx],
+                                    slotPageReads[page].data.data() + (address - slotSpans[page].first),
+                                    sizeof(uintptr_t));
+                                worldEntityReadBytes[idx] = sizeof(uintptr_t);
+                            } else if (worldBlockReadBytes[idx >> 9] == sizeof(uintptr_t)) {
+                                mem.AddScatterReadRequest(handle, address, &worldEntities[idx],
+                                    sizeof(uintptr_t), &worldEntityReadBytes[idx]);
+                                ++retriedSlots;
+                            }
+                        }
+                        if (retriedSlots != 0) {
+                            executeOptionalScatterRead();
+                            s_worldReadScheduleStats[esp::data::WorldSlotsRetried].fetch_add(
+                                retriedSlots, std::memory_order_relaxed);
+                        }
+                    }
                     
                     for (int b = 0; b < blockCount; ++b)
                         s_cachedWorldBlocks[b] = worldBlocks[b];
@@ -544,50 +686,209 @@
 
 
 
+        static thread_local int s_skippedNullNodeSlots[kMaxTrackedWorldEntities + 1];
+        int skippedNullNodeCount = 0;
+        int nullNodeRechecksRemaining = 2;
+        if (worldScanOk) {
+            for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
+                const int idx = s_worldCandidateIndices[candidateIdx];
+                if (!app::memory_address::IsCompleteGamePointerSample(
+                        worldEntities[idx], worldEntityReadBytes[idx]))
+                    continue;
+                if (worldEntities[idx] == 0 || worldEntities[idx] != s_cachedWorldNullNodeRefs[idx]) {
+                    s_cachedWorldNullNodeRefs[idx] = 0;
+                    s_cachedWorldNullNodeAtUs[idx] = 0;
+                    continue;
+                }
+                const bool recheckDue =
+                    s_cachedWorldNullNodeAtUs[idx] == 0u ||
+                    nowUs < s_cachedWorldNullNodeAtUs[idx] ||
+                    (nowUs - s_cachedWorldNullNodeAtUs[idx]) >= 2500000u;
+                if (recheckDue && nullNodeRechecksRemaining > 0) {
+                    --nullNodeRechecksRemaining;
+                    s_cachedWorldNullNodeRefs[idx] = 0;
+                    s_cachedWorldNullNodeAtUs[idx] = 0;
+                    continue;
+                }
+                s_skippedNullNodeSlots[skippedNullNodeCount++] = idx;
+                worldEntities[idx] = 0;
+            }
+        }
+
+        if (cachedIdentityRefreshCount > 0) {
+            for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
+                const int idx = s_worldCandidateIndices[candidateIdx];
+                if (s_identityRefreshMask[idx] == 0u)
+                    continue;
+                if (!worldScanOk || worldEntities[idx] != s_worldEntityRefs[idx] ||
+                    !esp::data::IsWorldDesignerNamePointerSample(
+                        worldIdentities[idx], worldIdentityReadBytes[idx]) ||
+                    worldIdentities[idx] != s_cachedWorldIdentities[idx]) {
+                    worldDesignerNamePtrs[idx] = 0;
+                    worldDesignerNamePtrReadBytes[idx] = 0;
+                    worldDesignerNameReadBytes[idx] = 0;
+                    std::memset(worldDesignerNames[idx], 0, sizeof(worldDesignerNames[idx]));
+                } else if (!esp::data::IsWorldDesignerNamePointerSample(
+                        worldDesignerNamePtrs[idx], worldDesignerNamePtrReadBytes[idx]) ||
+                    worldDesignerNamePtrs[idx] != s_cachedWorldDesignerNamePtrs[idx]) {
+                    worldDesignerNameReadBytes[idx] = 0;
+                    std::memset(worldDesignerNames[idx], 0, sizeof(worldDesignerNames[idx]));
+                }
+            }
+        }
+
+        worldPass.Step(WorldPhase::Classification, TickNowUs());
         #include "world_parts/world_read_identity.inl"
+
+        for (int skippedIdx = 0; skippedIdx < skippedNullNodeCount; ++skippedIdx) {
+            const int idx = s_skippedNullNodeSlots[skippedIdx];
+            worldEntities[idx] = s_cachedWorldNullNodeRefs[idx];
+            worldEntityReadComplete[idx] = 1u;
+            worldBasicDetailsComplete[idx] = 0u;
+        }
+
+        if (worldScanOk && (newEntityCount > 0 || cachedIdentityRefreshCount > 0)) {
+            for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
+                const int idx = s_worldCandidateIndices[candidateIdx];
+                if (!worldEntityReadComplete[idx] || !worldEntities[idx])
+                    continue;
+                if (worldDetailsReadQueued[idx] != 0u && worldEntities[idx] != s_worldEntityRefs[idx]) {
+                    s_cachedWorldIdentities[idx] = 0;
+                    s_cachedWorldDesignerNamePtrs[idx] = 0;
+                    s_cachedWorldNullNodeRefs[idx] = 0;
+                    s_cachedWorldNullNodeAtUs[idx] = 0;
+                    s_cachedWorldConfirmedIrrelevant[idx] = 0;
+                    s_cachedWorldUnspecifiedFirstSeenUs[idx] = 0;
+                    s_cachedWorldUnspecifiedLastProbeUs[idx] = 0;
+                    s_worldIdentityRetryUs[idx] = 0;
+                }
+                if (esp::data::IsWorldDesignerNamePointerSample(
+                        worldIdentities[idx], worldIdentityReadBytes[idx])) {
+                    s_cachedWorldIdentities[idx] = worldIdentities[idx];
+                }
+                if (esp::data::IsWorldDesignerNamePointerSample(
+                        worldDesignerNamePtrs[idx], worldDesignerNamePtrReadBytes[idx])) {
+                    s_cachedWorldDesignerNamePtrs[idx] = worldDesignerNamePtrs[idx];
+                }
+                if (worldDetailsReadQueued[idx] != 0u || s_identityRefreshMask[idx] != 0u) {
+                    const auto dn = esp::data::ReadWorldDesignerName(
+                        worldDesignerNames[idx], sizeof(worldDesignerNames[idx]),
+                        worldDesignerNameReadBytes[idx]);
+                    const uint16_t normalizedItemId = normalizeWorldItemId(worldItemDefs[idx]);
+                    const bool unspecifiedFireName = esp::data::IsUnspecifiedFireDesignerName(dn);
+                    const bool confirmedIrrelevant =
+                        !dn.empty() &&
+                        worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Unknown) &&
+                        normalizedItemId == 0u &&
+                        !unspecifiedFireName;
+                    s_cachedWorldConfirmedIrrelevant[idx] = confirmedIrrelevant ? 1u : 0u;
+                    if (worldDetailsReadQueued[idx] != 0u &&
+                        (confirmedIrrelevant ||
+                         worldClassKinds[idx] != static_cast<uint8_t>(esp::data::WorldEntityClass::Unknown))) {
+                        s_worldIdentityRetryUs[idx] = nowUs;
+                    }
+                    if (worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Unknown) &&
+                        normalizedItemId == 0u &&
+                        unspecifiedFireName) {
+                        if (worldDetailsReadQueued[idx] != 0u &&
+                            (worldEntities[idx] != s_worldEntityRefs[idx] ||
+                             s_cachedWorldUnspecifiedFirstSeenUs[idx] == 0u)) {
+                            s_cachedWorldUnspecifiedFirstSeenUs[idx] = nowUs;
+                            s_cachedWorldUnspecifiedLastProbeUs[idx] = 0;
+                            s_lastUnspecifiedEntitySeenUs = nowUs;
+                        }
+                    } else {
+                        s_cachedWorldUnspecifiedFirstSeenUs[idx] = 0;
+                        s_cachedWorldUnspecifiedLastProbeUs[idx] = 0;
+                    }
+                    if (confirmedIrrelevant &&
+                        worldDetailsReadQueued[idx] != 0u &&
+                        worldSceneNodeReadBytes[idx] == sizeof(uintptr_t) &&
+                        worldSceneNodes[idx] == 0) {
+                        s_cachedWorldNullNodeRefs[idx] = worldEntities[idx];
+                        s_cachedWorldNullNodeAtUs[idx] = nowUs;
+                        s_worldEntityRefs[idx] = worldEntities[idx];
+                    } else {
+                        s_cachedWorldNullNodeRefs[idx] = 0;
+                        s_cachedWorldNullNodeAtUs[idx] = 0;
+                    }
+                }
+            }
+        }
 
 
         for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
             const int idx = s_worldCandidateIndices[candidateIdx];
             worldItemDefs[idx] = esp::data::CanonicalWorldItemId(worldItemDefs[idx],
                 static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]));
+            worldInfernoBurningReadBytes[idx] = 0;
+            worldInfernoBurningActive[idx] = 0;
         }
+
+        worldPass.Step(WorldPhase::Details, TickNowUs());
+        #include "world_parts/world_utility_probe.inl"
 
         struct InfernoPoseRead {
             Vector3 points[64] = {};
+            uint8_t burning[64] = {};
+            std::array<esp::data::WorldVectorReadChunk, 3> burningChunks{};
+            DWORD burningBytes[3]{};
             std::array<esp::data::WorldVectorReadChunk, 3> chunks{};
             DWORD bytes[3]{};
             int slot = 0;
+            bool probe = false;
         };
         static thread_local InfernoPoseRead infernoPoses[esp::data::kMaxUtilityEffectMarkers];
         int infernoPoseCount = 0;
-        if (worldScanOk && shouldReadWorldUtilityDetails) {
-            int smokePoseCount = 0;
+        const bool hasNewlyDiscoveredInferno = [&]() {
+            if (!wantsWorldUtilityData || newEntityCount == 0)
+                return false;
             for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
                 const int idx = s_worldCandidateIndices[candidateIdx];
-                if (!worldEntityReadComplete[idx] || !worldEntities[idx] ||
-                    worldClassKinds[idx] != static_cast<uint8_t>(esp::data::WorldEntityClass::SmokeProjectile))
-                    continue;
-                if (worldSmokeActiveReadBytes[idx] == 0u || worldSmokeTickReadBytes[idx] == 0u)
-                    queueSmokeStateReads(idx, worldEntities[idx]);
-                if (ofs.C_SmokeGrenadeProjectile_m_vSmokeDetonationPos > 0) {
-                    mem.AddScatterReadRequest(handle, worldEntities[idx] + ofs.C_SmokeGrenadeProjectile_m_vSmokeDetonationPos,
-                        &worldSmokeOrigin[idx], sizeof(Vector3), &worldSmokeOriginReadBytes[idx]);
-                    s_positionReadAttemptedMask[idx] = 1u;
-                }
-                ++smokePoseCount;
+                if (worldEntityReadComplete[idx] && worldEntities[idx] &&
+                    worldDetailsReadQueued[idx] != 0u &&
+                    worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno))
+                    return true;
             }
-            for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
-                const int idx = s_worldCandidateIndices[candidateIdx];
-                if (!worldEntityReadComplete[idx] || !worldEntities[idx] ||
-                    worldClassKinds[idx] != static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno))
-                    continue;
+            return false;
+        }();
+        if (worldScanOk && (shouldReadWorldUtilityDetails || infernoProbeCount > 0 || hasNewlyDiscoveredInferno)) {
+            int smokePoseCount = 0;
+            if (shouldReadWorldUtilityDetails) {
+                for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
+                    const int idx = s_worldCandidateIndices[candidateIdx];
+                    if (!worldEntityReadComplete[idx] || !worldEntities[idx] ||
+                        worldClassKinds[idx] != static_cast<uint8_t>(esp::data::WorldEntityClass::SmokeProjectile))
+                        continue;
+                    if (worldSmokeActiveReadBytes[idx] == 0u || worldSmokeTickReadBytes[idx] == 0u)
+                        queueSmokeStateReads(idx, worldEntities[idx]);
+                    if (ofs.C_SmokeGrenadeProjectile_m_vSmokeDetonationPos > 0) {
+                        mem.AddScatterReadRequest(handle, worldEntities[idx] + ofs.C_SmokeGrenadeProjectile_m_vSmokeDetonationPos,
+                            &worldSmokeOrigin[idx], sizeof(Vector3), &worldSmokeOriginReadBytes[idx]);
+                        s_positionReadAttemptedMask[idx] = 1u;
+                    }
+                    ++smokePoseCount;
+                }
+            }
+            auto queueInfernoPose = [&](int idx, bool probe) {
                 if (infernoPoseCount >= static_cast<int>(std::size(infernoPoses)))
-                    break;
+                    return;
                 auto& pose = infernoPoses[infernoPoseCount++];
                 pose = {};
                 pose.slot = idx;
-                queueInfernoStateReads(idx, worldEntities[idx]);
+                pose.probe = probe;
+                if (!probe)
+                    queueInfernoStateReads(idx, worldEntities[idx]);
+                if (ofs.C_Inferno_m_bFireIsBurning > 0) {
+                    const auto address = worldEntities[idx] + ofs.C_Inferno_m_bFireIsBurning;
+                    pose.burningChunks = esp::data::PlanWorldVectorReads<uint8_t, 64>(address);
+                    for (size_t c = 0; c < pose.burningChunks.size(); ++c) {
+                        const auto chunk = pose.burningChunks[c];
+                        if (chunk.count != 0)
+                            mem.AddScatterReadRequest(handle, address + chunk.first,
+                                pose.burning + chunk.first, chunk.count, &pose.burningBytes[c]);
+                    }
+                }
                 if (isLikelyGamePointer(worldSceneNodes[idx]) && ofs.CGameSceneNode_m_vecAbsOrigin > 0) {
                     mem.AddScatterReadRequest(handle, worldSceneNodes[idx] + ofs.CGameSceneNode_m_vecAbsOrigin,
                         &worldPositions[idx], sizeof(Vector3), &worldPositionReadBytes[idx]);
@@ -606,6 +907,20 @@
                                 pose.points + chunk.first, chunk.count * sizeof(Vector3), &pose.bytes[c]);
                     }
                 }
+            };
+            if (shouldReadWorldUtilityDetails || hasNewlyDiscoveredInferno) {
+                for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
+                    const int idx = s_worldCandidateIndices[candidateIdx];
+                    if (worldEntityReadComplete[idx] && worldEntities[idx] &&
+                        worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno) &&
+                        (shouldReadWorldUtilityDetails || worldDetailsReadQueued[idx] != 0u))
+                        queueInfernoPose(idx, false);
+                }
+            }
+            for (int p = 0; p < infernoProbeCount; ++p) {
+                const int idx = infernoProbeSlots[p];
+                if (isInfernoProbeReady(idx))
+                    queueInfernoPose(idx, true);
             }
             if (infernoPoseCount > 0 || smokePoseCount > 0) {
                 executeOptionalScatterRead();
@@ -622,18 +937,38 @@
                 for (int p = 0; p < infernoPoseCount; ++p) {
                     const auto& pose = infernoPoses[p];
                     const int idx = pose.slot;
-                    const bool countComplete = worldInfernoFireCountReadBytes[idx] == sizeof(int);
-                    if (countComplete && worldInfernoFireCount[idx] >= 0 && worldInfernoFireCount[idx] <= 64)
-                        worldBasicDetailsComplete[idx] = 1u;
-                    uint64_t validSamples = 0;
-                    for (size_t c = 0; c < pose.chunks.size(); ++c) {
-                        const auto chunk = pose.chunks[c];
-                        if (pose.bytes[c] != chunk.count * sizeof(Vector3)) continue;
-                        for (size_t i = 0; i < chunk.count; ++i)
-                            validSamples |= uint64_t{1} << (chunk.first + i);
+                    uint64_t burningMask = 0;
+                    const bool burningComplete = esp::data::ReadSampledInfernoBurningMask(pose.burning,
+                        esp::data::CompleteWorldSampleMask(pose.burningChunks, pose.burningBytes, sizeof(uint8_t)),
+                        burningMask);
+                    const uint64_t validSamples = esp::data::CompleteWorldSampleMask(pose.chunks,
+                        pose.bytes, sizeof(Vector3));
+                    const bool burningOrigin = burningComplete && burningMask != 0 &&
+                        esp::data::ResolveInfernoSampledOrigin(pose.points, validSamples & burningMask,
+                            64, true, worldInfernoOrigin[idx], isValidWorldPos);
+                    if (pose.probe) {
+                        if (!burningOrigin)
+                            continue;
+                        worldClassKinds[idx] = static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno);
+                        worldItemDefs[idx] = esp::data::UtilityItemIdFromWorldClass(esp::data::WorldEntityClass::Inferno);
+                        s_cachedWorldNullNodeRefs[idx] = 0;
+                        s_cachedWorldNullNodeAtUs[idx] = 0;
+                        s_cachedWorldUnspecifiedFirstSeenUs[idx] = 0;
+                        s_cachedWorldUnspecifiedLastProbeUs[idx] = 0;
+                        ++infernoProbeAccepted;
                     }
-                    if (esp::data::ResolveInfernoSampledOrigin(pose.points, validSamples, worldInfernoFireCount[idx],
-                            countComplete, worldInfernoOrigin[idx], isValidWorldPos)) {
+                    worldInfernoBurningReadBytes[idx] = burningComplete ? sizeof(uint8_t) : 0;
+                    worldInfernoBurningActive[idx] = burningMask != 0 ? 1u : 0u;
+                    const bool countComplete = worldInfernoFireCountReadBytes[idx] == sizeof(int);
+                    const bool startComplete = worldInfernoTickReadBytes[idx] == sizeof(int) &&
+                        worldInfernoTick[idx] >= 4 && esp::data::IsUtilityTickSample(worldInfernoTick[idx]);
+                    if ((countComplete && esp::data::IsInfernoCountSample(worldInfernoFireCount[idx])) ||
+                        (burningComplete && burningMask != 0) || startComplete)
+                        worldBasicDetailsComplete[idx] = 1u;
+                    if (burningOrigin || esp::data::ResolveInfernoSampledOrigin(pose.points,
+                            burningComplete && burningMask != 0 ? validSamples & burningMask :
+                                (!burningComplete || startComplete ? validSamples : 0u),
+                            worldInfernoFireCount[idx], countComplete, worldInfernoOrigin[idx], isValidWorldPos)) {
                         worldInfernoOriginReadBytes[idx] = sizeof(Vector3);
                     }
                 }
@@ -641,7 +976,7 @@
                 for (int p = 0; p < infernoPoseCount; ++p) {
                     const auto& pose = infernoPoses[p];
                     const int idx = pose.slot;
-                    if (worldInfernoOriginReadBytes[idx] != 0 || ofs.C_Inferno_m_firePositions <= 0 ||
+                    if (pose.probe || worldInfernoOriginReadBytes[idx] != 0 || ofs.C_Inferno_m_firePositions <= 0 ||
                         worldInfernoFireCountReadBytes[idx] != sizeof(int) || worldInfernoFireCount[idx] <= 0 ||
                         worldInfernoFireCount[idx] > 64) continue;
                     if ((worldPositionReadBytes[idx] == sizeof(Vector3) && isValidWorldPos(worldPositions[idx])) ||
@@ -658,7 +993,47 @@
             }
         }
 
-        if (worldScanOk && dynamicRefreshCount > 0) {
+        if (worldScanOk && infernoProbeCount > 0) {
+            for (int p = 0; p < infernoProbeCount; ++p) {
+                const int idx = infernoProbeSlots[p];
+                if (worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Unknown) &&
+                    normalizeWorldItemId(worldItemDefs[idx]) == 0u &&
+                    worldDetailsReadQueued[idx] != 0u &&
+                    worldEntityReadComplete[idx] && worldEntities[idx] != 0 &&
+                    worldSceneNodeReadBytes[idx] == sizeof(uintptr_t) && worldSceneNodes[idx] == 0 &&
+                    worldInfernoTickReadBytes[idx] == sizeof(int) &&
+                    worldInfernoLifeReadBytes[idx] == sizeof(float) &&
+                    worldInfernoFireCountReadBytes[idx] == sizeof(int) &&
+                    worldInfernoPostEffectReadBytes[idx] == sizeof(uint8_t)) {
+                    s_cachedWorldNullNodeRefs[idx] = worldEntities[idx];
+                    s_cachedWorldNullNodeAtUs[idx] = nowUs >= 2000000u ? (nowUs - 2000000u) : nowUs;
+                    s_worldEntityRefs[idx] = worldEntities[idx];
+                }
+            }
+        }
+
+        if (worldScanOk && worldDomainDroppedItemsDue && ofs.C_BaseEntity_m_hOwnerEntity > 0) {
+            for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
+                const int idx = s_worldCandidateIndices[candidateIdx];
+                if (!worldEntityReadComplete[idx] || !worldEntities[idx] ||
+                    worldEntities[idx] != s_worldEntityRefs[idx] ||
+                    s_positionReadAttemptedMask[idx] != 0u)
+                    continue;
+                const auto kind = static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]);
+                if (!esp::data::IsDroppedWorldItem(worldItemDefs[idx], kind))
+                    continue;
+                if (esp::data::ResolveWorldOwnerEvidence(
+                        true,
+                        worldOwnerReadBytes[idx] == sizeof(uint32_t),
+                        worldOwnerHandles[idx]) == esp::data::WorldOwnerEvidence::Dropped) {
+                    worldSceneNodeChanged[idx] = 1u;
+                    ++dynamicRefreshCount;
+                }
+            }
+        }
+
+        if (worldScanOk && (dynamicRefreshCount > 0 || cachedIdentityRefreshCount > 0)) {
+            bool queuedDynamicRefresh = false;
             for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
                 const int idx = s_worldCandidateIndices[candidateIdx];
                 const uintptr_t ent = worldEntities[idx];
@@ -666,9 +1041,20 @@
                 if (worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno))
                     continue;
                 const bool entityUnchanged = (ent == s_worldEntityRefs[idx]) && s_cachedWorldSceneNodes[idx];
-                if (entityUnchanged && worldSceneNodeChanged[idx] == 0u && worldDetailsReadQueued[idx] == 0u) continue;
+                const bool newlyClassifiedDroppedItem = worldDomainDroppedItemsDue &&
+                    s_worldEntityClassKinds[idx] != worldClassKinds[idx] &&
+                    esp::data::IsDroppedWorldItem(worldItemDefs[idx],
+                        static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]));
+                if (entityUnchanged && worldSceneNodeChanged[idx] == 0u &&
+                    worldDetailsReadQueued[idx] == 0u && !newlyClassifiedDroppedItem) continue;
                 if (!worldBasicDetailsComplete[idx]) continue;
                 if (!worldSceneNodes[idx]) continue;
+                if (worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Unknown) &&
+                    worldItemDefs[idx] == 0u && s_worldEntityItemIds[idx] == 0u &&
+                    !hasTrackedWorldUtilityState(idx)) {
+                    continue;
+                }
+                queuedDynamicRefresh = true;
                 worldPositions[idx] = {};
                 worldPositionReadBytes[idx] = 0;
                 s_positionReadAttemptedMask[idx] = 0u;
@@ -717,10 +1103,39 @@
                 if (shouldReadWorldUtilityDetails)
                     queueUtilityReads(idx, ent, worldItemDefs[idx], worldSubclassIds[idx], worldClassKinds[idx]);
             }
-            executeOptionalScatterRead();
+            if (queuedDynamicRefresh)
+                executeOptionalScatterRead();
         }
 
-        if (worldScanOk && (newEntityCount > 0 || cachedIdentityRefreshCount > 0 || dynamicRefreshCount > 0)) {
+        uint8_t infernoStages[8] = {};
+        const auto countInfernoStage = [&](size_t stage) {
+            if (infernoStages[stage] != UINT8_MAX) ++infernoStages[stage];
+        };
+        const bool updateInfernoDiagnostics =
+            worldDomainActiveUtilityDue || infernoProbeAccepted > 0 || hasNewlyDiscoveredInferno;
+        if (updateInfernoDiagnostics) {
+            for (int candidateIdx = 0; candidateIdx < worldCandidateCount; ++candidateIdx) {
+                const int idx = s_worldCandidateIndices[candidateIdx];
+                if (!worldEntities[idx] || worldClassKinds[idx] !=
+                    static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno)) continue;
+                countInfernoStage(0);
+                if ((worldPositionReadBytes[idx] == sizeof(Vector3) && isValidWorldPos(worldPositions[idx])) ||
+                    (worldInfernoOriginReadBytes[idx] == sizeof(Vector3) && isValidWorldPos(worldInfernoOrigin[idx])))
+                    countInfernoStage(1);
+                if (worldInfernoTickReadBytes[idx] == sizeof(int) &&
+                    esp::data::IsUtilityTickSample(worldInfernoTick[idx])) countInfernoStage(2);
+                if (worldInfernoFireCountReadBytes[idx] == sizeof(int) &&
+                    esp::data::IsInfernoCountSample(worldInfernoFireCount[idx])) countInfernoStage(3);
+                if (worldInfernoBurningReadBytes[idx] == sizeof(uint8_t)) {
+                    countInfernoStage(4);
+                    if (worldInfernoBurningActive[idx]) countInfernoStage(5);
+                }
+            }
+        }
+        const bool worldDomainRefreshActive =
+            worldDomainDroppedItemsDue || worldDomainActiveUtilityDue || worldDomainBombRescueDue;
+        if (worldScanOk && (newEntityCount > 0 || dynamicRefreshCount > 0 || infernoProbeAccepted > 0 ||
+            (cachedIdentityRefreshCount > 0 && worldDomainRefreshActive))) {
             struct WorldProof {
                 int slot = 0;
                 uintptr_t entity = 0, node = 0, identity = 0;
@@ -732,12 +1147,34 @@
             std::array<DWORD, kMaxTrackedWorldBlocks> proofBlockBytes{};
             std::array<bool, kMaxTrackedWorldBlocks> proofBlockQueued{};
             int proofCount = 0;
+            const auto hasIndependentFirePosition = [&](int idx) {
+                return worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno) &&
+                    worldInfernoOriginReadBytes[idx] == sizeof(Vector3) &&
+                    isValidWorldPos(worldInfernoOrigin[idx]);
+            };
             for (int c = 0; c < worldCandidateCount; ++c) {
                 const int idx = s_worldCandidateIndices[c];
                 const auto kind = static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]);
+                const bool isC4 = worldItemDefs[idx] == kWeaponC4Id;
+                const bool isDropped = esp::data::IsDroppedWorldItem(worldItemDefs[idx], kind);
+                const bool isUtility = esp::data::IsWorldUtilityClass(kind);
                 if (!worldEntityReadComplete[idx] || !worldEntities[idx] || !worldBasicDetailsComplete[idx] ||
-                    !(worldItemDefs[idx] == kWeaponC4Id || esp::data::IsDroppedWorldItem(worldItemDefs[idx], kind) ||
-                      esp::data::IsWorldUtilityClass(kind))) continue;
+                    !(isC4 || isDropped || isUtility)) continue;
+                const bool confirmedHeldWeapon =
+                    isDropped && !isC4 && !isUtility &&
+                    ofs.C_BaseEntity_m_hOwnerEntity > 0 &&
+                    esp::data::ResolveWorldOwnerEvidence(
+                        true,
+                        worldOwnerReadBytes[idx] == sizeof(uint32_t),
+                        worldOwnerHandles[idx]) == esp::data::WorldOwnerEvidence::Held;
+                if (confirmedHeldWeapon) continue;
+                const bool slotMutated = worldDetailsReadQueued[idx] != 0u ||
+                    worldSceneNodeChanged[idx] != 0u || s_identityRefreshMask[idx] != 0u ||
+                    worldClassKinds[idx] != s_worldEntityClassKinds[idx];
+                const bool slotDomainDue = (isC4 && worldDomainBombRescueDue) ||
+                    (isDropped && worldDomainDroppedItemsDue) ||
+                    (isUtility && worldDomainActiveUtilityDue);
+                if (!slotMutated && !slotDomainDue) continue;
                 const int b = idx >> 9;
                 if (b >= blockCount || !isLikelyGamePointer(worldBlocks[b])) continue;
                 auto& proof = proofs[proofCount++];
@@ -750,8 +1187,9 @@
                 }
                 mem.AddScatterReadRequest(handle, worldBlocks[b] + s_activeEntitySlotSize * (idx & kEntitySlotMask),
                     &proof.entity, sizeof(uintptr_t), &proof.entityBytes);
-                mem.AddScatterReadRequest(handle, worldEntities[idx] + ofs.C_BaseEntity_m_pGameSceneNode,
-                    &proof.node, sizeof(uintptr_t), &proof.nodeBytes);
+                if (!hasIndependentFirePosition(idx))
+                    mem.AddScatterReadRequest(handle, worldEntities[idx] + ofs.C_BaseEntity_m_pGameSceneNode,
+                        &proof.node, sizeof(uintptr_t), &proof.nodeBytes);
                 if (worldIdentityReadBytes[idx] == sizeof(uintptr_t) && isLikelyGamePointer(worldIdentities[idx]))
                     mem.AddScatterReadRequest(handle, worldEntities[idx] + ofs.CEntityInstance_m_pEntity,
                         &proof.identity, sizeof(uintptr_t), &proof.identityBytes);
@@ -788,11 +1226,14 @@
                         worldEntities[idx] = 0;
                     continue;
                 }
-                if (!app::memory_address::IsCompleteGamePointerSample(proof.node, proof.nodeBytes) ||
-                    proof.node != worldSceneNodes[idx]) {
+                if (!hasIndependentFirePosition(idx) &&
+                    (!app::memory_address::IsCompleteGamePointerSample(proof.node, proof.nodeBytes) ||
+                     proof.node != worldSceneNodes[idx])) {
                     worldBasicDetailsComplete[idx] = 0;
-                    if (app::memory_address::IsCompleteGamePointerSample(proof.node, proof.nodeBytes))
+                    if (app::memory_address::IsCompleteGamePointerSample(proof.node, proof.nodeBytes)) {
                         s_cachedWorldSceneNodes[idx] = proof.node;
+                        worldSceneNodeChanged[idx] = 1u;
+                    }
                     continue;
                 }
                 if (proof.ownerBytes == sizeof(uint32_t)) {
@@ -810,9 +1251,25 @@
             const int idx = s_worldCandidateIndices[candidateIdx];
             if (!worldEntityReadComplete[idx])
                 continue;
+            if (worldSceneNodeChanged[idx] != 0u &&
+                esp::data::IsDroppedWorldItem(worldItemDefs[idx],
+                    static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]))) {
+                s_cachedWorldPositions[idx] = {};
+                s_cachedWorldPositionSampleUs[idx] = 0;
+            }
             s_worldEntityChangedFlags[idx] = static_cast<uint8_t>(worldEntities[idx] != s_worldEntityRefs[idx]);
             if (s_worldEntityChangedFlags[idx] != 0u) {
                 s_cachedWorldSceneNodes[idx] = 0;
+                if (worldDetailsReadQueued[idx] == 0u) {
+                    s_cachedWorldIdentities[idx] = 0;
+                    s_cachedWorldDesignerNamePtrs[idx] = 0;
+                    s_cachedWorldNullNodeRefs[idx] = 0;
+                    s_cachedWorldNullNodeAtUs[idx] = 0;
+                    s_cachedWorldConfirmedIrrelevant[idx] = 0;
+                    s_cachedWorldUnspecifiedFirstSeenUs[idx] = 0;
+                    s_cachedWorldUnspecifiedLastProbeUs[idx] = 0;
+                    s_worldIdentityRetryUs[idx] = 0;
+                }
                 s_cachedWorldPositions[idx] = {};
                 s_cachedWorldPositionSampleUs[idx] = 0;
                 s_cachedWorldOwnerHandles[idx] = 0;
@@ -871,7 +1328,8 @@
                         worldSmokeActive[idx], worldSmokeActiveReadBytes[idx],
                         worldSmokeEffectSpawned[idx], worldSmokeSpawnedReadBytes[idx], worldPositions[idx], isValidWorldPos))
                     worldPositionReadBytes[idx] = sizeof(Vector3);
-                if ((esp::data::IsDroppedWorldItem(worldItemDefs[idx],
+                if ((worldItemDefs[idx] == kWeaponC4Id ||
+                     esp::data::IsDroppedWorldItem(worldItemDefs[idx],
                         static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx])) ||
                      worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno)) &&
                     (worldPositionReadBytes[idx] != sizeof(Vector3) || !isValidWorldPos(worldPositions[idx])) &&
@@ -907,6 +1365,13 @@
                 }
             } else if (!worldEntities[idx]) {
                 s_cachedWorldSceneNodes[idx] = 0;
+                s_cachedWorldIdentities[idx] = 0;
+                s_cachedWorldDesignerNamePtrs[idx] = 0;
+                s_cachedWorldNullNodeRefs[idx] = 0;
+                s_cachedWorldNullNodeAtUs[idx] = 0;
+                s_cachedWorldConfirmedIrrelevant[idx] = 0;
+                s_cachedWorldUnspecifiedFirstSeenUs[idx] = 0;
+                s_cachedWorldUnspecifiedLastProbeUs[idx] = 0;
                 s_cachedWorldOwnerHandles[idx] = 0;
                 s_cachedWorldOwnerEvidence[idx] =
                     static_cast<uint8_t>(esp::data::WorldOwnerEvidence::Unknown);
@@ -967,12 +1432,17 @@
                 continue;
             const uint16_t itemId = worldItemDefs[idx];
             const uint32_t subclassId = worldSubclassIds[idx];
+            const bool freshlyReadInferno =
+                wantsWorldUtilityData &&
+                worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::Inferno) &&
+                (worldInfernoBurningReadBytes[idx] != 0u || worldInfernoTickReadBytes[idx] != 0u);
             const bool featureRelevantEntity =
-                (itemId == kWeaponC4Id && worldDomainBombRescueDue) ||
+                (worldDomainBombRescueDue && (itemId == kWeaponC4Id ||
+                    worldClassKinds[idx] == static_cast<uint8_t>(esp::data::WorldEntityClass::PlantedC4))) ||
                 (worldDomainDroppedItemsDue &&
                  esp::data::IsDroppedWorldItem(itemId,
                      static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]))) ||
-                (worldDomainActiveUtilityDue &&
+                ((worldDomainActiveUtilityDue || freshlyReadInferno) &&
                  (isUtilityWorldItemId(itemId) ||
                   esp::data::IsWorldUtilityClass(
                       static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx])) ||
@@ -1046,12 +1516,30 @@
             (ofs.C_SmokeGrenadeProjectile_m_vSmokeDetonationPos > 0 ? 32u : 0u) |
             (ofs.C_Inferno_m_firePositions > 0 ? 64u : 0u), std::memory_order_relaxed);
 
-        std::bitset<kMaxTrackedWorldEntities + 1> worldProcessMask;
-        for (int i = 0; i < worldProcessCount; ++i)
-            worldProcessMask.set(static_cast<size_t>(s_worldProcessIndices[i]));
+        worldPass.Step(WorldPhase::Markers, TickNowUs());
         #include "world_parts/world_marker_synthesis.inl"
-        #include "world_parts/world_utility_probe.inl"
         #include "world_parts/world_process_entities.inl"
+        if (worldScanCommitted)
+            retainWorldMarkers();
+        if (updateInfernoDiagnostics) {
+            for (int markerIdx = 0; markerIdx < scannedMarkerCount; ++markerIdx) {
+                if (scannedMarkers[markerIdx].valid && scannedMarkers[markerIdx].type == WorldMarkerType::Inferno)
+                    countInfernoStage(6);
+            }
+            infernoStages[7] =
+                (ofs.C_Inferno_m_nFireEffectTickBegin > 0 ? 1u : 0u) |
+                (ofs.C_Inferno_m_nFireLifetime > 0 ? 2u : 0u) |
+                (ofs.C_Inferno_m_fireCount > 0 ? 4u : 0u) |
+                (ofs.C_Inferno_m_firePositions > 0 ? 8u : 0u) |
+                (ofs.C_Inferno_m_bFireIsBurning > 0 ? 16u : 0u) |
+                (ofs.C_Inferno_m_bInPostEffectTime > 0 ? 32u : 0u);
+            uint64_t packedInfernoStages = 0;
+            for (size_t stage = 0; stage < std::size(infernoStages); ++stage)
+                packedInfernoStages |= static_cast<uint64_t>(infernoStages[stage]) << (stage * 8);
+            s_worldInfernoReadsStat.store(packedInfernoStages, std::memory_order_relaxed);
+            s_worldInfernoProbeStat.store(static_cast<uint32_t>(infernoProbeCount) |
+                (static_cast<uint32_t>(infernoProbeAccepted) << 16), std::memory_order_relaxed);
+        }
     } else if (kDebugWorldUtility) {
         static uint32_t s_dbgSkipScan = 0;
         ++s_dbgSkipScan;
@@ -1079,7 +1567,12 @@
         s_worldUtilityCandidateCountStat.store(0, std::memory_order_relaxed);
         s_worldClassifiedCandidateCountStat.store(0, std::memory_order_relaxed);
         s_worldIdentityPendingCountStat.store(0, std::memory_order_relaxed);
+        s_worldInfernoReadsStat.store(0, std::memory_order_relaxed);
+        s_worldInfernoProbeStat.store(0, std::memory_order_relaxed);
     }
+    if (worldScanAttempted)
+        s_lastWorldFailedAttemptUs = worldScanCommitted ? 0u : nowUs;
+
     const bool worldSubsystemActive =
         liveWorldContext &&
         (wantsWorldUtilityMarkers ||
@@ -1087,15 +1580,13 @@
          wantsBombConsumers);
     if (!worldSubsystemActive) {
         SetSubsystemUnknown(RuntimeSubsystem::World);
-    } else if (!shouldScanWorld) {
-        MarkSubsystemHealthy(RuntimeSubsystem::World, nowUs);
-    } else if (worldScanAttempted && worldScanOk) {
-        MarkSubsystemHealthy(RuntimeSubsystem::World, nowUs);
-    } else if (worldScanAttempted) {
-        MarkSubsystemDegraded(RuntimeSubsystem::World, nowUs);
-    } else if (entityList && ofs.CGameSceneNode_m_vecAbsOrigin > 0) {
-        MarkSubsystemDegraded(RuntimeSubsystem::World, nowUs);
-    } else {
-        SetSubsystemUnknown(RuntimeSubsystem::World);
+    } else if (shouldScanWorld) {
+        if (worldScanAttempted && worldScanCommitted) {
+            MarkSubsystemHealthy(RuntimeSubsystem::World, nowUs);
+        } else if (worldScanAttempted || (entityList && ofs.CGameSceneNode_m_vecAbsOrigin > 0)) {
+            MarkSubsystemDegraded(RuntimeSubsystem::World, nowUs);
+        } else {
+            SetSubsystemUnknown(RuntimeSubsystem::World);
+        }
     }
     uint16_t localWeaponIdResolved = s_localWeaponId;

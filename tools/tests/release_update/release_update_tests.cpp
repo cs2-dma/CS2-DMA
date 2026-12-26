@@ -312,15 +312,17 @@ namespace {
             ++calls;
             return next;
         });
-        CHECK(!service.Request());
+        CHECK(!service.Snapshot().canCheck && !service.Request());
+        service.Start();
+        const auto initial = service.WaitForInitialCheck(2000);
+        CHECK(initial.state == State::Available && initial.canCheck && !initial.checking);
+        CHECK(calls == 1);
         const auto run = [&](int expected) {
-            service.Start();
-            CHECK(!service.Request());
-            if (expected == 1) CHECK(service.WaitForInitialCheck(2000).state == State::Available);
-            Wait([&] { return calls.load() == expected && !service.Snapshot().checking && service.Snapshot().checkedAtMs != 0; });
-            service.Stop();
+            // No restart or sleep between startup, manual clicks and retries.
+            CHECK(service.Snapshot().canCheck);
+            CHECK(service.Request());
+            Wait([&] { return calls.load() == expected && !service.Snapshot().checking; });
         };
-        run(1);
         CHECK(service.Snapshot().updateAvailable && service.Snapshot().state == State::Available);
         CHECK(service.Snapshot().releaseUrl == "https://github.com/cs2-dma/CS2-DMA/releases/tag/v99.0.0");
         next = {304, 0, {}, {}, {}, {}};
@@ -332,18 +334,25 @@ namespace {
         next = {200, 0, Body(std::string(app::build_info::kVersionTag)), "\"current\"", {}, {}};
         run(4);
         CHECK(sentEtag.empty() && service.Snapshot().state == State::Current && !service.Snapshot().updateAvailable);
-        next = {429, 0, {}, {}, "120", {}};
-        run(5);
-        CHECK(service.Snapshot().state == State::RateLimited && !service.Snapshot().canCheck);
         next = {404, 0, {}, {}, {}, {}};
-        run(6);
+        run(5);
         CHECK(service.Snapshot().state == State::NoRelease && service.Snapshot().latestTag.empty());
         next = {200, 0, "{}", {}, {}, {}};
-        run(7);
+        run(6);
         CHECK(service.Snapshot().state == State::InvalidRelease);
         next = {304, 0, {}, {}, {}, {}};
-        run(8);
+        run(7);
         CHECK(service.Snapshot().state == State::Unavailable);
+        next = {429, 0, {}, {}, "120", {}};
+        run(8);
+        CHECK(service.Snapshot().state == State::RateLimited && !service.Snapshot().canCheck);
+        CHECK(!service.Request());
+        service.Stop();
+        CHECK(!service.Request());
+        next = {200, 0, Body("v99.0.0"), {}, {}, {}};
+        service.Start();
+        Wait([&] { return calls.load() == 9 && service.Snapshot().canCheck; });
+        service.Stop();
         std::atomic<bool> entered = false;
         ReleaseService blocking([&](std::stop_token stop, const std::string&) {
             entered = true;
@@ -354,7 +363,7 @@ namespace {
         Wait([&] { return entered.load(); });
         const auto waitStart = std::chrono::steady_clock::now();
         CHECK(blocking.WaitForInitialCheck(10).systemError == ERROR_TIMEOUT);
-        CHECK(blocking.Snapshot().checking);
+        CHECK(blocking.Snapshot().checking && !blocking.Snapshot().canCheck);
         CHECK(std::chrono::steady_clock::now() - waitStart < std::chrono::milliseconds(500));
         const auto before = std::chrono::steady_clock::now();
         for (int i = 0; i < 1000; ++i) {

@@ -1,7 +1,7 @@
         uint32_t bombRawDebugFlags = 0;
         uint64_t bombDropPublicationDebug = 0;
         int bombDefuserSlotDebug = -1;
-        if (bombPlantedByRules)
+        if (bombPlantedByRules && !plantedFromRecentEntity)
             bombRawDebugFlags |= 1u << 0;
         if (bombDroppedByRules)
             bombRawDebugFlags |= 1u << 1;
@@ -54,28 +54,39 @@
             !s_engineMenu.load(std::memory_order_relaxed) &&
             bombCommitSignOnState == 6;
         static uint64_t s_timerContinuityEpoch = 0;
+        static uintptr_t s_timerContinuityEntity = 0;
         static uint64_t s_lastAuthoritativeBombTimerUs = 0;
         static uint64_t s_lastAuthoritativeDefuseUs = 0;
         const uint64_t timerContinuityEpoch =
             s_bombEpoch.load(std::memory_order_relaxed);
         if (s_timerContinuityEpoch != timerContinuityEpoch) {
             s_timerContinuityEpoch = timerContinuityEpoch;
+            s_timerContinuityEntity = 0;
             s_lastAuthoritativeBombTimerUs = 0;
             s_lastAuthoritativeDefuseUs = 0;
         }
+        const bool bombTimerEntityChanged = plantedC4Entity != 0 &&
+            s_timerContinuityEntity != 0 && plantedC4Entity != s_timerContinuityEntity;
+        if (bombTimerEntityChanged) {
+            s_lastAuthoritativeBombTimerUs = 0;
+            s_lastAuthoritativeDefuseUs = 0;
+        }
+        if (plantedC4Entity != 0)
+            s_timerContinuityEntity = plantedC4Entity;
 
         if (!bombCommitLiveContext) {
             s_bombState = {};
             s_bombState.position = { NAN, NAN, NAN };
             s_lastAuthoritativeBombTimerUs = 0;
             s_lastAuthoritativeDefuseUs = 0;
+            s_timerContinuityEntity = 0;
         } else {
-        const bool previousBombTimerLive = s_bombState.ticking;
-        const float previousBlowTime = s_bombState.blowTime;
-        const float previousTimerLength = s_bombState.timerLength;
-        const bool previousDefuseLive = s_bombState.beingDefused;
-        const float previousDefuseEndTime = s_bombState.defuseEndTime;
-        const float previousDefuseLength = s_bombState.defuseLength;
+        const bool previousBombTimerLive = !bombTimerEntityChanged && s_bombState.ticking;
+        const float previousBlowTime = bombTimerEntityChanged ? 0.0f : s_bombState.blowTime;
+        const float previousTimerLength = bombTimerEntityChanged ? 0.0f : s_bombState.timerLength;
+        const bool previousDefuseLive = !bombTimerEntityChanged && s_bombState.beingDefused;
+        const float previousDefuseEndTime = bombTimerEntityChanged ? 0.0f : s_bombState.defuseEndTime;
+        const float previousDefuseLength = bombTimerEntityChanged ? 0.0f : s_bombState.defuseLength;
         const bool bombHasDroppedEvidence = IsDroppedBombResolveKind(bombResolve.kind);
         const uint32_t stickyPositionSources =
             BombResolveSourceStickyDrop |
@@ -270,6 +281,20 @@
         bool targetBombBoundsValid = false;
         bool targetBombFromCurrentEvidence = false;
         uint64_t targetBombSampleUs = 0;
+        const bool cachedBombPositionIdentityCompatible =
+            !s_lastConfirmedBombState.planted ||
+            esp::data::IsBombPositionIdentityCompatible(
+                plantedC4Entity, s_lastConfirmedBombState.positionEntity,
+                s_bombDropGeneration, s_lastConfirmedBombState.positionGeneration);
+        if (!cachedBombPositionIdentityCompatible) {
+            s_lastVisibleBombPos = { NAN, NAN, NAN };
+            s_lastVisibleBombBoundsMins = {};
+            s_lastVisibleBombBoundsMaxs = {};
+            s_lastVisibleBombBoundsValid = false;
+            s_lastVisibleBombPosUs = 0;
+            s_lastConfirmedBombState = {};
+            s_lastConfirmedBombStateUs = 0;
+        }
 
         if (bombResolve.kind == BombResolveKind::Planted && isValidWorldPos(bombResolve.position)) {
             targetBombPos = bombResolve.position;
@@ -293,6 +318,7 @@
                 droppedBombPosFromCurrentResolve &&
                 (bombResolve.sourceFlags & stickyPositionSources) == 0u;
         } else if (!sceneSettling &&
+                   cachedBombPositionIdentityCompatible &&
                    s_lastVisibleBombPosUs > 0 &&
                    nowUs >= s_lastVisibleBombPosUs &&
                    (nowUs - s_lastVisibleBombPosUs) <= esp::intervals::kBombStickyVisibleUs &&
@@ -308,6 +334,7 @@
             targetBombBoundsMaxs = s_lastVisibleBombBoundsMaxs;
             targetBombBoundsValid = s_lastVisibleBombBoundsValid;
         } else if (!sceneSettling &&
+                   cachedBombPositionIdentityCompatible &&
                    !bombTerminalNow &&
                    !bombDefinitelyCarried &&
                    esp::data::IsBombPositionModeCompatible(

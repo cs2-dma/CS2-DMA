@@ -499,16 +499,131 @@ namespace app::input
             L"vid_1a86&pid_7523");
     }
 
+    inline size_t FindMakcuIdentity(std::string_view response)
+    {
+        constexpr std::string_view identity = "km.MAKCU";
+        size_t offset = 0;
+        while ((offset = response.find(identity, offset)) != std::string_view::npos) {
+            const auto end = offset + identity.size();
+            if ((offset == 0 || response[offset - 1] <= ' ' || response[offset - 1] == '>') &&
+                end < response.size() && (response[end] == '\r' || response[end] == '\n'))
+                return offset;
+            offset = end;
+        }
+        return std::string_view::npos;
+    }
+
     inline bool IsMakcuVersionResponse(std::string_view response)
     {
-        return response.find("km.MAKCU") != std::string_view::npos;
+        return FindMakcuIdentity(response) != std::string_view::npos;
+    }
+
+    inline bool HasKmCommandError(std::string_view response)
+    {
+        if (response.find("Traceback") != std::string_view::npos ||
+            response.find("Error") != std::string_view::npos)
+            return true;
+        size_t offset = 0;
+        while ((offset = response.find("ERR", offset)) != std::string_view::npos) {
+            const bool start = offset == 0 || response[offset - 1] <= ' ' ||
+                response[offset - 1] == '>' ||
+                (offset >= 3 && response.substr(offset - 3, 3) == "km.");
+            const auto end = offset + 3;
+            if (start && end < response.size() &&
+                (response[end] <= ' ' || response[end] == ':' || response[end] == '>'))
+                return true;
+            offset = end;
+        }
+        return false;
     }
 
     inline bool IsSuccessfulKmCommandResponse(std::string_view response)
     {
         return response.find(">>>") != std::string_view::npos &&
-               response.find("Traceback") == std::string_view::npos &&
-               response.find("Error") == std::string_view::npos;
+               !HasKmCommandError(response);
+    }
+
+    enum class SerialReplyKind : uint8_t { Prompt, MakcuIdentity };
+
+    class SerialReplyAccumulator
+    {
+    public:
+        static constexpr size_t kCapacity = 4096;
+
+        explicit SerialReplyAccumulator(SerialReplyKind kind) : kind_(kind)
+        {
+            response_.reserve(kCapacity);
+        }
+
+        void Append(std::string_view bytes)
+        {
+            while (!bytes.empty()) {
+                if (response_.size() == kCapacity) {
+                    constexpr size_t retained = 64;
+                    response_.erase(0, kCapacity - retained);
+                }
+                const auto begin = response_.size();
+                const auto count = (std::min)(bytes.size(), kCapacity - begin);
+                response_.append(bytes.data(), count);
+                bytes.remove_prefix(count);
+                error_ = error_ || HasKmCommandError(response_);
+                if (kind_ == SerialReplyKind::Prompt) {
+                    complete_ = complete_ || response_.find(">>>") != std::string::npos;
+                } else if (identitySeen_) {
+                    const auto searchFrom = begin > 2 ? begin - 2 : 0;
+                    complete_ = complete_ || response_.find(">>>", searchFrom) != std::string::npos;
+                } else if (const auto found = FindMakcuIdentity(response_); found != std::string_view::npos) {
+                    identitySeen_ = true;
+                    complete_ = response_.find(">>>", found + std::string_view("km.MAKCU").size()) != std::string::npos;
+                }
+            }
+        }
+
+        bool Complete() const { return complete_; }
+        bool HasError() const { return error_; }
+        const std::string& Response() const { return response_; }
+
+    private:
+        SerialReplyKind kind_;
+        std::string response_;
+        bool identitySeen_ = false;
+        bool complete_ = false;
+        bool error_ = false;
+    };
+
+    inline constexpr uint32_t kMakcuFastBaud = 4'000'000u;
+    inline constexpr uint32_t kMakcuDefaultBaud = 115'200u;
+    inline constexpr std::string_view kMakcuEnableButtonsCommand =
+        "km.buttons(1)\r\nkm.version()\r\n";
+
+    enum class MakcuBaudProbe : uint8_t { Identified, NoIdentity, ConfigureFailed, Unavailable };
+
+    inline constexpr bool IsMakcuBaudRate(uint32_t rate) noexcept
+    {
+        return rate >= kMakcuDefaultBaud && rate <= kMakcuFastBaud;
+    }
+
+    template <typename ProbeBaud>
+    uint32_t DiscoverMakcuBaud(uint32_t requested, uint32_t configured, ProbeBaud&& probe)
+    {
+        if (requested != 0) {
+            return IsMakcuBaudRate(requested) && probe(requested) == MakcuBaudProbe::Identified
+                ? requested : 0;
+        }
+
+        const std::array rates{configured,
+            configured == kMakcuDefaultBaud ? 0u : kMakcuDefaultBaud,
+            configured == kMakcuFastBaud ? 0u : kMakcuFastBaud};
+        for (const uint32_t rate : rates) {
+            if (!IsMakcuBaudRate(rate))
+                continue;
+            const auto result = probe(rate);
+            if (result == MakcuBaudProbe::Identified)
+                return rate;
+            if (result == MakcuBaudProbe::Unavailable)
+                break;
+        }
+        return 0;
     }
 
     inline bool ParseKmBoxHardwareKey(

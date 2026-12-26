@@ -5,6 +5,13 @@
 
 namespace esp {
 
+namespace validation {
+    inline bool IsValidVelocity(const Vector3& value)
+    {
+        return IsFiniteVec(value) && value.Length() < 5000.0f;
+    }
+}
+
 inline bool IsLikelyViewMatrix(const view_matrix_t& matrix)
 {
     float absSum = 0.0f;

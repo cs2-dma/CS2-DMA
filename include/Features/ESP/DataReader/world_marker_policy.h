@@ -18,6 +18,7 @@ namespace esp::data
     inline constexpr int kWorldMarkerScratchCapacity = kMaxDroppedWeaponMarkers +
         kMaxUtilityEffectMarkers + kMaxProjectileMarkers + kMaxDroppedBombMarkers;
     inline constexpr uint64_t kWorldMarkerReadGapHoldUs = 350000u;
+    inline constexpr uint64_t kInfernoEmptyConfirmationUs = 60000u;
 
     template<class Vector, class ValidPosition>
     bool ResolveSmokeOrigin(const Vector& position, size_t positionBytes,
@@ -72,6 +73,55 @@ namespace esp::data
         return false;
     }
 
+    template<size_t N>
+    bool ReadInfernoBurningMask(const uint8_t (&burning)[N], size_t completedBytes,
+        uint64_t& mask) noexcept
+    {
+        static_assert(N > 0 && N <= 64);
+        mask = 0;
+        if (completedBytes != sizeof(burning)) return false;
+        for (size_t i = 0; i < N; ++i) {
+            if (burning[i] > 1u) { mask = 0; return false; }
+            if (burning[i] != 0u) mask |= uint64_t{1} << i;
+        }
+        return true;
+    }
+
+    template<size_t N>
+    bool ReadSampledInfernoBurningMask(const uint8_t (&burning)[N], uint64_t validSamples,
+        uint64_t& mask) noexcept
+    {
+        static_assert(N > 0 && N <= 64);
+        mask = 0;
+        for (size_t i = 0; i < N; ++i) {
+            const uint64_t bit = uint64_t{1} << i;
+            if ((validSamples & bit) == 0 || burning[i] == 0)
+                continue;
+            if (burning[i] > 1u) {
+                mask = 0;
+                return false;
+            }
+            mask |= bit;
+        }
+        const uint64_t expected = UINT64_MAX >> (64u - N);
+        return mask != 0 || validSamples == expected;
+    }
+
+    template<typename ByteCount>
+    uint64_t CompleteWorldSampleMask(const std::array<WorldVectorReadChunk, 3>& chunks,
+        const ByteCount (&bytes)[3], size_t elementSize) noexcept
+    {
+        uint64_t valid = 0;
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            const auto chunk = chunks[c];
+            if (bytes[c] != chunk.count * elementSize)
+                continue;
+            for (size_t i = 0; i < chunk.count; ++i)
+                valid |= uint64_t{1} << (chunk.first + i);
+        }
+        return valid;
+    }
+
     template<class Vector, size_t N, class ValidPosition>
     bool ResolveInfernoOrigin(const Vector (&points)[N], size_t bytes,
         int fireCount, bool countComplete, Vector& output, ValidPosition validPosition)
@@ -91,6 +141,14 @@ namespace esp::data
     {
         return sampleUs != 0 && nowUs >= sampleUs &&
             nowUs - sampleUs <= kWorldMarkerReadGapHoldUs;
+    }
+
+    inline bool IsWorldMarkerLifetimeValid(bool valid, uint64_t sourceUs,
+        uint64_t expiresUs, uint64_t nowUs) noexcept
+    {
+        if (!valid || sourceUs == 0 || sourceUs > nowUs)
+            return false;
+        return expiresUs != 0 ? expiresUs > nowUs : IsWorldMarkerSourceFresh(sourceUs, nowUs);
     }
 
     inline bool ShouldProcessDroppedItem(bool heavyCadence, bool discoveryShardActive,
@@ -117,8 +175,8 @@ namespace esp::data
         for (int tier = 0; tier < 4 && written < static_cast<int>(N); ++tier) {
             for (int i = 0; i < available && written < static_cast<int>(N); ++i) {
                 const auto& marker = source[i];
-                if (!marker.valid || priority(marker) != tier ||
-                    (marker.expiresUs != 0 && marker.expiresUs <= nowUs))
+                if (priority(marker) != tier || !IsWorldMarkerLifetimeValid(
+                        marker.valid, marker.sourceSampleUs, marker.expiresUs, nowUs))
                     continue;
                 destination[written++] = marker;
             }
@@ -207,7 +265,7 @@ namespace esp::data
     enum class UtilityField : size_t {
         SmokeTick, SmokeActive, SmokeVolume, SmokeSpawned,
         InfernoTick, InfernoLife, InfernoFireCount, InfernoPostEffect,
-        DecoyTick, DecoyClientTick, ExplodeTick, Velocity, Count
+        DecoyTick, DecoyClientTick, ExplodeTick, Velocity, InfernoEmptySince, InfernoBurningSeen, Count
     };
     using UtilityFieldTimes = std::array<uint64_t, static_cast<size_t>(UtilityField::Count)>;
 
@@ -297,6 +355,18 @@ namespace esp::data
         const float startSec = static_cast<float>(tickStart) * intervalPerTick;
         return currentGameTime >= startSec &&
                (currentGameTime - startSec) >= durationSec;
+    }
+
+    inline bool ConfirmInfernoExtinguished(uint64_t& emptySinceUs, bool maskKnown,
+        bool stillBurning, uint64_t nowUs) noexcept
+    {
+        if (!maskKnown || stillBurning || nowUs == 0) {
+            emptySinceUs = 0;
+            return false;
+        }
+        if (emptySinceUs == 0 || emptySinceUs > nowUs)
+            emptySinceUs = nowUs;
+        return nowUs - emptySinceUs >= kInfernoEmptyConfirmationUs;
     }
 
     inline uint64_t UpdateUtilityMarkerDeadline(

@@ -20,6 +20,8 @@ namespace runtime_offsets::resolver_policy
 {
     inline constexpr std::string_view kSensitivityPattern = "48 8D 0D ?? ?? ?? ?? 0F 57 C9 0F 28 F0";
     inline constexpr std::string_view kLegacySensitivityPattern = "48 8D 0D ?? ?? ?? ?? 66 0F 6E CD";
+    inline constexpr std::string_view kPlantedC4Pattern = "48 8B 05 ?? ?? ?? ?? 45 32 C0 48 85 C0 74 ?? 44 38 80";
+    inline constexpr std::string_view kLegacyPlantedC4Pattern = "48 8B 1D ?? ?? ?? ?? 45 32 F6";
 
     template <typename Reader>
     std::vector<std::uintptr_t> ReadSchemaScopes(std::uintptr_t schemaSystem, Reader&& read)

@@ -26,7 +26,7 @@
 
         
         
-        static uint64_t s_hierarchyCacheResetSerial = 0;
+        static esp::data::HierarchyCacheContext s_hierarchyCacheContext;
         static bool s_controllerCacheWarmed = false;
         static uint64_t s_lastHierarchyRefreshUs = 0;
         static int s_playerDiscoveryCursor = 0;
@@ -38,8 +38,7 @@
         static uint64_t s_hierarchyLastPresentUs[64] = {};
         static uint64_t s_bulkRecoveryStartUs = 0;
         const uint64_t controllerResetSerial = s_sceneResetSerial.load(std::memory_order_relaxed);
-        if (s_hierarchyCacheResetSerial != controllerResetSerial) {
-            s_hierarchyCacheResetSerial = controllerResetSerial;
+        if (s_hierarchyCacheContext.Observe(controllerResetSerial, entityList, listEntry)) {
             s_controllerCacheWarmed = false;
             s_lastHierarchyRefreshUs = 0;
             s_playerDiscoveryCursor = 0;
@@ -147,7 +146,7 @@
         }
 
         if (hierarchyRefreshDue && playerRefreshSlotCount > 0 &&
-            (forcedDeferredLane == DeferredLane::None || !s_controllerCacheWarmed)) {
+            ((!reservedWorldLane && forcedDeferredLane == DeferredLane::None) || !s_controllerCacheWarmed)) {
             _playerHierarchyActiveTick = true;
             int hierarchyHeldSlotCount = 0;
             auto validateControllersForRefresh = [&]() {
@@ -251,82 +250,149 @@
                 return result;
             };
 
-            const esp::data::ControllerWindowProbe preferredProbe =
-                probeControllerWindow(preferredStride, preferredBulkBuf);
-            esp::data::ControllerWindowProbe alternateProbe = {};
-            if (esp::data::ShouldProbeAlternateControllerWindow(
-                    s_entityStrideValidated,
-                    preferredProbe,
-                    localController != 0) &&
-                alternateStride != preferredStride) {
-                alternateProbe =
-                    probeControllerWindow(alternateStride, alternateBulkBuf);
-            }
-
-            const int selectedProbe =
-                esp::data::SelectControllerWindowProbe(
-                    preferredProbe,
-                    alternateProbe);
-            if (selectedProbe == 0) {
-                activeStride = preferredStride;
-                selectedBulkBuf = preferredBulkBuf;
-            } else if (selectedProbe == 1) {
-                activeStride = alternateStride;
-                selectedBulkBuf = alternateBulkBuf;
-            }
-
-            readSuccess = selectedBulkBuf != nullptr;
-            if (readSuccess) {
-                if ((preferredProbe.read && alternateProbe.read) ||
-                    preferredProbe.localMatched ||
-                    alternateProbe.localMatched) {
-                    s_entityStrideValidated = true;
-                }
-                s_activeEntitySlotSize = activeStride;
-                for (int i = 0; i < 64; ++i) {
-                    const int controllerSlot = i + 1;
-                    uintptr_t val = 0;
-                    memcpy(
-                        &val,
-                        &selectedBulkBuf[
-                            static_cast<size_t>(s_activeEntitySlotSize) *
-                            static_cast<size_t>(controllerSlot)],
-                        sizeof(uintptr_t));
-                    if (isLikelyGamePointer(val)) {
-                        controllers[i] = val;
-                    } else {
-                        controllers[i] = 0;
-                    }
-                }
-                bulkReadDone = true;
-            }
-            if (bulkReadDone) {
-                // The contiguous window already discovered every live
-                // controller. Add only those slots to the dependent pawn
-                // chain, while tracked slots remain present for eviction.
-                for (int i = 0; i < 64; ++i) {
-                    if (controllers[i])
-                        pushRefreshSlot(i);
-                }
-            }
+            const bool useMergedSteadyHierarchyBatch =
+                s_entityStrideValidated && s_controllerCacheWarmed && listEntry != 0;
+            DWORD mergedBulkBytesRead = 0;
+            uintptr_t speculativePawns[64] = {};
+            DWORD speculativePawnBytesRead[64] = {};
+            uintptr_t speculativePawnEntries[64] = {};
             bool hadCachedControllerReads = false;
             bool queuedInitialHierarchyReads = false;
-            for (int slotIdx = 0; slotIdx < playerRefreshSlotCount; ++slotIdx) {
-                const int i = playerRefreshSlots[slotIdx];
-                if (!bulkReadDone) {
-                    const int controllerSlot = i + 1;
-                    mem.AddScatterReadRequest(handle, listEntry + s_activeEntitySlotSize * (controllerSlot & kEntitySlotMask), &controllers[i], sizeof(uintptr_t));
+
+            if (useMergedSteadyHierarchyBatch) {
+                mem.AddScatterReadRequest(
+                    handle,
+                    listEntry,
+                    preferredBulkBuf,
+                    static_cast<size_t>(preferredStride) * 65u,
+                    &mergedBulkBytesRead);
+                queuedInitialHierarchyReads = true;
+                for (int slotIdx = 0; slotIdx < playerRefreshSlotCount; ++slotIdx) {
+                    const int i = playerRefreshSlots[slotIdx];
+                    if (prevCachedControllers[i]) {
+                        mem.AddScatterReadRequest(handle, prevCachedControllers[i] + ofs.CCSPlayerController_m_hPlayerPawn, &pawnHandles[i], sizeof(uint32_t));
+                        hadCachedControllerReads = true;
+                        queuedInitialHierarchyReads = true;
+                    }
+                    if (isValidPawnHandle(prevCachedPawnHandles[i])) {
+                        const uint32_t block = (prevCachedPawnHandles[i] & kEntityHandleMask) >> 9;
+                        const uintptr_t liveEntry =
+                            (block < static_cast<uint32_t>(baseEntityListBlockCount) && baseEntityListBlocks[block] != 0)
+                                ? baseEntityListBlocks[block]
+                                : prevCachedPawnEntries[i];
+                        if (liveEntry) {
+                            const uint32_t slot = prevCachedPawnHandles[i] & kEntitySlotMask;
+                            speculativePawnEntries[i] = liveEntry;
+                            mem.AddScatterReadRequest(
+                                handle,
+                                liveEntry + s_activeEntitySlotSize * slot,
+                                &speculativePawns[i],
+                                sizeof(uintptr_t),
+                                &speculativePawnBytesRead[i]);
+                            queuedInitialHierarchyReads = true;
+                        }
+                    }
+                }
+                if (queuedInitialHierarchyReads &&
+                    !mem.ExecuteReadScatter(handle)) {
+                    logUpdateDataIssue("scatter_5_6", "controller_array_unavailable_using_cached_controllers");
+                }
+                if (mergedBulkBytesRead == static_cast<size_t>(preferredStride) * 65u) {
+                    activeStride = preferredStride;
+                    selectedBulkBuf = preferredBulkBuf;
+                    readSuccess = true;
+                    s_activeEntitySlotSize = activeStride;
+                    for (int i = 0; i < 64; ++i) {
+                        const int controllerSlot = i + 1;
+                        uintptr_t val = 0;
+                        memcpy(
+                            &val,
+                            &selectedBulkBuf[
+                                static_cast<size_t>(s_activeEntitySlotSize) *
+                                static_cast<size_t>(controllerSlot)],
+                            sizeof(uintptr_t));
+                        controllers[i] = isLikelyGamePointer(val) ? val : 0;
+                    }
+                    bulkReadDone = true;
+                    for (int i = 0; i < 64; ++i) {
+                        if (controllers[i])
+                            pushRefreshSlot(i);
+                    }
+                }
+            }
+
+            if (!useMergedSteadyHierarchyBatch) {
+                const esp::data::ControllerWindowProbe preferredProbe =
+                    probeControllerWindow(preferredStride, preferredBulkBuf);
+                esp::data::ControllerWindowProbe alternateProbe = {};
+                if (esp::data::ShouldProbeAlternateControllerWindow(
+                        s_entityStrideValidated,
+                        preferredProbe,
+                        localController != 0) &&
+                    alternateStride != preferredStride) {
+                    alternateProbe =
+                        probeControllerWindow(alternateStride, alternateBulkBuf);
+                }
+
+                const int selectedProbe =
+                    esp::data::SelectControllerWindowProbe(
+                        preferredProbe,
+                        alternateProbe);
+                if (selectedProbe == 0) {
+                    activeStride = preferredStride;
+                    selectedBulkBuf = preferredBulkBuf;
+                } else if (selectedProbe == 1) {
+                    activeStride = alternateStride;
+                    selectedBulkBuf = alternateBulkBuf;
+                }
+
+                readSuccess = selectedBulkBuf != nullptr;
+                if (readSuccess) {
+                    if ((preferredProbe.read && alternateProbe.read) ||
+                        preferredProbe.localMatched ||
+                        alternateProbe.localMatched) {
+                        s_entityStrideValidated = true;
+                    }
+                    s_activeEntitySlotSize = activeStride;
+                    for (int i = 0; i < 64; ++i) {
+                        const int controllerSlot = i + 1;
+                        uintptr_t val = 0;
+                        memcpy(
+                            &val,
+                            &selectedBulkBuf[
+                                static_cast<size_t>(s_activeEntitySlotSize) *
+                                static_cast<size_t>(controllerSlot)],
+                            sizeof(uintptr_t));
+                        controllers[i] = isLikelyGamePointer(val) ? val : 0;
+                    }
+                    bulkReadDone = true;
+                }
+                if (bulkReadDone) {
+                    // The contiguous window already discovered every live
+                    // controller. Add only those slots to the dependent pawn
+                    // chain, while tracked slots remain present for eviction.
+                    for (int i = 0; i < 64; ++i) {
+                        if (controllers[i])
+                            pushRefreshSlot(i);
+                    }
+                }
+                for (int slotIdx = 0; slotIdx < playerRefreshSlotCount; ++slotIdx) {
+                    const int i = playerRefreshSlots[slotIdx];
+                    if (!bulkReadDone) {
+                        const int controllerSlot = i + 1;
+                        mem.AddScatterReadRequest(handle, listEntry + s_activeEntitySlotSize * (controllerSlot & kEntitySlotMask), &controllers[i], sizeof(uintptr_t));
+                        queuedInitialHierarchyReads = true;
+                    }
+                    if (!prevCachedControllers[i])
+                        continue;
+                    mem.AddScatterReadRequest(handle, prevCachedControllers[i] + ofs.CCSPlayerController_m_hPlayerPawn, &pawnHandles[i], sizeof(uint32_t));
+                    hadCachedControllerReads = true;
                     queuedInitialHierarchyReads = true;
                 }
-                if (!prevCachedControllers[i])
-                    continue;
-                mem.AddScatterReadRequest(handle, prevCachedControllers[i] + ofs.CCSPlayerController_m_hPlayerPawn, &pawnHandles[i], sizeof(uint32_t));
-                hadCachedControllerReads = true;
-                queuedInitialHierarchyReads = true;
-            }
-            if (queuedInitialHierarchyReads &&
-                !mem.ExecuteReadScatter(handle)) {
-                logUpdateDataIssue("scatter_5_6", "controller_array_unavailable_using_cached_controllers");
+                if (queuedInitialHierarchyReads &&
+                    !mem.ExecuteReadScatter(handle)) {
+                    logUpdateDataIssue("scatter_5_6", "controller_array_unavailable_using_cached_controllers");
+                }
             }
 
             validateControllersForRefresh();
@@ -471,14 +537,32 @@
                 if (!isValidPawnHandle(pawnHandles[i]))
                     continue;
                 const uint32_t block = (pawnHandles[i] & kEntityHandleMask) >> 9;
-                mem.AddScatterReadRequest(handle, entityList + 0x10 + 8 * block, &pawnEntries[i], sizeof(uintptr_t));
-                queuedMergedPawnReads = true;
-            }
-            for (int slotIdx = 0; slotIdx < playerRefreshSlotCount; ++slotIdx) {
-                const int i = playerRefreshSlots[slotIdx];
-                pawnReadEntries[i] = esp::data::SelectHierarchyPawnReadEntry(
-                    pawnHandles[i], prevCachedPawnHandles[i], prevCachedPawnEntries[i],
-                    listEntry, kEntityHandleMask);
+                const bool haveBaseBlock =
+                    block < static_cast<uint32_t>(baseEntityListBlockCount) &&
+                    baseEntityListBlocks[block] != 0;
+                const bool speculativeHit =
+                    useMergedSteadyHierarchyBatch &&
+                    haveBaseBlock &&
+                    pawnHandles[i] == prevCachedPawnHandles[i] &&
+                    speculativePawnEntries[i] == baseEntityListBlocks[block] &&
+                    speculativePawnBytesRead[i] == sizeof(uintptr_t) &&
+                    isLikelyGamePointer(speculativePawns[i]);
+                if (speculativeHit) {
+                    pawnEntries[i] = baseEntityListBlocks[block];
+                    pawnReadEntries[i] = baseEntityListBlocks[block];
+                    pawns[i] = speculativePawns[i];
+                    continue;
+                }
+                if (haveBaseBlock) {
+                    pawnEntries[i] = baseEntityListBlocks[block];
+                    pawnReadEntries[i] = baseEntityListBlocks[block];
+                } else {
+                    mem.AddScatterReadRequest(handle, entityList + 0x10 + 8 * block, &pawnEntries[i], sizeof(uintptr_t));
+                    queuedMergedPawnReads = true;
+                    pawnReadEntries[i] = esp::data::SelectHierarchyPawnReadEntry(
+                        pawnHandles[i], prevCachedPawnHandles[i], prevCachedPawnEntries[i],
+                        listEntry, kEntityHandleMask);
+                }
                 if (!pawnReadEntries[i])
                     continue;
                 const uint32_t slot = pawnHandles[i] & kEntitySlotMask;

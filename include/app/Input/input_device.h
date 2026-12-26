@@ -72,6 +72,7 @@ namespace app::input
         uint64_t inputMonitorReceivedBytes = 0;
         uint32_t inputMonitorLastPacketBytes = 0;
         uint32_t inputMonitorError = 0;
+        uint32_t serialBaudRate = 0;
         uint64_t moveRequests = 0;
         uint64_t moveCompletions = 0;
         uint64_t moveReplacements = 0;
@@ -141,7 +142,7 @@ namespace app::input
     DeviceStatus GetDeviceStatus();
     LeftClickTiming GetLeftClickTiming();
     LeftClickStatus GetLeftClickStatus();
-    bool RequestConnectAndTest();
+    bool RequestConnectAndTest(uint32_t makcuBaudRate = 0);
     bool RequestDisconnect();
     bool RequestMovementTest();
     bool RequestMove(int deltaX, int deltaY, uint64_t validForUs = kMaximumQueuedMoveAgeUs);

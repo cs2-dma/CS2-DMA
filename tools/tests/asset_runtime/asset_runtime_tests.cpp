@@ -1,4 +1,5 @@
 #include <array>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include "Features/WebRadar/embedded_assets.h"
@@ -19,30 +20,57 @@ std::string HashPixels(const std::vector<BYTE>& pixels)
     return result;
 }
 
-int main()
+int wmain(int argc, wchar_t** argv)
 {
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--crash-fixture") {
+        if (!PrepareCrashDirectory(0, argv[2]))
+            return 2;
+        std::set_terminate(&TerminateHandler);
+        throw std::runtime_error("synthetic-private-marker-do-not-log");
+    }
     namespace icons = esp::render::weapon_icons;
     int failures = 0;
     const auto check = [&](bool condition, const char* name) {
         if (!condition) { std::cerr << name << '\n'; ++failures; }
     };
     const auto crashFixture = std::filesystem::temp_directory_path() /
-        ("kevq-crash-paths-" + std::to_string(GetCurrentProcessId()));
+        ("kevq-crash-paths-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
     check(PrepareCrashDirectory(1,crashFixture.c_str()), "Crash fallback directory");
     check(!PrepareCrashDirectory(2,crashFixture.c_str()), "Crash invalid directory index");
     std::wstring longBase = crashFixture.wstring();
     for (int depth = 0; depth < 8; ++depth)
         longBase += L"\\Unicode-папка-01234567890123456789";
     check(PrepareCrashDirectory(0,longBase.c_str()), "Long Unicode crash directory");
-    wchar_t firstPath[kCrashPathCapacity] = {};
-    wchar_t secondPath[kCrashPathCapacity] = {};
-    check(BuildDumpPath(firstPath,kCrashPathCapacity,0), "Long crash dump path");
-    check(BuildDumpPath(secondPath,kCrashPathCapacity,0), "Unique crash dump path");
-    check(std::wstring(firstPath) != std::wstring(secondPath), "Dump names cannot overwrite each other");
-    check(wcslen(firstPath) > MAX_PATH, "Long path fixture exceeds MAX_PATH");
-    app::platform::UniqueWinHandle crashFile(CreateFileW(firstPath,GENERIC_WRITE,0,nullptr,
-        CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
-    check(static_cast<bool>(crashFile), "Long crash path is writable");
+    check(wcslen(g_crashFiles[0]) > MAX_PATH, "Long path fixture exceeds MAX_PATH");
+    auto runCrashChild = [&](const std::wstring& directory) {
+        wchar_t module[kCrashPathCapacity] = {};
+        const DWORD length = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
+        if (!length || length >= std::size(module)) return false;
+        std::wstring command = L"\"" + std::wstring(module, length) + L"\" --crash-fixture \"" + directory + L"\"";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION info{};
+        if (!CreateProcessW(module, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                nullptr, nullptr, &startup, &info)) return false;
+        app::platform::UniqueWinHandle process(info.hProcess), thread(info.hThread);
+        if (WaitForSingleObject(process.Get(), 3000) != WAIT_OBJECT_0) {
+            TerminateProcess(process.Get(), 99);
+            WaitForSingleObject(process.Get(), 1000);
+            return false;
+        }
+        DWORD status = 0;
+        return GetExitCodeProcess(process.Get(), &status) && status == 3;
+    };
+    check(runCrashChild(longBase), "Crash child exits within deadline");
+    {
+        std::ifstream input(std::filesystem::path(g_crashFiles[0]), std::ios::binary);
+        const std::string report(std::istreambuf_iterator<char>{input}, {});
+        check(report.find("kind=TERMINATE") != std::string::npos && report.size() < 512,
+            "Bounded crash report");
+        check(report.find("synthetic-private-marker") == std::string::npos, "Private payload omitted");
+        const auto entries = std::filesystem::directory_iterator(std::filesystem::path(g_crashFiles[0]).parent_path());
+        check(std::distance(entries, std::filesystem::directory_iterator{}) == 1, "No memory dump in test output");
+    }
     const auto resource = FindResourceW(nullptr, L"WEAPON_ICON_ATLAS_PNG", RT_RCDATA);
     const auto size = SizeofResource(nullptr, resource);
     const auto* data = LockResource(LoadResource(nullptr, resource));

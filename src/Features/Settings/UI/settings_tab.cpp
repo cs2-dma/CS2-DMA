@@ -2,57 +2,63 @@
 
 #include "Features/Settings/UI/settings_sections.h"
 #include "app/UI/MenuShell/menu_state.h"
+#include "app/UI/MenuShell/ui_widgets.h"
+#include "app/Core/globals.h"
 #include "app/UI/MenuShell/tab_page.h"
 #include "app/UI/MenuShell/version_notice.h"
 #include "app/Localization/localization.h"
 
 #include <imgui.h>
 
-const char* ui::tabs::SettingsTab::Label() const
-{
-    return "Settings";
-}
-
 void ui::tabs::SettingsTab::Render(MenuState& state, IStatusSink& statusSink)
 {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 12.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 8.0f));
-    ImGui::BeginChild("##settingschild", ImVec2(0, 0), ImGuiChildFlags_Borders);
-
-    const float panelGap = 14.0f;
-    const ImVec2 available = ImGui::GetContentRegionAvail();
-    
-    
-    
-    const float safeWidth = (available.x > 100.0f) ? available.x : 680.0f;
-    const float leftWidth = (safeWidth - panelGap) * 0.42f;
-
-    ImGui::BeginChild("##settings_left_panel", ImVec2(leftWidth, 0.0f), ImGuiChildFlags_Borders);
-    settings_sections::RenderProfilesSection(state, statusSink);
-    ImGui::Dummy(ImVec2(0.0f, 12.0f));
-    settings_sections::RenderControlsSection(state, statusSink);
-    ImGui::Separator();
-    ui::RenderVersionNotice(app::updates::GetStatus(), true);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12, 10));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 16));
+    ImGui::BeginChild("##settingschild", {0,0}, 0, ImGuiWindowFlags_NoBackground);
+    const float available = ImGui::GetContentRegionAvail().x;
+    const bool split = available >= 590;
+    const float width = split ? std::floor((available-12)*0.5f) : available;
+    const auto card = [&](const char* id, float w, auto&& content) {
+        if (ImGui::BeginChild(id, {w,0}, ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
+                ImGuiChildFlags_AlwaysAutoResize, ImGuiWindowFlags_NoScrollbar)) {
+            content();
+        }
+        ImGui::EndChild();
+    };
+    if (state.settingsPage == MenuState::SettingsPage::General) {
+        ImGui::BeginGroup();
+        card("##display",width,[&] {
+            settings_sections::RenderScreenSection();
+        });
+        card("##interface",width,[&] {
+            ui::widgets::SectionTitle("Interface");
+            settings_sections::RenderLanguageSection(statusSink);
+            ui::widgets::ToggleRow("menu_motion","Menu animations",&g::uiSettings.menuMotion);
+        });
+        ImGui::EndGroup();
+        if (split) ImGui::SameLine(0,12);
+        ImGui::BeginGroup();
+        card("##keys",width,[&] {
+            settings_sections::RenderControlsSection(state,statusSink);
+        });
+        card("##system",width,[&] {
+            ui::widgets::SectionTitle("System");
+            if (ui::widgets::FullButton(state.debugOpen ? "Close Debug / Telemetry" : "Open Debug / Telemetry"))
+                state.debugOpen = !state.debugOpen;
+            ui::RenderVersionNotice(app::updates::GetStatus(),true);
+        });
+        const float inset = ImGui::GetStyle().WindowPadding.x;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + inset);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width - 2 * inset);
+        ImGui::TextDisabled("%s", "Telegram: @ne_sravnim | Discord: Corakevq");
+        ImGui::PopTextWrapPos();
+        ImGui::EndGroup();
+    } else if (state.settingsPage == MenuState::SettingsPage::Profiles) {
+        card("##profiles",available,[&] { settings_sections::RenderProfilesSection(state,statusSink); });
+    } else {
+        card("##devices",available,[&] { settings_sections::RenderInputDeviceSection(statusSink); });
+    }
     ImGui::EndChild();
-
-    ImGui::SameLine(0.0f, panelGap);
-
-    ImGui::BeginChild("##settings_right_panel", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
-    settings_sections::RenderLanguageSection(statusSink);
-    ImGui::Dummy(ImVec2(0.0f, 12.0f));
-    settings_sections::RenderInputDeviceSection(statusSink);
-    ImGui::Dummy(ImVec2(0.0f, 12.0f));
-    settings_sections::RenderScreenSection();
-    static bool s_debugWindowOpen = false;
-    if (ImGui::Button(app::localization::Get(
-            s_debugWindowOpen ? "Close Debug / Telemetry" : "Open Debug / Telemetry"),
-                       ImVec2(ImGui::GetContentRegionAvail().x, 34.0f)))
-        s_debugWindowOpen = !s_debugWindowOpen;
-    ImGui::EndChild();
-
-    if (s_debugWindowOpen)
-        settings_sections::RenderDebugWindow(&s_debugWindowOpen);
-
-    ImGui::EndChild();
+    if (state.debugOpen) settings_sections::RenderDebugWindow(&state.debugOpen);
     ImGui::PopStyleVar(2);
 }

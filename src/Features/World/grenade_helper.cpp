@@ -481,7 +481,7 @@ namespace
             const float availableWidth = ImGui::GetContentRegionAvail().x;
             const float mapWidth = std::clamp(availableWidth * 0.38f, 150.0f, 260.0f);
             ImGui::SetNextItemWidth(mapWidth);
-            if (ImGui::BeginCombo("##grenade_lineup_map", selectedMapLabel.c_str())) {
+            if (ui::widgets::BeginMenuList("##grenade_lineup_map", selectedMapLabel.c_str())) {
                 for (const MapSpots& candidate : maps_) {
                     const bool selected = candidate.map == lineupListMap_;
                     const std::string candidateLabel =
@@ -551,7 +551,7 @@ namespace
                             "Spot {} | {} lineups",
                             spotIndex + 1,
                             visibleAimCount);
-                        if (ImGui::CollapsingHeader(header.c_str())) {
+                        if (ui::widgets::Disclosure(header.c_str())) {
                             ImGui::TextDisabled(
                                 "%.0f, %.0f, %.0f",
                                 spot.position.x,
@@ -579,7 +579,7 @@ namespace
                                     if (!aim.throwType.empty())
                                         ImGui::TextDisabled("%s", LocalizedThrowType(aim.throwType));
                                     ImGui::TableSetColumnIndex(1);
-                                    if (ImGui::SmallButton("..."))
+                                    if (ui::widgets::Button("...", {28,24}))
                                         ImGui::OpenPopup("##lineup_actions");
                                     if (ImGui::IsItemHovered())
                                         ImGui::SetItemTooltip("%s", KEVQ_TR("Actions"));
@@ -605,7 +605,7 @@ namespace
                                 }
                                 ImGui::EndTable();
                             }
-                            if (ImGui::SmallButton(KEVQ_TR("Delete Spot")))
+                            if (ui::widgets::Button(KEVQ_TR("Delete Spot"), {0,0}))
                                 deleteSpot = spotIndex;
                         }
                         ImGui::PopID();
@@ -635,6 +635,7 @@ namespace
 
         void RenderPopups(ui::IStatusSink& statusSink)
         {
+            const ui::widgets::PanelStyle panelStyle;
             RenderAddPopup(statusSink);
             RenderDeletePopup(statusSink);
             RenderEditPopup(statusSink);
@@ -819,8 +820,8 @@ namespace
                     return;
             }
             const ImU32 circleColor = active ? ToColor(g::grenadeHelperActiveColor) : ToColor(g::grenadeHelperCircleColor);
-            drawList->AddPolyline(points.data(), kSegments, circleColor, ImDrawFlags_Closed,
-                std::clamp(g::grenadeHelperThickness, 0.5f, 5.0f));
+            drawList->AddPolyline(points.data(), kSegments, circleColor,
+                std::clamp(g::grenadeHelperThickness, 0.5f, 5.0f), ImDrawFlags_Closed);
             if (active)
                 return;
 
@@ -985,38 +986,32 @@ namespace
         void BeginCapture(CaptureAction action)
         {
             captureAction_ = action;
-            for (int vk = 0; vk < 256; ++vk)
-                keySnapshot_[vk] = app::input::IsControlKeyDown(vk) ? 1u : 0u;
+            keyCapture_.Begin(app::input::ReadControlKeySnapshot());
         }
 
         void UpdateKeyCapture(ui::IStatusSink& statusSink)
         {
             if (captureAction_ == CaptureAction::None)
                 return;
-            for (int vk = 0x08; vk <= 0xFE; ++vk) {
-                const bool down = app::input::IsControlKeyDown(vk);
-                const bool wasDown = keySnapshot_[vk] != 0;
-                keySnapshot_[vk] = down ? 1u : 0u;
-                if (!down || wasDown)
-                    continue;
-                if (vk == VK_ESCAPE) {
-                    captureAction_ = CaptureAction::None;
-                    statusSink.SetStatus("Key capture canceled.");
-                    return;
-                }
-                if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON ||
-                    vk == VK_LWIN || vk == VK_RWIN || vk == VK_SHIFT ||
-                    vk == VK_CONTROL || vk == VK_MENU) {
-                    continue;
-                }
-                int* target = captureAction_ == CaptureAction::Toggle ? &g::grenadeHelperToggleKey
-                    : captureAction_ == CaptureAction::Add ? &g::grenadeHelperAddKey
-                    : &g::grenadeHelperDeleteKey;
-                *target = vk;
+            const int vk = keyCapture_.Observe(app::input::ReadControlKeySnapshot());
+            if (vk <= 0)
+                return;
+            if (vk == VK_ESCAPE) {
                 captureAction_ = CaptureAction::None;
-                statusSink.SetStatus("Grenade helper key updated.");
+                statusSink.SetStatus("Key capture canceled.");
                 return;
             }
+            if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON ||
+                vk == VK_LWIN || vk == VK_RWIN || vk == VK_SHIFT ||
+                vk == VK_CONTROL || vk == VK_MENU) {
+                return;
+            }
+            int* target = captureAction_ == CaptureAction::Toggle ? &g::grenadeHelperToggleKey
+                : captureAction_ == CaptureAction::Add ? &g::grenadeHelperAddKey
+                : &g::grenadeHelperDeleteKey;
+            *target = vk;
+            captureAction_ = CaptureAction::None;
+            statusSink.SetStatus("Grenade helper key updated.");
         }
 
         void RenderHotkeyRow(const char* id, const char* label, CaptureAction action, int* key)
@@ -1026,7 +1021,7 @@ namespace
             const auto row = ui::widgets::BeginControlRow(id, label, width, 42.0f, capturing, 225);
             const std::string keyName = capturing ? KEVQ_TR("Press a key...") : key_names::ToDisplayName(*key);
             ImGui::SetCursorScreenPos(ImVec2(row.max.x - 112.0f, row.min.y + 7.0f));
-            if (ImGui::Button(keyName.c_str(), ImVec2(100.0f, 28.0f)))
+            if (ui::widgets::Button(keyName.c_str(), ImVec2(100.0f, 28.0f)))
                 BeginCapture(action);
             ui::widgets::EndControlRow(row);
         }
@@ -1077,7 +1072,7 @@ namespace
             ImGui::TextUnformatted(KEVQ_TR("Import setpos/setang"));
             ImGui::InputTextMultiline("##grenade_import", importBuffer_.data(), importBuffer_.size(), ImVec2(-76.0f, 52.0f));
             ImGui::SameLine();
-            if (ImGui::Button(KEVQ_TR("Parse"), ImVec2(66.0f, 52.0f))) {
+            if (ui::widgets::Button(KEVQ_TR("Parse"), ImVec2(66.0f, 52.0f))) {
                 if (!ParseSetPosAngles(importBuffer_.data(), &pendingPosition_, &pendingPitch_, &pendingYaw_))
                     statusSink.SetStatus("No valid setpos/setang command found.");
             }
@@ -1094,7 +1089,7 @@ namespace
             ImGui::InputText("##grenade_throw", throwBuffer_.data(), throwBuffer_.size());
             const bool canSave = labelBuffer_[0] != '\0' && !currentMap_.empty() && IsFiniteVec(pendingPosition_);
             ImGui::BeginDisabled(!canSave);
-            if (ImGui::Button(KEVQ_TR("Save"), ImVec2(120.0f, 0.0f))) {
+            if (ui::widgets::Button(KEVQ_TR("Save"), ImVec2(120.0f, 0.0f))) {
                 AimPoint aim;
                 aim.label = labelBuffer_.data();
                 aim.type = static_cast<GrenadeType>(std::clamp(pendingType_, 0, 3));
@@ -1121,7 +1116,7 @@ namespace
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if (ImGui::Button(KEVQ_TR("Cancel"), ImVec2(120.0f, 0.0f))) {
+            if (ui::widgets::Button(KEVQ_TR("Cancel"), ImVec2(120.0f, 0.0f))) {
                 addPopup_ = false;
                 ImGui::CloseCurrentPopup();
             }
@@ -1148,7 +1143,7 @@ namespace
             ImGui::TextUnformatted(KEVQ_TR("Delete this spot and all of its aim points?"));
             for (const AimPoint& aim : maps_[deleteMap_].spots[deleteSpot_].aimPoints)
                 ImGui::BulletText("%s (%s)", DisplayLabel(aim).c_str(), TypeName(aim.type));
-            if (ImGui::Button(KEVQ_TR("Delete"), ImVec2(120.0f, 0.0f))) {
+            if (ui::widgets::Button(KEVQ_TR("Delete"), ImVec2(120.0f, 0.0f))) {
                 maps_[deleteMap_].spots.erase(maps_[deleteMap_].spots.begin() + deleteSpot_);
                 RemoveEmptyMaps();
                 const bool saved = Save();
@@ -1159,7 +1154,7 @@ namespace
                 statusSink.SetStatus(saved ? "Grenade lineup deleted." : "Grenade lineups could not be saved.");
             }
             ImGui::SameLine();
-            if (ImGui::Button(KEVQ_TR("Cancel"), ImVec2(120.0f, 0.0f))) {
+            if (ui::widgets::Button(KEVQ_TR("Cancel"), ImVec2(120.0f, 0.0f))) {
                 deletePopup_ = false;
                 deleteMap_ = -1;
                 deleteSpot_ = -1;
@@ -1196,7 +1191,7 @@ namespace
             const std::string editedLabel = TrimLineupLabel(editLabelBuffer_.data());
             const bool canSave = !editedLabel.empty();
             ImGui::BeginDisabled(!canSave);
-            if (ImGui::Button(KEVQ_TR("Save"), ImVec2(120.0f, 0.0f))) {
+            if (ui::widgets::Button(KEVQ_TR("Save"), ImVec2(120.0f, 0.0f))) {
                 AimPoint& aim = maps_[editMap_].spots[editSpot_].aimPoints[editAim_];
                 const std::string previousLabel = aim.label;
                 aim.label = editedLabel;
@@ -1209,7 +1204,7 @@ namespace
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if (ImGui::Button(KEVQ_TR("Cancel"), ImVec2(120.0f, 0.0f))) {
+            if (ui::widgets::Button(KEVQ_TR("Cancel"), ImVec2(120.0f, 0.0f))) {
                 editPopup_ = false;
                 ImGui::CloseCurrentPopup();
             }
@@ -1243,7 +1238,7 @@ namespace
         int editAim_ = -1;
         std::array<char, 128> editLabelBuffer_ = {};
         CaptureAction captureAction_ = CaptureAction::None;
-        std::array<uint8_t, 256> keySnapshot_ = {};
+        app::input::KeyCaptureState keyCapture_;
         int trackedToggleKey_ = 0;
         int trackedAddKey_ = 0;
         int trackedDeleteKey_ = 0;

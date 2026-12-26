@@ -2,6 +2,20 @@
         const uint64_t playerAuxDelta = _stagePlayerAuxEnd - _stageCommitEnd;
         const uint64_t inventoryDelta = _stageInvEnd - _stagePlayerAuxEnd;
         const uint64_t boneReadsDelta = _stageBoneEnd - _stageInvEnd;
+        const uint64_t worldScanDelta = _stageWorldEnd - _stageBoneEnd;
+        s_measuredDataCycleStages = {
+            _stageEngineEnd - _stagePipelineStart, _stageBaseEnd - _stageEngineEnd,
+            _stagePlayerEnd - _stageBaseEnd, _stageCommitEnd - _stagePlayerEnd,
+            playerAuxDelta, inventoryDelta, boneReadsDelta, worldScanDelta,
+            _stageBombEnd - _stageWorldEnd, _stageEnrichEnd - _stageBombEnd
+        };
+        s_measuredDataCycleActiveMask =
+            (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 3u) |
+            (_playerAuxActiveTick ? (1u << 4u) : 0u) |
+            ((_inventoryActiveTick || _inventoryFullTick) ? (1u << 5u) : 0u) |
+            (_boneReadsActiveTick ? (1u << 6u) : 0u) |
+            (worldScanAttempted ? (1u << 7u) : 0u) |
+            (1u << 8u) | (1u << 9u);
         s_stageTimingSequence.fetch_add(1, std::memory_order_acq_rel);
         s_stageEngineUs.store(_stageEngineEnd - _stagePipelineStart, std::memory_order_relaxed);
         s_stageBaseReadsUs.store(_stageBaseEnd - _stageEngineEnd, std::memory_order_relaxed);
@@ -25,7 +39,6 @@
             s_stageBoneReadsLastUs.store(boneReadsDelta, std::memory_order_relaxed);
             s_stageBoneReadsLastAtUs.store(_stageBoneEnd, std::memory_order_relaxed);
         }
-        const uint64_t worldScanDelta = _stageWorldEnd - _stageBoneEnd;
         s_stageWorldScanUs.store(worldScanDelta, std::memory_order_relaxed);
         if (worldScanCommitted || worldScanDelta > 500)
             s_stageWorldScanLastUs.store(worldScanDelta, std::memory_order_relaxed);

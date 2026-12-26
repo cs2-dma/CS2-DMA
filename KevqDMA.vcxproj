@@ -118,13 +118,19 @@
   <ItemGroup>
     <None Include="src\assets\fonts\bootstrap-icons.LICENSE" />
     <None Include="src\assets\fonts\bootstrap-icons.ttf" />
+    <None Include="src\assets\fonts\lucide-menu.ttf" />
+    <None Include="src\assets\fonts\lucide-menu.LICENSE" />
     <None Include="src\assets\locales\en.json" />
     <None Include="src\assets\locales\zh-CN.json" />
     <None Include="src\assets\weapon_icons\manifest.json" />
     <None Include="src\assets\world\grenade_helper.json" />
     <None Include="src\Features\WebRadar\Assets\remote\server.js" />
+    <None Include="src\Features\WebRadar\Assets\remote\package.json" />
+    <None Include="src\Features\WebRadar\Assets\remote\package-lock.json" />
     <None Include="src\Features\WebRadar\Assets\maps.json" />
     <None Include="src\Features\WebRadar\Assets\map-sources.json" />
+    <None Include="src\Features\WebRadar\Assets\webmenu.js" />
+    <None Include="src\Features\WebRadar\Assets\webmenu.css" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\app\Bootstrap\main.cpp" />
@@ -161,6 +167,7 @@
     <ClCompile Include="src\Features\Settings\UI\settings_tab.cpp" />
     <ClCompile Include="src\Features\World\grenade_helper.cpp" />
     <ClCompile Include="src\Features\World\UI\world_tab.cpp" />
+    <ClCompile Include="src\Features\WebRadar\Runtime\diagnostics_endpoint.cpp" />
     <ClCompile Include="src\Features\WebRadar\Runtime\embedded_assets.cpp" />
     <ClCompile Include="src\Features\WebRadar\Runtime\runtime_utils.cpp" />
     <ClCompile Include="src\Features\WebRadar\Runtime\web_remote.cpp" />
@@ -346,6 +353,7 @@
       <TreatWarningAsError>false</TreatWarningAsError>
       <AdditionalOptions>/wd4100 /wd4127 /wd4244 /wd4267 /wd4706 /wd4996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
+    <ClCompile Include="src\Features\WebRadar\Runtime\web_menu.cpp" />
     <ClCompile Include="src\Features\WebRadar\Runtime\webradar.cpp" />
     <ClCompile Include="src\Features\WebRadar\UI\webradar_sections.cpp" />
     <ClCompile Include="src\Features\WebRadar\UI\webradar_tab.cpp" />
@@ -399,10 +407,13 @@
     <ClInclude Include="include\app\Localization\localization_catalog.h" />
     <ClInclude Include="include\app\Platform\console_text.h" />
     <ClInclude Include="include\app\Platform\file_replace.h" />
+    <ClInclude Include="include\app\Platform\font_files.h" />
     <ClInclude Include="include\app\Platform\graphics_recovery.h" />
     <ClInclude Include="include\app\Platform\overlay.h" />
     <ClInclude Include="include\app\Platform\win_handle.h" />
+    <ClInclude Include="include\app\Platform\window_wait.h" />
     <ClInclude Include="include\app\UI\MenuShell\menu_controller.h" />
+    <ClInclude Include="include\app\UI\MenuShell\menu_metrics.h" />
     <ClInclude Include="include\app\UI\MenuShell\menu_state.h" />
     <ClInclude Include="include\app\UI\MenuShell\menu_utils.h" />
     <ClInclude Include="include\app\UI\MenuShell\tab_page.h" />
@@ -439,6 +450,7 @@
     <ClInclude Include="include\Features\ESP\DataReader\world_marker_policy.h" />
     <ClInclude Include="include\Features\ESP\DataReader\zero_population_policy.h" />
     <ClInclude Include="include\Features\ESP\Diagnostics\narrow_debug.h" />
+    <ClInclude Include="include\Features\ESP\Diagnostics\world_timing.h" />
     <ClInclude Include="include\Features\ESP\Recovery\dma_recovery_policy.h" />
     <ClInclude Include="include\Features\ESP\Recovery\dma_cache_profile.h" />
     <ClInclude Include="include\Features\ESP\Recovery\dma_refresh_policy.h" />
@@ -458,6 +470,7 @@
     <ClInclude Include="include\Features\ESP\Render\weapon_icon_atlas.h" />
     <ClInclude Include="include\Features\ESP\Render\weapon_icon_atlas_data.generated.h" />
     <ClInclude Include="include\Features\ESP\State\snapshot_ring.h" />
+    <ClInclude Include="include\Features\ESP\Worker\hdr_histogram.h" />
     <ClInclude Include="include\Features\ESP\Worker\worker_policy.h" />
     <ClInclude Include="include\Features\ESP\UI\esp_sections.h" />
     <ClInclude Include="include\Features\ESP\UI\esp_tab.h" />
@@ -473,13 +486,17 @@
     <ClInclude Include="include\Features\Radar\map_registry.h" />
     <ClInclude Include="include\Features\Radar\UI\radar_sections.h" />
     <ClInclude Include="include\Features\Radar\UI\radar_tab.h" />
+    <ClInclude Include="include\Features\Settings\UI\debug_metric_animation.h" />
     <ClInclude Include="include\Features\Settings\UI\settings_sections.h" />
     <ClInclude Include="include\Features\Settings\UI\settings_tab.h" />
     <ClInclude Include="include\Features\WebRadar\embedded_assets.h" />
     <ClInclude Include="include\Features\WebRadar\runtime_utils.h" />
+    <ClInclude Include="include\app\Platform\user_secret.h" />
     <ClInclude Include="include\Features\WebRadar\UI\webradar_sections.h" />
     <ClInclude Include="include\Features\WebRadar\UI\webradar_tab.h" />
     <ClInclude Include="include\Features\WebRadar\web_remote.h" />
+    <ClInclude Include="include\Features\WebRadar\diagnostics_endpoint.h" />
+    <ClInclude Include="include\Features\WebRadar\web_menu.h" />
     <ClInclude Include="include\Features\WebRadar\webradar.h" />
     <ClInclude Include="include\Game\Offsets\runtime_offsets.h" />
     <ClInclude Include="include\Game\Offsets\runtime_offsets_parse_utils.h" />

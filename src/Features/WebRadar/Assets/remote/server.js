@@ -16,9 +16,14 @@ let generation = 0;
 let activeSource = null;
 let accepted = null;
 let latest = emptySnapshot("waiting");
-let latestText = JSON.stringify(latest);
+let latestText = null;
 let revision = 1;
 let lastUpdateMs = 0;
+let sourceReceivedAt = 0;
+let lastDispatchAt = -Infinity;
+let dispatchTimer = null;
+let retryTimer = null;
+let expiryTimer = null;
 let sourcePackets = 0;
 let rejectedPackets = 0;
 let broadcastPackets = 0;
@@ -28,6 +33,7 @@ const BROADCAST_INTERVAL_MS = Math.max(16, Math.round(1000 / BROADCAST_HZ));
 const MAX_VIEWER_BUFFER_BYTES = 64 * 1024;
 const SOURCE_TTL_MS = 3000;
 const MAX_BACKPRESSURE_MS = 10000;
+const SLOW_VIEWER_RETRY_MS = 100;
 
 function emptySnapshot(state) {
   return {v:2, seq:accepted ? accepted.seq : 0, ts:accepted ? accepted.ts + 1 : Date.now(),
@@ -82,22 +88,37 @@ function validSnapshot(value) {
 
 function publish(value) {
   latest = value;
-  latestText = JSON.stringify(value);
+  latestText = null;
   revision += 1;
+  queueBroadcast();
 }
 
-function expireSource(now) {
-  if (lastUpdateMs && latest.source_state === "live" && now - lastUpdateMs > SOURCE_TTL_MS)
+function encodedSnapshot() {
+  return latestText ??= JSON.stringify(latest);
+}
+
+function expireSource() {
+  if (latest.source_state === "live" && performance.now() - sourceReceivedAt >= SOURCE_TTL_MS)
     publish(emptySnapshot("stale"));
+}
+
+function scheduleExpiry() {
+  if (expiryTimer || latest.source_state !== "live") return;
+  const remaining = SOURCE_TTL_MS - (performance.now() - sourceReceivedAt);
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null;
+    expireSource();
+    scheduleExpiry();
+  },Math.max(1,Math.ceil(remaining))).unref();
 }
 
 app.use(express.static(PUBLIC_DIR, {etag:true, maxAge:"1h", index:false}));
 app.get("/api/status", (req,res) => {
-  expireSource(Date.now());
+  expireSource();
   res.set("Cache-Control","no-store");
   res.json({ok:true, active_map:latest.map, sent_packets:sourcePackets,
     rejected_packets:rejectedPackets, broadcast_packets:broadcastPackets,
-    last_update_ms:lastUpdateMs, source_age_ms:lastUpdateMs ? Date.now()-lastUpdateMs : -1,
+    last_update_ms:lastUpdateMs, source_age_ms:lastUpdateMs ? Math.floor(performance.now()-sourceReceivedAt) : -1,
     source_state:latest.source_state, connected_clients:viewers.size});
 });
 app.get("/api/ping", (req,res) => {
@@ -105,15 +126,15 @@ app.get("/api/ping", (req,res) => {
   res.json({ok:true});
 });
 app.get("/api/live", (req,res) => {
-  expireSource(Date.now());
+  expireSource();
   res.set("Cache-Control","no-store");
   res.json(latest);
 });
 app.get("/api/stream", (req,res) => {
-  expireSource(Date.now());
+  expireSource();
   res.writeHead(200, {"Content-Type":"text/event-stream","Cache-Control":"no-store",
     "Connection":"keep-alive","Access-Control-Allow-Origin":"*","X-Accel-Buffering":"no"});
-  res.write(`event: snapshot\ndata: ${latestText}\n\n`);
+  res.write(`event: snapshot\ndata: ${encodedSnapshot()}\n\n`);
   const client = {sse:true, revision, pressureAt:0,
     send(text) {
       if (res.destroyed || res.writableEnded || res.writableNeedDrain) return false;
@@ -151,29 +172,56 @@ const sourceWss = new WebSocketServer({noServer:true, maxPayload:262144, perMess
 const viewerWss = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
 
 function broadcastLatest() {
-  const now = Date.now();
-  expireSource(now);
+  const now = performance.now();
   let delivered = false;
+  let needsRetry = false;
   for (const client of viewers) {
     if (client.revision === revision) continue;
     try {
       const available = client.sse === true || client.readyState === WebSocket.OPEN;
       const blocked = client.sse !== true && client.bufferedAmount > MAX_VIEWER_BUFFER_BYTES;
       if (!available) continue;
-      if (blocked || (client.sse === true && !client.send(latestText))) {
+      if (blocked || (client.sse === true && !client.send(encodedSnapshot()))) {
         if (!client.pressureAt) client.pressureAt = now;
         if (now-client.pressureAt > MAX_BACKPRESSURE_MS) client.terminate();
+        else needsRetry = true;
         continue;
       }
-      if (client.sse !== true) client.send(latestText);
+      if (client.sse !== true) client.send(encodedSnapshot());
       client.revision = revision;
       client.pressureAt = 0;
       delivered = true;
     } catch { client.terminate(); }
   }
-  if (delivered) broadcastPackets += 1;
+  if (delivered) {
+    lastDispatchAt = now;
+    broadcastPackets += 1;
+  }
+  if (needsRetry && !retryTimer) {
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      queueBroadcast();
+    },SLOW_VIEWER_RETRY_MS).unref();
+  } else if (!needsRetry && retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
 }
-setInterval(broadcastLatest,BROADCAST_INTERVAL_MS).unref();
+
+function queueBroadcast() {
+  if (dispatchTimer || !viewers.size) return;
+  const remaining = lastDispatchAt + BROADCAST_INTERVAL_MS - performance.now();
+  const dispatch = () => {
+    dispatchTimer = null;
+    if (performance.now() - lastDispatchAt < BROADCAST_INTERVAL_MS)
+      queueBroadcast();
+    else
+      broadcastLatest();
+  };
+  dispatchTimer = remaining > 0
+    ? setTimeout(dispatch,Math.ceil(remaining))
+    : setImmediate(dispatch);
+}
 
 function monitorSocket(ws, collection) {
   ws.alive = true;
@@ -229,19 +277,21 @@ sourceWss.on("connection",ws => {
       ws.lastTimestamp = parsed.ts;
       accepted = {sid,seq:parsed.seq,ts:parsed.ts};
       lastUpdateMs = Date.now();
+      sourceReceivedAt = performance.now();
       ws.alive = true;
       sourcePackets += 1;
       publish({...parsed,sid,source_state:"live"});
+      scheduleExpiry();
     } catch {rejectedPackets += 1;}
   });
 });
 
 viewerWss.on("connection",ws => {
-  expireSource(Date.now());
+  expireSource();
   monitorSocket(ws,viewers);
   ws.revision = revision;
   ws.pressureAt = 0;
-  try {ws.send(latestText);} catch {ws.terminate();}
+  try {ws.send(encodedSnapshot());} catch {ws.terminate();}
 });
 
 server.on("upgrade",(req,socket,head) => {

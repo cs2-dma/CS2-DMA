@@ -91,6 +91,8 @@ const ICON_ALIASES = Object.freeze({
 });
 
 const DEFAULT_SETTINGS = {
+  cameraMode: "north",
+  softSnow: true,
   dotSize: 1.0,
   bombSize: 0.7,
   viewConeOpacity: 0.22,
@@ -128,11 +130,11 @@ const S = {
   payload: null,
   renderPayload: null,
   pendingPayload: null,
+  pendingPayloadAt: 0,
   lastPayloadAt: 0,
   lastEntityPayloadAt: 0,
   currentMap: "",
   currentTransport: "idle",
-  connectionState: "idle",
   mapDataCache: new Map(),
   mapsIndex: null,
   markers: new Map(),
@@ -159,7 +161,15 @@ const S = {
   },
   bombMarker: null,
   settings: loadSettings(),
+  followPlayer: "local",
+  camera: null,
+  cameraTarget: null,
+  cameraTargetAt: 0,
+  followRosterSignature: "",
   reconnectDelay: 400,
+  wsRetryTimer: 0,
+  pollGeneration: 0,
+  pollAbort: null,
   rttSamples: [],
   rttMedianMs: 0,
   arrivalJitterMs: 0,
@@ -183,6 +193,7 @@ const S = {
   overlayContext: null,
   layoutDirty: true,
   cachedOverlay: null,
+  grenadeCaptions: [],
   cachedFontStr: "",
   labelMeasureCache: new Map(),
   language: "en",
@@ -192,6 +203,8 @@ const S = {
 const $ = id => document.getElementById(id);
 const VIEW_PARAMS = new URLSearchParams(window.location.search);
 const IS_ONLY_RADAR = VIEW_PARAMS.get("view") === "radar";
+if (IS_ONLY_RADAR && window.location.hash.length <= 2048)
+  S.pendingFollowSelection = new URLSearchParams(window.location.hash.slice(1));
 const C4_ICON = new Image();
 C4_ICON.decoding = "async";
 C4_ICON.src = "./assets/icons/c4.svg";
@@ -271,13 +284,16 @@ function applyLanguage(languageCode) {
   S.rosterSignatures.t = "";
   S.rosterSignatures.ct = "";
   applyStaticTranslations();
-  updateConnection(S.connectionState, true);
+  document.dispatchEvent(new Event("viewer-language-changed"));
   render();
 }
 
 function requestLanguage(languageCode) {
   const code = normalizeLanguageCode(languageCode);
-  if (code === S.language && LANGUAGE_CATALOGS.has(code)) return;
+  if (code === S.language && LANGUAGE_CATALOGS.has(code)) {
+    S.pendingLanguage = "";
+    return;
+  }
   if (code === S.pendingLanguage) return;
 
   S.pendingLanguage = code;
@@ -291,16 +307,13 @@ function requestLanguage(languageCode) {
 }
 
 const el = {
-  connectionPill: $("connection-pill"),
-  connectionText: $("connection-text"),
-  metaMap: $("meta-map"),
-  metaRtt: $("meta-rtt"),
   filterSelf: $("filter-self"),
   filterCt: $("filter-ct"),
   filterT: $("filter-t"),
   filterAlive: $("filter-alive"),
   filterDead: $("filter-dead"),
   settingsToggle: $("settings-toggle"),
+  softSnow: $("setting-snow"),
   settingsPopover: $("settings-popover"),
   onlyRadarLaunch: $("only-radar-launch"),
   dotSize: $("setting-dot-size"),
@@ -312,16 +325,13 @@ const el = {
   allyNames: $("setting-ally-names"),
   enemyNames: $("setting-enemy-names"),
   viewCones: $("setting-view-cones"),
+  cameraMode: $("setting-camera-mode"),
+  followPlayer: $("setting-follow-player"),
+  followStatus: $("follow-status"),
   terroristList: $("terrorist-list"),
   counterTerroristList: $("counter-terrorist-list"),
   terroristCount: $("terrorist-count"),
   counterTerroristCount: $("counter-terrorist-count"),
-  radarMapName: $("radar-map-name"),
-  radarEntities: $("radar-entities"),
-  radarFocus: $("radar-focus"),
-  footerTCount: $("footer-t-count"),
-  footerCtCount: $("footer-ct-count"),
-  footerVisibleCount: $("footer-visible-count"),
   mapShell: $("map-shell"),
   mapBackground: $("map-background"),
   mapImage: $("map-image"),
@@ -329,10 +339,6 @@ const el = {
   radarStage: $("radar-stage"),
   radarMessage: $("radar-message"),
   bombStatus: $("bomb-status"),
-  bombCarrierRow: $("bomb-carrier-row"),
-  bombCarrierName: $("bomb-carrier-name"),
-  bombTimeRow: $("bomb-time-row"),
-  bombTimeBar: $("bomb-time-bar"),
   bombTimeLeft: $("bomb-time-left"),
   bombTimeProgress: $("bomb-time-progress"),
   defuseTimerRow: $("defuse-timer-row"),
@@ -373,7 +379,7 @@ function loadSettings() {
 
 function saveSettings() {
   S.settings = sanitizeSettings(S.settings);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(S.settings));
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(S.settings)); } catch {}
 }
 
 function clamp(value, min, max) {
@@ -383,6 +389,8 @@ function clamp(value, min, max) {
 function sanitizeSettings(settings) {
   const source = settings && typeof settings === "object" ? settings : {};
   return {
+    cameraMode: ["north", "follow", "heading"].includes(source.cameraMode) ? source.cameraMode : "north",
+    softSnow: source.softSnow !== false,
     dotSize: clamp(Number(source.dotSize ?? DEFAULT_SETTINGS.dotSize), 0.25, 2),
     bombSize: clamp(Number(source.bombSize ?? DEFAULT_SETTINGS.bombSize), 0.15, 2),
     viewConeOpacity: clamp(Number(source.viewConeOpacity ?? DEFAULT_SETTINGS.viewConeOpacity), 0.05, 0.65),
@@ -398,7 +406,107 @@ function sanitizeSettings(settings) {
 }
 
 function shortestAngleDelta(from, to) {
-  return ((to - from + 540) % 360) - 180;
+  return (((to - from + 180) % 360 + 360) % 360) - 180;
+}
+
+function followPlayerKey(player) {
+  const steam = String(player?.m_steam_id || "");
+  if (/^[1-9]\d{9,19}$/.test(steam)) return "steam:" + steam;
+  return "slot:" + Number(player?.m_idx) + ":" + Number(player?.m_team) + ":" + String(player?.m_name || "");
+}
+
+function applyPendingFollowSelection(payload) {
+  const pending = S.pendingFollowSelection;
+  if (!pending || payload.m_scene_state !== "active") return;
+  S.pendingFollowSelection = null;
+  if (!payload.m_session || pending.get("sid") !== payload.m_session ||
+      !Number.isSafeInteger(payload.m_scene) || pending.get("scene") !== String(payload.m_scene)) return;
+  const player = pending.get("follow");
+  if (player && player.length <= 512) S.followPlayer = player;
+  const mode = pending.get("mode");
+  if (["north", "follow", "heading"].includes(mode)) S.settings.cameraMode = mode;
+}
+
+function syncFollowPlayers(players) {
+  const options = players.filter(p => p.m_team === TEAM_T || p.m_team === TEAM_CT)
+    .map(p => ({ key: followPlayerKey(p), label: (p.m_team === TEAM_CT ? "CT · " : "T · ") +
+      (normalizeDisplayText(p.m_name) || tr("Unknown")) }));
+  const signature = JSON.stringify([S.language, S.followPlayer, options]);
+  if (signature !== S.followRosterSignature) {
+    S.followRosterSignature = signature;
+    const items = [new Option(tr("Local player"), "local")];
+    for (const item of options) items.push(new Option(item.label, item.key));
+    if (S.followPlayer !== "local" && !options.some(item => item.key === S.followPlayer))
+      items.push(new Option(tr("Selected player unavailable"), S.followPlayer));
+    el.followPlayer.replaceChildren(...items);
+    el.followPlayer.value = S.followPlayer;
+  }
+  const disabled = S.settings.cameraMode === "north";
+  if (el.followPlayer.disabled !== disabled) el.followPlayer.disabled = disabled;
+}
+
+function stepRadarCamera(previous, target, now, immediate = false) {
+  if (!previous || immediate || previous.key !== target.key || now < previous.time || now - previous.time > 500)
+    return { ...target, angle: shortestAngleDelta(0, target.angle), time: now };
+  const dt = Math.max(0, now - previous.time);
+  const blend = -Math.expm1(-dt / 80);
+  return { key: target.key, x: previous.x + (target.x - previous.x) * blend,
+    y: previous.y + (target.y - previous.y) * blend,
+    angle: shortestAngleDelta(0, previous.angle + shortestAngleDelta(previous.angle, target.angle) * blend), time: now };
+}
+
+function updateRadarCamera(payload, mapData, width, height, now) {
+  const mode = S.settings.cameraMode;
+  const player = (payload?.m_players || []).find(p => S.followPlayer === "local"
+    ? p.m_is_local : followPlayerKey(p) === S.followPlayer);
+  const position = getRadarPosition(mapData, player?.m_position);
+  const currentTime = estimateServerNow(now) ?? getSnapshotSampleTime(payload);
+  const playerTime = Number(player?.m_ts);
+  const fresh = Number.isFinite(playerTime) && playerTime > 0 && Number.isFinite(currentTime) &&
+    currentTime >= playerTime - 100 && currentTime - playerTime <= 500;
+  const inBounds = !position.invalid && position.x >= -0.05 && position.x <= 1.05 &&
+    position.y >= -0.05 && position.y <= 1.05;
+  let target = { key: "north", x: 0.5, y: 0.5, angle: 0 };
+  let status = "";
+  if (mode !== "north") {
+    if (player && !player.m_is_dead && inBounds && fresh &&
+        (mode !== "heading" || Number.isFinite(player.m_eye_angle))) {
+      target = { key: payload.m_map + ":" + followPlayerKey(player) + ":" + player.m_identity,
+        x: clamp(position.x, 0, 1), y: clamp(position.y, 0, 1),
+        angle: mode === "heading" ? Number(player.m_eye_angle) - 90 : 0 };
+      S.cameraTarget = target;
+      S.cameraTargetAt = now;
+      status = normalizeDisplayText(player.m_name);
+    } else {
+      status = tr(player?.m_is_dead ? "Player dead — waiting for respawn" : "Selected player unavailable");
+      if (S.cameraTarget && (player?.m_is_dead || now - S.cameraTargetAt <= 500)) target = S.cameraTarget;
+    }
+  } else {
+    S.cameraTarget = null;
+  }
+  S.camera = stepRadarCamera(S.camera, target, now,
+    !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  const c = S.camera;
+  el.mapImage.style.transform = `translate(${width / 2}px,${height / 2}px) rotate(${c.angle}deg) translate(${-c.x * width}px,${-c.y * height}px)`;
+  el.mapShell.classList.toggle("is-following", c.key !== "north");
+  if (el.followStatus.textContent !== status) el.followStatus.textContent = status;
+}
+
+function projectRadarPoint(x, y, width, height) {
+  const camera = S.camera;
+  if (!camera) return { x, y };
+  const radians = camera.angle * Math.PI / 180;
+  const dx = x - camera.x * width, dy = y - camera.y * height;
+  return { x: width / 2 + dx * Math.cos(radians) - dy * Math.sin(radians),
+    y: height / 2 + dx * Math.sin(radians) + dy * Math.cos(radians) };
+}
+
+function projectRadarMarker(entry, size, width, height) {
+  if (!S.camera || S.camera.key === "north") return entry;
+  const point = projectRadarPoint(entry.state.renderX + size * 0.5,
+    entry.state.renderY + size * 0.5, width, height);
+  return { ...entry, state: { ...entry.state, renderX: point.x - size * 0.5,
+    renderY: point.y - size * 0.5, renderRotation: (entry.state.renderRotation || 0) + S.camera.angle } };
 }
 
 function settleValue(current, target, blend, epsilon) {
@@ -423,27 +531,6 @@ function normalizeMapLabel(mapName) {
   return value === "unknown" ? tr("Unknown") : value;
 }
 
-function updateConnection(state, force = false) {
-  if (!force && S.connectionState === state) return;
-  S.connectionState = state;
-  el.connectionPill.className = "connection-pill";
-  if (state === "live") {
-    el.connectionPill.classList.add("is-live");
-    el.connectionPill.title = tr("Live");
-    el.connectionText.textContent = "";
-    return;
-  }
-  if (state === "error") {
-    el.connectionPill.classList.add("is-error");
-    el.connectionPill.title = tr("Disconnected");
-    el.connectionText.textContent = "";
-    return;
-  }
-  el.connectionPill.classList.add("is-connecting");
-  el.connectionPill.title = tr("Connecting");
-  el.connectionText.textContent = "";
-}
-
 function pushRttSample(ms) {
   if (!Number.isFinite(ms)) return;
   if (!S.rttSamples.length && ms > 250) return;
@@ -457,21 +544,30 @@ function pushRttSample(ms) {
     ? sorted[middle]
     : (sorted[middle - 1] + sorted[middle]) / 2;
   S.rttMedianMs = median;
-  el.metaRtt.textContent = Math.round(median) + " ms";
   updateAdaptiveDelay();
 }
 
 async function pingLoop() {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 2500);
   try {
     const started = performance.now();
-    await fetch(apiUrl("./api/ping", { t: Date.now() }), { cache: "no-store", priority: "low" });
-    pushRttSample(performance.now() - started);
+    const response = await fetch(apiUrl("./api/ping", { t: Date.now() }), {
+      cache: "no-store", priority: "low", signal: controller.signal
+    });
+    if (response.ok) pushRttSample(performance.now() - started);
   } catch {
+  } finally {
+    window.clearTimeout(timeout);
   }
   const now = performance.now();
   const staleFor = S.lastPayloadAt > 0 ? now - S.lastPayloadAt : 0;
-  if (!document.hidden && staleFor > 1500 && (S.socket || S.eventSource) && !S.pollingTimer) {
-    updateConnection("error");
+  const expectsSnapshots = S.payload && S.payload.m_scene_state !== "idle" &&
+    S.payload.m_scene_state !== "stale" &&
+    (!S.payload.m_source_state || S.payload.m_source_state === "live");
+  const stale = !document.hidden && expectsSnapshots && staleFor > 1500;
+  if (stale &&
+      (S.socket || S.eventSource) && !S.pollingTimer) {
     if (S.socket) {
       try {
         S.socket.onopen = null;
@@ -489,6 +585,8 @@ async function pingLoop() {
 }
 
 function syncSettingsUi() {
+  el.cameraMode.value = S.settings.cameraMode;
+  el.followPlayer.disabled = S.settings.cameraMode === "north";
   el.dotSize.value = String(S.settings.dotSize);
   el.dotSizeValue.textContent = S.settings.dotSize.toFixed(1) + "x";
   el.bombSize.value = String(S.settings.bombSize);
@@ -505,23 +603,88 @@ function syncSettingsUi() {
   el.filterDead.checked = !!S.settings.showDead;
 }
 
+function bindSnowfall() {
+  if (IS_ONLY_RADAR) return;
+  const layer = $("snowfall");
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const compact = window.matchMedia("(max-width: 720px)");
+  const refresh = () => {
+    const count = !S.settings.softSnow || reduced.matches ? 0 : compact.matches ? 32 : 88;
+    if (layer.childElementCount === count) return;
+    const particles = document.createDocumentFragment();
+    for (let i = 0; i < count; ++i) {
+      const flake = document.createElement("i");
+      const depth = Math.random();
+      const period = 24 + (1 - depth) * 30;
+      const crystal = i % 8 === 0;
+      if (crystal) flake.className = "snow-crystal";
+      flake.style.left = (i + Math.random()) * 100 / count + "%";
+      flake.style.width = (crystal ? 9 + depth * 9 : 1.5 + depth * 2.5) + "px";
+      flake.style.setProperty("--drift", (Math.random() - 0.5) * 84 + "px");
+      flake.style.setProperty("--light", 0.22 + depth * 0.42);
+      flake.style.animationDuration = period + "s";
+      flake.style.animationDelay = -Math.random() * period + "s";
+      particles.append(flake);
+    }
+    layer.replaceChildren(particles);
+  };
+  el.softSnow.checked = S.settings.softSnow;
+  el.softSnow.addEventListener("change", () => {
+    S.settings.softSnow = el.softSnow.checked;
+    saveSettings();
+    refresh();
+  });
+  reduced.addEventListener("change", refresh);
+  compact.addEventListener("change", refresh);
+  const pause = () => layer.classList.toggle("paused", document.hidden);
+  document.addEventListener("visibilitychange", pause);
+  pause();
+  refresh();
+}
+
+function setViewerSettingsOpen(open) {
+  el.settingsPopover.classList.toggle("hidden", !open);
+  el.settingsToggle.setAttribute("aria-expanded", String(open));
+}
+
 function bindUi() {
   syncSettingsUi();
+  bindSnowfall();
+
+  el.cameraMode.addEventListener("change", () => {
+    S.settings.cameraMode = el.cameraMode.value;
+    S.cameraTarget = null;
+    saveSettings();
+    render();
+  });
+  el.followPlayer.addEventListener("change", () => {
+    S.followPlayer = el.followPlayer.value;
+    S.cameraTarget = null;
+    render();
+  });
 
   el.settingsToggle.addEventListener("click", () => {
-    el.settingsPopover.classList.toggle("hidden");
+    setViewerSettingsOpen(el.settingsPopover.classList.contains("hidden"));
+  });
+
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || el.settingsPopover.classList.contains("hidden")) return;
+    setViewerSettingsOpen(false);
+    el.settingsToggle.focus();
   });
 
   document.addEventListener("click", event => {
     if (el.settingsPopover.classList.contains("hidden")) return;
     if (el.settingsPopover.contains(event.target) || el.settingsToggle.contains(event.target)) return;
-    el.settingsPopover.classList.add("hidden");
+    setViewerSettingsOpen(false);
   });
 
   if (el.onlyRadarLaunch) {
     el.onlyRadarLaunch.addEventListener("click", () => {
       const url = new URL(window.location.href);
       url.searchParams.set("view", "radar");
+      url.hash = new URLSearchParams({follow: S.followPlayer, mode: S.settings.cameraMode,
+        sid: S.payload?.m_session || "", scene: String(S.payload?.m_scene ?? "")}).toString();
       const popupSize = Math.max(760, Math.min(1100, window.screen.availWidth - 96, window.screen.availHeight - 96));
       const left = Math.max(0, Math.round((window.screen.availWidth - popupSize) * 0.5));
       const top = Math.max(0, Math.round((window.screen.availHeight - popupSize) * 0.5));
@@ -577,15 +740,12 @@ function bindUi() {
     render();
   });
 
-  if (window.ResizeObserver) {
-    new ResizeObserver(() => {
-      S.layoutDirty = true;
-    }).observe(el.radarStage);
-  } else {
-    window.addEventListener("resize", () => {
-      S.layoutDirty = true;
-    });
-  }
+  const resize = () => {
+    S.layoutDirty = true;
+    if (!S.mapDataCache.has(S.payload?.m_map)) refreshOverlayMetrics();
+  };
+  if (window.ResizeObserver) new ResizeObserver(resize).observe(el.radarStage);
+  else window.addEventListener("resize", resize);
 }
 
 function teamColor(team) {
@@ -721,9 +881,8 @@ function clearMapAssets(mapName = "unknown") {
   el.mapImage.alt = "";
   el.mapBackground.removeAttribute("src");
   el.mapBackground.alt = "";
-  el.metaMap.textContent = mapLabel;
-  el.radarMapName.textContent = mapLabel;
   S.cachedOverlay = null;
+  S.grenadeCaptions.length = 0;
   clearOverlay();
 }
 
@@ -736,22 +895,12 @@ function updateMapAssets(mapName) {
       S.lastEntityPayloadAt > 0 &&
       Number.isFinite(now) &&
       (now - S.lastEntityPayloadAt) <= 5000;
-    if (canHoldCurrentMap) {
-      const mapLabel = normalizeMapLabel(S.currentMap);
-      if (el.metaMap.textContent !== mapLabel) {
-        el.metaMap.textContent = mapLabel;
-      }
-      if (el.radarMapName.textContent !== mapLabel) {
-        el.radarMapName.textContent = mapLabel;
-      }
-      return;
-    }
+    if (canHoldCurrentMap) return;
     clearMapAssets("unknown");
     return;
   }
   const imageMap = mapName === "aim_botz" || mapName.startsWith("dynamic_") ? "aim_custom" : mapName;
   const radarPath = "./data/" + imageMap + "/radar.webp";
-  const mapLabel = normalizeMapLabel(mapName);
 
   if (S.currentMap !== mapName) {
     S.currentMap = mapName;
@@ -769,13 +918,6 @@ function updateMapAssets(mapName) {
     el.mapBackground.removeAttribute("src");
     el.mapBackground.alt = "";
     el.mapImage.alt = mapName + " radar";
-  }
-
-  if (el.metaMap.textContent !== mapLabel) {
-    el.metaMap.textContent = mapLabel;
-  }
-  if (el.radarMapName.textContent !== mapLabel) {
-    el.radarMapName.textContent = mapLabel;
   }
 }
 
@@ -940,6 +1082,8 @@ function normalizePayloadV2(payload) {
   return {
     m_seq: seq,
     m_session: typeof payload.sid === "string" ? payload.sid : "",
+    m_scene: Number.isSafeInteger(payload.scene) ? payload.scene : null,
+    m_scene_state: payload.scene_state || "",
     m_source_state: payload.source_state || "live",
     m_ts: ts,
     m_server_time: ts,
@@ -963,7 +1107,8 @@ function normalizePayloadV2(payload) {
 
         return {
           m_idx: idx,
-          m_name: normalizeDisplayText(row[1], idx === 0 ? tr("Local Player") : (tr("Player") + " " + idx)),
+          m_identity: Number.isSafeInteger(payload.ids?.[idx]) ? payload.ids[idx] : 0,
+          m_name: normalizeDisplayText(row[1], idx === 0 ? tr("Local player") : (tr("Player") + " " + idx)),
           m_team: team,
           m_color: idx % 6,
           m_is_dead: (flags & PLAYER_FLAGS_V2.dead) !== 0,
@@ -1031,6 +1176,8 @@ function isSnapshotNewer(payload, previous) {
   const nextSession = payload.m_session || "";
   const previousSession = previous.m_session || "";
   if (nextSession !== previousSession && (nextSession || previousSession)) return true;
+  if (Number.isSafeInteger(payload.m_scene) && Number.isSafeInteger(previous.m_scene) &&
+      payload.m_scene < previous.m_scene) return false;
   const nextSeq = Number(payload.m_seq || 0);
   const previousSeq = Number(previous.m_seq || 0);
   const nextTime = getSnapshotSampleTime(payload);
@@ -1113,6 +1260,8 @@ function resetSnapshotTimeline() {
   S.lastFrameAt = 0;
   S.frameGapMs = 8;
   S.renderDelayMs = INITIAL_RENDER_DELAY_MS;
+  S.renderClockMs = NaN;
+  S.renderClockClientMs = NaN;
   S.lastKnownBombPosition = null;
   S.lastKnownBombPositionAt = 0;
   S.lastKnownBombMode = "";
@@ -1127,6 +1276,43 @@ function resetSnapshotTimeline() {
   S.bombUi.lastUpdateAt = 0;
   if (S.bombMarker) {
     S.bombMarker.state.active = false;
+  }
+}
+
+function hasSceneBoundary(payload, previous) {
+  if (!previous) return false;
+  return (payload.m_session || "") !== (previous.m_session || "") ||
+    (Number.isSafeInteger(payload.m_scene) && Number.isSafeInteger(previous.m_scene) &&
+      payload.m_scene !== previous.m_scene) ||
+    (payload.m_map && payload.m_map !== "unknown" && previous.m_map &&
+      previous.m_map !== "unknown" && payload.m_map !== previous.m_map);
+}
+
+function clearSceneVisuals() {
+  S.followPlayer = "local";
+  S.camera = S.cameraTarget = null;
+  S.cameraTargetAt = 0;
+  resetSnapshotTimeline();
+  S.lastKnownPositions?.clear();
+  if (S.markers) {
+    for (const marker of S.markers.values()) {
+      marker.state.active = false;
+      marker.state.heldMissing = false;
+    }
+  }
+}
+
+function bridgePlayerReadGap(payload, previous) {
+  if (!previous || payload.m_scene_state !== "active" ||
+      previous.m_scene_state !== "active" || hasSceneBoundary(payload, previous) ||
+      (payload.m_source_state && payload.m_source_state !== "live")) return;
+  const sampleTime = getSnapshotSampleTime(payload);
+  const present = new Set(payload.m_players.map(player => player.m_idx));
+  for (const player of previous.m_players || []) {
+    const age = sampleTime - Number(player.m_ts);
+    if (!present.has(player.m_idx) && Number.isFinite(age) && age >= 0 && age <= 250) {
+      payload.m_players.push(player);
+    }
   }
 }
 
@@ -1243,12 +1429,18 @@ function normalizeDisplayText(value, fallback = "") {
   return text || fallback;
 }
 
-function setMaskedIcon(element, iconName, color, preferWeaponAsset = false) {
-  const raster = preferWeaponAsset || GRENADE_ICONS.has(iconName) || iconName === "c4";
+function setMaskedIcon(element, iconName, color) {
+  const raster = GRENADE_ICONS.has(iconName) || iconName === "c4";
   const path = "./assets/icons/" + iconName + (raster ? ".png" : ".svg");
   element.style.backgroundColor = color || "var(--radar-secondary)";
-  element.style.webkitMask = "url('" + path + "') no-repeat center / contain";
-  element.style.mask = "url('" + path + "') no-repeat center / contain";
+  const image = "url('" + path + "')";
+  element.style.webkitMaskImage = image;
+  element.style.maskImage = image;
+}
+
+function setWeaponIcon(element, iconName) {
+  element.dataset.weapon = iconName;
+  element.src = "./assets/icons/" + iconName + ".png";
 }
 
 function weaponUsesAmmo(weaponId, resolvedWeaponName) {
@@ -1276,22 +1468,31 @@ function createPlayerCard(isRightSide) {
     '    <span class="player-card__stat"><span class="player-card__stat-icon"></span><span class="player-card__stat-value player-card__armor"></span></span>',
     '  </div>',
     '  <div class="player-card__weapon">',
-    '    <span class="player-card__weapon-icon"></span>',
+    '    <img class="player-card__weapon-icon" alt="" />',
     '    <span class="player-card__weapon-name"></span>',
     '  </div>',
-    '  <div class="player-card__util"></div>',
+    '  <div class="player-card__equipment">',
+    '    <div class="player-card__util"></div>',
+    '    <span class="player-card__objective" hidden></span>',
+    '    <span class="player-card__objective" hidden></span>',
+    '  </div>',
     '</div>'
   ].join("");
 
   const statIcons = card.querySelectorAll(".player-card__stat-icon");
+  const objectives = card.querySelectorAll(".player-card__objective");
+  setMaskedIcon(statIcons[0], "health", "var(--radar-primary)");
+  setMaskedIcon(statIcons[1], "kevlar", "var(--radar-secondary)");
+  setMaskedIcon(objectives[0], "defuser", "var(--accent)");
+  setMaskedIcon(objectives[1], "c4", "var(--accent)");
   return {
     root: card,
     status: card.querySelector(".player-card__status"),
     model: card.querySelector(".player-card__model"),
     name: card.querySelector(".player-card__name"),
     money: card.querySelector(".player-card__money"),
-    healthIcon: statIcons[0],
-    armorIcon: statIcons[1],
+    kit: objectives[0],
+    bomb: objectives[1],
     healthValue: card.querySelector(".player-card__health"),
     armorValue: card.querySelector(".player-card__armor"),
     weaponIcon: card.querySelector(".player-card__weapon-icon"),
@@ -1303,16 +1504,29 @@ function createPlayerCard(isRightSide) {
   };
 }
 
+function isRosterPlayerAlive(player) {
+  return !player.m_is_dead && (player.m_health == null || Number(player.m_health) > 0);
+}
+
 function updatePlayerCard(card, player, localTeam) {
-  card.root.style.setProperty("--card-accent", getRosterAccent(player));
-  card.root.classList.toggle("is-dead", !!player.m_is_dead);
+  if (card.team !== player.m_team) {
+    card.team = player.m_team;
+    card.root.style.setProperty("--card-accent", getRosterAccent(player));
+  }
+  const alive = isRosterPlayerAlive(player);
+  card.root.classList.toggle("is-dead", !alive);
 
   const displayName = normalizeDisplayText(player.m_name, tr("Player"));
-  card.name.textContent = displayName;
-  card.name.title = displayName;
-  card.money.textContent = "$" + Math.max(0, Number(player.m_money || 0));
-  card.healthValue.textContent = String(Math.max(0, Number(player.m_health || 0)));
-  card.armorValue.textContent = String(Math.max(0, Number(player.m_armor || 0)));
+  if (card.name.textContent !== displayName) {
+    card.name.textContent = displayName;
+    card.name.title = displayName;
+  }
+  const money = "$" + Math.max(0, Number(player.m_money || 0));
+  const health = String(Math.max(0, Number(player.m_health || 0)));
+  const armor = String(Math.max(0, Number(player.m_armor || 0)));
+  if (card.money.textContent !== money) card.money.textContent = money;
+  if (card.healthValue.textContent !== health) card.healthValue.textContent = health;
+  if (card.armorValue.textContent !== armor) card.armorValue.textContent = armor;
 
   const modelName = resolveModelName(player);
   if (card.modelKey !== modelName) {
@@ -1321,49 +1535,42 @@ function updatePlayerCard(card, player, localTeam) {
     card.model.alt = modelName;
   }
 
-  setMaskedIcon(card.healthIcon, "health", "var(--radar-primary)");
-  setMaskedIcon(card.armorIcon, "kevlar", "var(--radar-secondary)");
-
   const weaponName = resolveIconName(player.m_weapon, weaponNameFromId(player.m_weapon_id));
-  card.weaponIcon.hidden = !weaponName;
+  if (card.weaponIcon.hidden !== !weaponName) card.weaponIcon.hidden = !weaponName;
   if (card.weaponKey !== weaponName) {
     card.weaponKey = weaponName;
-    setMaskedIcon(card.weaponIcon, weaponName, "var(--radar-primary)", true);
-    const isGrenadeIcon = GRENADE_ICONS.has(weaponName) || weaponName === "c4" || weaponName === "health";
-    card.weaponIcon.classList.toggle("player-card__weapon-icon--square", isGrenadeIcon);
+    if (weaponName) setWeaponIcon(card.weaponIcon, weaponName);
   }
   const ammo = Number(player.m_ammo_clip);
   const weaponLabel = weaponName ? formatWeaponName(weaponName) : "";
   const showAmmo = weaponUsesAmmo(player.m_weapon_id, weaponName);
-  card.weaponName.textContent = weaponLabel + (showAmmo && Number.isFinite(ammo) && ammo >= 0 ? " (" + ammo + ")" : "");
-  card.weaponName.title = card.weaponName.textContent;
-  card.weaponIcon.title = weaponLabel;
+  const caption = weaponLabel + (showAmmo && Number.isFinite(ammo) && ammo >= 0 ? " (" + ammo + ")" : "");
+  if (card.weaponName.textContent !== caption) {
+    card.weaponName.textContent = caption;
+    card.weaponName.title = caption;
+  }
+  if (card.weaponIcon.title !== weaponLabel) card.weaponIcon.title = weaponLabel;
+
+  // A kit or C4 must never displace one of the four grenade slots.
+  const hideKit = !player.m_has_defuser || !alive;
+  const hideBomb = !player.m_has_bomb || !alive;
+  if (card.kit.hidden !== hideKit) card.kit.hidden = hideKit;
+  if (card.bomb.hidden !== hideBomb) card.bomb.hidden = hideBomb;
+  if (card.language !== S.language) {
+    card.language = S.language;
+    card.kit.title = tr("Defuse kit");
+    card.bomb.title = formatWeaponName("c4");
+  }
 
   const grenades = Array.isArray(player.m_grenades)
     ? player.m_grenades.map(name => resolveIconName(name, "")).filter(name => GRENADE_ICONS.has(name)).slice(0, 4)
     : [];
-  const utilKey = [
-    Number(!!player.m_has_defuser),
-    Number(!!player.m_has_bomb),
-    Number(!!player.m_is_dead),
-    grenades.join(","),
-    S.language || "en"
-  ].join(":");
+  const utilKey = (S.language || "en") + ":" + grenades.join(",");
   if (card.utilKey !== utilKey) {
     card.utilKey = utilKey;
     const fragment = document.createDocumentFragment();
 
-    
-    if (player.m_has_defuser) {
-      const utilIcon = document.createElement("span");
-      utilIcon.className = "player-card__util-icon";
-      setMaskedIcon(utilIcon, "defuser", "var(--radar-green)");
-      utilIcon.title = tr("Defuse kit");
-      fragment.appendChild(utilIcon);
-    }
-
-    
-    const nadeColor = "#c8ddef";
+    const nadeColor = "var(--radar-primary)";
     for (let i = 0; i < 4; i += 1) {
       if (i < grenades.length) {
         const resolvedNade = grenades[i];
@@ -1379,21 +1586,12 @@ function updatePlayerCard(card, player, localTeam) {
       }
     }
 
-    
-    if (player.m_has_bomb && !player.m_is_dead) {
-      const utilIcon = document.createElement("span");
-      utilIcon.className = "player-card__util-icon";
-      setMaskedIcon(utilIcon, "c4", "var(--radar-primary)");
-      utilIcon.title = formatWeaponName("c4");
-      fragment.appendChild(utilIcon);
-    }
-
     card.util.replaceChildren(fragment);
   }
 }
 
 function buildRosterSignature(players) {
-  return players.map(player => [
+  return JSON.stringify(players.map(player => [
     player.m_idx,
     Number(!!player.m_is_local),
     Number(!!player.m_is_dead),
@@ -1408,7 +1606,7 @@ function buildRosterSignature(players) {
     Number(!!player.m_has_defuser),
     Number(!!player.m_has_bomb),
     player.m_model_name
-  ].join(":")).join("|");
+  ]));
 }
 
 function renderRoster(container, teamKey, players, localTeam, emptyText) {
@@ -1426,13 +1624,13 @@ function renderRoster(container, teamKey, players, localTeam, emptyText) {
 
   const cardCache = S.rosterCards[teamKey];
   const used = new Set();
-  const fragment = document.createDocumentFragment();
   const sorted = [...players].sort((a, b) =>
-    Number(!!a.m_is_dead) - Number(!!b.m_is_dead) ||
+    Number(isRosterPlayerAlive(b)) - Number(isRosterPlayerAlive(a)) ||
     Number(!!a.m_is_local) - Number(!!b.m_is_local) ||
     String(a.m_name || "").localeCompare(String(b.m_name || ""))
   );
 
+  let nextChild = container.firstElementChild;
   for (const player of sorted) {
     const key = String(player.m_idx);
     let card = cardCache.get(key);
@@ -1440,8 +1638,13 @@ function renderRoster(container, teamKey, players, localTeam, emptyText) {
       card = createPlayerCard(teamKey === "ct");
       cardCache.set(key, card);
     }
-    updatePlayerCard(card, player, localTeam);
-    fragment.appendChild(card.root);
+    const playerSignature = S.language + ":" + buildRosterSignature([player]);
+    if (card.playerSignature !== playerSignature) {
+      updatePlayerCard(card, player, localTeam);
+      card.playerSignature = playerSignature;
+    }
+    if (card.root !== nextChild) container.insertBefore(card.root, nextChild);
+    nextChild = card.root.nextElementSibling;
     used.add(key);
   }
 
@@ -1451,7 +1654,11 @@ function renderRoster(container, teamKey, players, localTeam, emptyText) {
     }
   }
 
-  container.replaceChildren(fragment);
+  while (nextChild) {
+    const unused = nextChild;
+    nextChild = nextChild.nextElementSibling;
+    unused.remove();
+  }
 }
 
 function createMotionState() {
@@ -1591,12 +1798,20 @@ function buildPlayerIndex(players) {
 }
 
 function samplePlayerState(prevPlayer, nextPlayer, alpha, dtMs, extrapolationMs) {
+  if (!nextPlayer && alpha >= 1) return null;
   const latest = nextPlayer || prevPlayer;
   if (!latest) return null;
+  if (prevPlayer && nextPlayer &&
+      (prevPlayer.m_identity !== nextPlayer.m_identity ||
+       prevPlayer.m_team !== nextPlayer.m_team ||
+       !!prevPlayer.m_is_dead !== !!nextPlayer.m_is_dead)) {
+    return hasFiniteVec3(nextPlayer.m_position) || nextPlayer.m_is_dead
+      ? {...nextPlayer} : null;
+  }
 
   const prevPos = hasFiniteVec3(prevPlayer?.m_position) ? cloneVec3(prevPlayer.m_position) : null;
   const nextPos = hasFiniteVec3(nextPlayer?.m_position) ? cloneVec3(nextPlayer.m_position) : (prevPos ? cloneVec3(prevPos) : null);
-  if (!nextPos && !prevPos) return null;
+  if (!nextPos && !prevPos) return latest.m_is_dead ? {...latest, m_position: null} : null;
 
   const dtSec = Math.max(0.001, dtMs / 1000);
   const chosen = alpha >= 0.5 ? (nextPlayer || prevPlayer) : (prevPlayer || nextPlayer);
@@ -1698,7 +1913,7 @@ function buildSampledPayload(prevPayload, nextPayload, alpha, renderTime, dtMs, 
   const latest = nextPayload || prevPayload;
   if (!latest) return null;
 
-  if (!prevPayload || !nextPayload || prevPayload.m_map !== nextPayload.m_map) {
+  if (!prevPayload || !nextPayload || hasSceneBoundary(nextPayload, prevPayload)) {
     return {
       ...latest,
       m_server_time: renderTime,
@@ -1733,7 +1948,7 @@ function sampleRenderPayload(clientNow) {
     return S.snapshots[S.snapshots.length - 1].payload;
   }
 
-  const renderTime = estimatedServerNow - S.renderDelayMs;
+  const renderTime = advanceRenderClock(clientNow, estimatedServerNow - S.renderDelayMs);
   if (S.snapshots.length === 1) {
     const only = S.snapshots[0];
     const extrapolationMs = clamp(renderTime - only.sampleTime, 0, 1000);
@@ -1760,6 +1975,17 @@ function sampleRenderPayload(clientNow) {
   const dtMs = Math.max(1, newer.sampleTime - older.sampleTime);
   const extrapolationMs = clamp(renderTime - newer.sampleTime, 0, 28);
   return buildSampledPayload(older.payload, newer.payload, 1, renderTime, dtMs, extrapolationMs);
+}
+
+function advanceRenderClock(clientNow, target) {
+  if (!Number.isFinite(S.renderClockMs) || !Number.isFinite(S.renderClockClientMs)) {
+    S.renderClockMs = target;
+  } else {
+    const dt = Math.max(0, clientNow - S.renderClockClientMs);
+    S.renderClockMs = Math.max(S.renderClockMs, Math.min(target, S.renderClockMs + dt * 1.25));
+  }
+  S.renderClockClientMs = clientNow;
+  return S.renderClockMs;
 }
 
 function layoutMapViewport() {
@@ -1855,7 +2081,7 @@ function drawMarkerCone(ctx, entry, markerSize) {
   ctx.restore();
 }
 
-function drawPlayerMarker(ctx, entry, markerSize) {
+function drawPlayerMarker(ctx, entry, markerSize, grenadeCaptions) {
   if (!entry.state.active || entry.state.renderX === null || entry.state.renderY === null) return;
 
   const centerX = entry.state.renderX + markerSize * 0.5;
@@ -1870,6 +2096,11 @@ function drawPlayerMarker(ctx, entry, markerSize) {
 
   if (entry.isDead) {
     const crossSize = markerSize * 0.18;
+    if (grenadeCaptions?.some(rect => rect.centered &&
+      centerX + crossSize > rect.x && centerX - crossSize < rect.x + rect.width &&
+      centerY + crossSize > rect.y && centerY - crossSize < rect.y + rect.height)) {
+      ctx.globalAlpha *= .25;
+    }
     ctx.lineWidth = 1.5;
     ctx.lineCap = "round";
     ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
@@ -1922,17 +2153,6 @@ function rectsOverlap(a, b, padding = 0) {
     a.y + a.height > b.y - padding;
 }
 
-function roundRectPath(ctx, x, y, width, height, radius) {
-  const r = Math.min(radius, width * 0.5, height * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + width, y, x + width, y + height, r);
-  ctx.arcTo(x + width, y + height, x, y + height, r);
-  ctx.arcTo(x, y + height, x, y, r);
-  ctx.arcTo(x, y, x + width, y, r);
-  ctx.closePath();
-}
-
 function colorWithAlpha(color, alpha) {
   const candidate = String(color || "").trim();
   const hex = candidate.startsWith("#") ? candidate.slice(1) : candidate;
@@ -1948,29 +2168,14 @@ function colorWithAlpha(color, alpha) {
 }
 
 function measureLabelText(ctx, text) {
-  const key = S.cachedFontStr + "|" + text;
-  let textWidth = S.labelMeasureCache.get(key);
+  const cache = S.labelMeasureCache;
+  let textWidth = cache.get(text);
   if (textWidth === undefined) {
     textWidth = ctx.measureText(text).width;
-    S.labelMeasureCache.set(key, textWidth);
+    if (cache.size >= 512) cache.delete(cache.keys().next().value);
+    cache.set(text, textWidth);
   }
   return textWidth;
-}
-
-function fitLabelText(ctx, rawText, maxWidth) {
-  const text = String(rawText || "").trim();
-  if (!text) return "";
-  if (measureLabelText(ctx, text) <= maxWidth) return text;
-
-  let clipped = text;
-  while (clipped.length > 1) {
-    const next = clipped.trimEnd() + "…";
-    if (measureLabelText(ctx, next) <= maxWidth) {
-      return next;
-    }
-    clipped = clipped.slice(0, -1);
-  }
-  return text.charAt(0);
 }
 
 function fitLabelTextSafe(ctx, rawText, maxWidth) {
@@ -1986,10 +2191,10 @@ function fitLabelTextSafe(ctx, rawText, maxWidth) {
     }
     clipped.pop();
   }
-  return text.charAt(0);
+  return clipped[0];
 }
 
-function buildLabelLayout(ctx, markers, markerSize, overlayWidth, overlayHeight) {
+function buildLabelLayout(ctx, markers, markerSize, overlayWidth, overlayHeight, grenadeCaptions) {
   const fontSize = clamp(markerSize * 0.58, 8, 11);
   const fontStr = "600 " + fontSize + "px TASAOrbiter, Segoe UI, sans-serif";
   if (S.cachedFontStr !== fontStr) {
@@ -2002,6 +2207,9 @@ function buildLabelLayout(ctx, markers, markerSize, overlayWidth, overlayHeight)
   result.length = 0;
   const placedRects = S._labelRectBuf || (S._labelRectBuf = []);
   placedRects.length = 0;
+  if (grenadeCaptions) {
+    for (const rect of grenadeCaptions) if (rect.centered) placedRects.push(rect);
+  }
 
   const markerRects = [];
   for (let i = 0; i < markers.length; ++i) {
@@ -2108,7 +2316,7 @@ function drawLabels(ctx, labels) {
 
   for (let i = 0; i < labels.length; ++i) {
     const label = labels[i];
-    roundRectPath(ctx, label.x, label.y, label.width, label.height, label.radius);
+    drawRoundedRect(ctx, label.x, label.y, label.width, label.height, label.radius);
     ctx.fillStyle = label.fillColor;
     ctx.fill();
     ctx.lineWidth = 1;
@@ -2219,83 +2427,136 @@ function drawBombMarker(ctx, bombMarker) {
   ctx.restore();
 }
 
-const GRENADE_COLORS = {
-  smoke:     { fill: "rgba(140, 180, 220, 0.55)", stroke: "rgba(180, 210, 240, 0.85)", label: WEAPON_LABELS.smokegrenade },
-  inferno:   { fill: "rgba(255, 120, 40, 0.45)",  stroke: "rgba(255, 160, 60, 0.85)",  label: "Fire" },
+const GRENADE_STYLES = {
+  smoke:     { fill: "rgba(140, 180, 220, 0.55)", stroke: "rgba(180, 210, 240, 0.85)", centerTimer: true, opacity: .5, radius: .028, min: 12 },
+  inferno:   { fill: "rgba(255, 120, 40, 0.45)",  stroke: "rgba(255, 160, 60, 0.85)",  label: "Fire", opacity: .55, radius: .022, min: 10 },
   decoy:     { fill: "rgba(200, 200, 80, 0.45)",  stroke: "rgba(220, 220, 100, 0.85)", label: WEAPON_LABELS.decoy },
   explosive: { fill: "rgba(255, 80, 80, 0.45)",   stroke: "rgba(255, 120, 100, 0.85)", label: WEAPON_LABELS.hegrenade },
 };
 
-function drawWorldGrenades(ctx, payload, mapData, overlayWidth, overlayHeight) {
-  const grenades = payload && Array.isArray(payload.m_world_grenades) ? payload.m_world_grenades : [];
-  if (grenades.length === 0) return;
+function createMarkerImage() {
+  if (typeof OffscreenCanvas === "function") return new OffscreenCanvas(1, 1);
+  return document.createElement("canvas");
+}
 
-  for (let i = 0; i < grenades.length; ++i) {
-    const g = grenades[i];
-    const colors = GRENADE_COLORS[g.type];
-    if (!colors) continue;
+function grenadeCaption(index, style, tenths, dpr, compact = false) {
+  const cached = S.grenadeCaptions[index];
+  if (cached && cached.style === style && cached.tenths === tenths && cached.dpr === dpr &&
+      cached.compact === compact) return cached.image;
+  const image = cached?.image || createMarkerImage();
+  const ctx = image.getContext("2d", { willReadFrequently: true });
+  const font = style.centerTimer ? '700 12px "Segoe UI", sans-serif' : '600 11px "Segoe UI", sans-serif';
+  const time = (tenths / 10).toFixed(1);
+  const text = style.centerTimer ? time + (compact ? "" : "s") : style.label + " " + time + "s";
+  ctx.font = font;
+  const w = Math.ceil((ctx.measureText(text).width + 6) * dpr);
+  const h = Math.ceil((style.centerTimer ? 18 : 16) * dpr);
+  if (image.width !== w) image.width = w;
+  if (image.height !== h) image.height = h;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w / dpr, h / dpr);
+  ctx.font = font;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const cx = w / dpr / 2;
+  let cy = h / dpr / 2;
+  if (style.centerTimer) {
+    ctx.shadowColor = "transparent";
+    // Center the visible digits, independent of the font's line height.
+    const metrics = ctx.measureText(text);
+    if (Number.isFinite(metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent)) {
+      cy += (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2;
+    }
+  } else {
+    ctx.shadowColor = "#000";
+    ctx.shadowBlur = 2 * dpr;
+    ctx.shadowOffsetY = dpr;
+  }
+  ctx.fillStyle = "#f8f9fc";
+  ctx.fillText(text, cx, cy);
+  S.grenadeCaptions[index] = { image, style, tenths, dpr, compact };
+  return image;
+}
 
+function placeGrenadeCaption(x, y, radius, width, height, viewWidth, viewHeight, placed) {
+  if (width + 4 > viewWidth || height + 4 > viewHeight) return null;
+  const rect = { x: clamp(x - width / 2, 2, viewWidth - width - 2), y: 0, width, height };
+  for (let side = 1; side >= -1; side -= 2) {
+    rect.y = side > 0 ? y + radius + 1 : y - radius - height - 1;
+    while (rect.y >= 2 && rect.y + height <= viewHeight - 2) {
+      const hit = placed.find(other => rectsOverlap(rect, other, 2));
+      if (!hit) return rect;
+      rect.y = side > 0 ? hit.y + hit.height + 3 : hit.y - height - 3;
+    }
+  }
+  return null;
+}
+
+function drawWorldGrenades(ctx, payload, mapData, overlayWidth, overlayHeight, dpr = 1) {
+  const grenades = payload?.m_world_grenades;
+  if (!Array.isArray(grenades) || !grenades.length) {
+    S.grenadeCaptions.length = 0;
+    return;
+  }
+  const captions = [];
+  ctx.save();
+  for (const g of grenades) {
+    if (!g || !Object.hasOwn(GRENADE_STYLES, g.type)) continue;
+    const style = GRENADE_STYLES[g.type];
     const pos = getRadarPosition(mapData, g.position);
-    if (pos.invalid || pos.x < -0.05 || pos.x > 1.05 || pos.y < -0.05 || pos.y > 1.05) continue;
+    if (pos.invalid || pos.x < -.05 || pos.x > 1.05 || pos.y < -.05 || pos.y > 1.05) continue;
+    const { x, y } = projectRadarPoint(overlayWidth * pos.x, overlayHeight * pos.y, overlayWidth, overlayHeight);
+    const radius = style.radius ? Math.max(style.min, overlayWidth * style.radius) : Math.max(5, overlayWidth * .008);
+    if (x < -radius || y < -radius || x > overlayWidth + radius || y > overlayHeight + radius) continue;
 
-    const px = overlayWidth * clamp(pos.x, 0, 1);
-    const py = overlayHeight * clamp(pos.y, 0, 1);
-
-    
-    if (g.type === "smoke") {
-      const smokeRadius = Math.max(12, overlayWidth * 0.028);
-      ctx.globalAlpha = 0.5;
-      ctx.beginPath();
-      ctx.arc(px, py, smokeRadius, 0, Math.PI * 2);
-      ctx.fillStyle = colors.fill;
-      ctx.fill();
-      ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.globalAlpha = 1.0;
-    }
-    
-    else if (g.type === "inferno") {
-      const fireRadius = Math.max(10, overlayWidth * 0.022);
-      ctx.globalAlpha = 0.55;
-      ctx.beginPath();
-      ctx.arc(px, py, fireRadius, 0, Math.PI * 2);
-      ctx.fillStyle = colors.fill;
-      ctx.fill();
-      ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.globalAlpha = 1.0;
-    }
-    
-    else {
-      const sz = Math.max(5, overlayWidth * 0.008);
-      ctx.globalAlpha = 0.85;
-      ctx.beginPath();
-      ctx.moveTo(px, py - sz);
-      ctx.lineTo(px + sz, py);
-      ctx.lineTo(px, py + sz);
-      ctx.lineTo(px - sz, py);
+    ctx.beginPath();
+    if (style.radius) {
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+    } else {
+      ctx.moveTo(x, y - radius);
+      ctx.lineTo(x + radius, y);
+      ctx.lineTo(x, y + radius);
+      ctx.lineTo(x - radius, y);
       ctx.closePath();
-      ctx.fillStyle = colors.fill;
-      ctx.fill();
-      ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-      ctx.globalAlpha = 1.0;
     }
+    ctx.globalAlpha = style.opacity ?? .85;
+    ctx.fillStyle = style.fill;
+    ctx.fill();
+    ctx.strokeStyle = style.stroke;
+    ctx.lineWidth = style.radius ? 1.5 : 1.2;
+    ctx.stroke();
 
-    
-    const life = Number(g.life || 0);
-    if (life > 0.1) {
-      const label = colors.label + " " + life.toFixed(1) + "s";
-      ctx.font = "bold 10px sans-serif";
-      ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.7)";
-      ctx.lineWidth = 2.5;
-      ctx.strokeText(label, px + 8, py + 4);
-      ctx.fillText(label, px + 8, py + 4);
+    const life = Number(g.life);
+    if (!Number.isFinite(life) || life <= .1 || x < 0 || y < 0 || x > overlayWidth || y > overlayHeight) continue;
+    const image = grenadeCaption(captions.length, style, Math.round(life * 10), dpr, !!style.centerTimer && radius < 18);
+    if (style.centerTimer) {
+      // Use the circle's projected center even when the camera is rotated.
+      const scale = Math.min(1 / dpr, 2 * radius / image.width);
+      const width = image.width * scale, height = image.height * scale;
+      captions.push({ image, x: x - width / 2, y: y - height / 2, width, height, centered: true });
+      continue;
     }
+    const rect = placeGrenadeCaption(x, y, radius, image.width / dpr, image.height / dpr,
+      overlayWidth, overlayHeight, captions);
+    if (rect) {
+      rect.image = image;
+      captions.push(rect);
+    }
+  }
+  S.grenadeCaptions.length = captions.length;
+  ctx.globalAlpha = 1;
+  for (const rect of captions) {
+    if (rect.centered) continue;
+    ctx.drawImage(rect.image, Math.round(rect.x * dpr) / dpr, Math.round(rect.y * dpr) / dpr, rect.width, rect.height);
+  }
+  ctx.restore();
+  return captions;
+}
+
+function drawSmokeTimers(ctx, captions) {
+  if (!captions) return;
+  for (const rect of captions) {
+    if (rect.centered) ctx.drawImage(rect.image, rect.x, rect.y, rect.width, rect.height);
   }
 }
 
@@ -2303,6 +2564,7 @@ function drawOverlayCanvas() {
   const payload = S.renderPayload || S.payload;
   const mapData = payload && S.mapDataCache.get(payload.m_map);
   if (!payload || !mapData || !el.mapImage.complete) {
+    S.grenadeCaptions.length = 0;
     return;
   }
 
@@ -2314,20 +2576,25 @@ function drawOverlayCanvas() {
   const overlayHeight = metrics.height;
   const markerSize = getMarkerSize(overlayWidth);
 
+  updateRadarCamera(payload, mapData, overlayWidth, overlayHeight, performance.now());
+
   
   const visibleMarkers = S._visibleBuf || (S._visibleBuf = []);
   visibleMarkers.length = 0;
   for (const entry of S.markers.values()) {
     if (entry.state.active && entry.state.renderX !== null) {
-      visibleMarkers.push(entry);
+      const projected = projectRadarMarker(entry, markerSize, overlayWidth, overlayHeight);
+      const x = projected.state.renderX, y = projected.state.renderY;
+      if (x >= -markerSize && y >= -markerSize && x <= overlayWidth && y <= overlayHeight)
+        visibleMarkers.push(projected);
     }
   }
 
   
-  drawWorldGrenades(ctx, payload, mapData, overlayWidth, overlayHeight);
+  const grenadeCaptions = drawWorldGrenades(ctx, payload, mapData, overlayWidth, overlayHeight, metrics.dpr);
 
   if (S.bombMarker && S.bombMarker.state.active && S.bombMarker.isDropped) {
-    drawBombMarker(ctx, S.bombMarker);
+    drawBombMarker(ctx, projectRadarMarker(S.bombMarker, S.bombMarker.size, overlayWidth, overlayHeight));
   }
 
   for (let i = 0; i < visibleMarkers.length; ++i) {
@@ -2335,13 +2602,15 @@ function drawOverlayCanvas() {
   }
 
   for (let i = 0; i < visibleMarkers.length; ++i) {
-    drawPlayerMarker(ctx, visibleMarkers[i], markerSize);
+    drawPlayerMarker(ctx, visibleMarkers[i], markerSize, grenadeCaptions);
   }
 
-  drawLabels(ctx, buildLabelLayout(ctx, visibleMarkers, markerSize, overlayWidth, overlayHeight));
+  // A death marker inside the smoke must not cover the digits.
+  drawSmokeTimers(ctx, grenadeCaptions);
+  drawLabels(ctx, buildLabelLayout(ctx, visibleMarkers, markerSize, overlayWidth, overlayHeight, grenadeCaptions));
 
   if (S.bombMarker && S.bombMarker.state.active && !S.bombMarker.isDropped) {
-    drawBombMarker(ctx, S.bombMarker);
+    drawBombMarker(ctx, projectRadarMarker(S.bombMarker, S.bombMarker.size, overlayWidth, overlayHeight));
   }
 }
 
@@ -2365,14 +2634,21 @@ function smoothMarkerState(state, x, y, rotation, opacity, markerSize, isDead) {
   }
 
   const smoothingMs = IS_MOBILE_CLIENT ? 84 : (IS_PRIVATE_OR_LOCAL_HOST ? 46 : 76);
-  const alpha = clamp(dtMs / smoothingMs, 0.16, 0.72);
+  const alpha = 1 - Math.exp(-dtMs / smoothingMs);
   state.renderX = lerp(state.renderX, x, alpha);
   state.renderY = lerp(state.renderY, y, alpha);
-  state.renderRotation += shortestAngleDelta(state.renderRotation, rotation) * clamp(alpha * 1.15, 0.18, 0.85);
-  state.renderOpacity = lerp(Number.isFinite(state.renderOpacity) ? state.renderOpacity : opacity, opacity, clamp(alpha * 1.3, 0.2, 1));
+  state.renderRotation += shortestAngleDelta(state.renderRotation, rotation) * (1 - Math.exp(-dtMs * 1.15 / smoothingMs));
+  state.renderOpacity = lerp(Number.isFinite(state.renderOpacity) ? state.renderOpacity : opacity, opacity, 1 - Math.exp(-dtMs * 1.3 / smoothingMs));
 }
 
 function updateMarker(entry, player, mapData, localTeam, markerSize, overlayWidth, overlayHeight) {
+  if (entry.identity !== player.m_identity || entry.team !== player.m_team ||
+      (entry.isDead && !player.m_is_dead)) {
+    entry.state.active = false;
+    S.lastKnownPositions.delete(player.m_idx);
+  }
+  entry.identity = player.m_identity;
+  entry.team = player.m_team;
   const currentPosition = getRadarPosition(mapData, player.m_position);
   const inBounds = !currentPosition.invalid &&
     currentPosition.x >= -0.05 && currentPosition.x <= 1.05 &&
@@ -2410,12 +2686,12 @@ function updateMarker(entry, player, mapData, localTeam, markerSize, overlayWidt
   entry.showLabel = !player.m_is_local && !!label && shouldShowName(player, localTeam);
   entry.showCone = S.settings.showViewCones && !player.m_is_dead;
 
-  entry.state.active = true;
   entry.state.targetX = x;
   entry.state.targetY = y;
   entry.state.targetRotation = rotation;
   entry.state.targetOpacity = player.m_is_dead ? 0.84 : 1;
   smoothMarkerState(entry.state, x, y, rotation, entry.state.targetOpacity, markerSize, !!player.m_is_dead);
+  entry.state.active = true;
   entry.state.lastUpdateTime = performance.now();
   entry.state.velocityX = 0;
   entry.state.velocityY = 0;
@@ -2424,6 +2700,8 @@ function updateMarker(entry, player, mapData, localTeam, markerSize, overlayWidt
 }
 
 function shouldHoldMissingMarker(entry, payload, now) {
+  if (payload?.m_scene_state === "idle" || payload?.m_scene_state === "stale" ||
+      (payload?.m_source_state && payload.m_source_state !== "live")) return false;
   if (!entry || !entry.state.active || entry.state.lastUpdateTime <= 0) return false;
   if (!Number.isFinite(now) || (now - entry.state.lastUpdateTime) > MARKER_VISUAL_HOLD_MS) return false;
 
@@ -2513,8 +2791,9 @@ function updateBombMarker(bomb, mapData, overlayWidth, overlayHeight, mapName) {
 }
 
 function updateBombStatus(bomb) {
-  const now = performance.now();
   const isLiveTimer = !!bomb && !!bomb.m_is_planted && (!!bomb.m_is_ticking || !!bomb.m_is_defusing) && !bomb.m_is_defused;
+  if (!isLiveTimer && !S.bombUi.active && el.bombStatus.classList.contains("hidden")) return;
+  const now = performance.now();
   const timerLength = clamp(Number(bomb?.m_timer_length || 40), 5, 90);
   const defuseLength = clamp(Number(bomb?.m_defuse_length || 10), 1, 15);
   const rawBlow = Number(bomb?.m_blow_time || 0);
@@ -2571,16 +2850,12 @@ function updateBombStatus(bomb) {
     S.bombTimerSuppressUntil = now + 1750;
   }
 
-  el.bombCarrierRow.classList.add("hidden");
-  el.bombCarrierName.textContent = "---";
-  el.bombCarrierName.title = "";
-
   if (!showTimer) {
     el.bombStatus.classList.add("hidden");
     return;
   }
 
-  el.bombStatus.classList.remove("hidden", "is-critical", "is-defuse-safe", "is-defuse-late", "is-carrier-only");
+  if (el.bombStatus.classList.contains("hidden")) el.bombStatus.classList.remove("hidden");
 
   const defuse = S.bombUi.defusing ? S.bombUi.defuseLeft : 0;
   const bombFrac = clamp(blow / timerLength, 0, 1);
@@ -2588,23 +2863,17 @@ function updateBombStatus(bomb) {
   const defuseFrac = showDefuse ? clamp(defuse / defuseLength, 0, 1) : 0;
   const defuseCanFinish = showDefuse && defuse <= blow;
 
-  el.bombTimeRow.classList.remove("hidden");
-  el.bombTimeBar.classList.remove("hidden");
-  if (blow <= 10) {
-    el.bombStatus.classList.add("is-critical");
-  }
+  el.bombStatus.classList.toggle("is-critical", blow <= 10);
+  el.bombStatus.classList.toggle("is-defuse-safe", !!defuseCanFinish);
+  el.bombStatus.classList.toggle("is-defuse-late", showDefuse && !defuseCanFinish);
+  const timer = blow.toFixed(1) + "s";
+  if (el.bombTimeLeft.textContent !== timer) el.bombTimeLeft.textContent = timer;
+  el.bombTimeProgress.style.transform = "scaleX(" + bombFrac.toFixed(4) + ")";
+  el.defuseTimerRow.classList.toggle("hidden", !showDefuse);
   if (showDefuse) {
-    el.bombStatus.classList.add(defuseCanFinish ? "is-defuse-safe" : "is-defuse-late");
-  }
-  el.bombTimeLeft.textContent = blow.toFixed(1) + "s";
-  el.bombTimeProgress.style.width = (bombFrac * 100).toFixed(2) + "%";
-  if (showDefuse) {
-    el.defuseTimerRow.classList.remove("hidden");
-    el.defuseTimeLeft.textContent = defuse.toFixed(1) + "s";
-    el.defuseTimeProgress.style.width = (defuseFrac * 100).toFixed(2) + "%";
-  } else {
-    el.defuseTimerRow.classList.add("hidden");
-    el.defuseTimeProgress.style.width = "0%";
+    const remaining = defuse.toFixed(1) + "s";
+    if (el.defuseTimeLeft.textContent !== remaining) el.defuseTimeLeft.textContent = remaining;
+    el.defuseTimeProgress.style.transform = "scaleX(" + defuseFrac.toFixed(4) + ")";
   }
 }
 
@@ -2649,37 +2918,35 @@ function render() {
   const players = payload && Array.isArray(payload.m_players) ? payload.m_players : [];
   const localTeam = payload ? Number(payload.m_local_team || 0) : 0;
 
-  
-  let visibleCount = 0, tCount = 0, ctCount = 0;
-  for (let i = 0; i < players.length; ++i) {
-    const team = Number(players[i].m_team);
-    if (team === TEAM_T) ++tCount;
-    else if (team === TEAM_CT) ++ctCount;
-    if (shouldShowOnRadar(players[i], localTeam)) ++visibleCount;
+  syncFollowPlayers(players);
+
+  if (!IS_ONLY_RADAR) {
+    const tPlayers = [], ctPlayers = [];
+    let aliveT = 0, aliveCt = 0;
+    // Count from the latest roster even if positional interpolation omitted a player.
+    for (const player of S.payload?.m_players ?? players) {
+      const team = Number(player.m_team);
+      if (team === TEAM_T) {
+        tPlayers.push(player);
+        if (isRosterPlayerAlive(player)) ++aliveT;
+      } else if (team === TEAM_CT) {
+        ctPlayers.push(player);
+        if (isRosterPlayerAlive(player)) ++aliveCt;
+      }
+    }
+    const tCount = String(aliveT), ctCount = String(aliveCt);
+    if (el.terroristCount.textContent !== tCount) el.terroristCount.textContent = tCount;
+    if (el.counterTerroristCount.textContent !== ctCount) el.counterTerroristCount.textContent = ctCount;
+    renderRoster(el.terroristList, "t", tPlayers, localTeam, tr("No terrorists"));
+    renderRoster(el.counterTerroristList, "ct", ctPlayers, localTeam, tr("No counter-terrorists"));
   }
 
-  el.radarEntities.textContent = String(visibleCount);
-  el.radarFocus.textContent = tr(visibleCount === players.length ? "Tactical" : "Filtered");
-  el.terroristCount.textContent = String(tCount);
-  el.counterTerroristCount.textContent = String(ctCount);
-  el.footerTCount.textContent = String(tCount);
-  el.footerCtCount.textContent = String(ctCount);
-  el.footerVisibleCount.textContent = String(visibleCount);
-
-  renderRoster(el.terroristList, "t", players.filter(p => Number(p.m_team) === TEAM_T), localTeam, tr("No terrorists"));
-  renderRoster(el.counterTerroristList, "ct", players.filter(p => Number(p.m_team) === TEAM_CT), localTeam, tr("No counter-terrorists"));
-  const timerPayload = S.renderPayload || payload;
-  updateBombStatus(timerPayload ? timerPayload.m_bomb : null);
-
-  if (!payload || !players.length) {
-    el.radarMessage.textContent = tr("Waiting for live entities");
-    el.radarMessage.classList.remove("hidden");
-  } else if (!visibleCount) {
-    el.radarMessage.textContent = tr("Filters hide every entity");
-    el.radarMessage.classList.remove("hidden");
-  } else {
-    el.radarMessage.classList.add("hidden");
+  const hasVisiblePlayer = players.some(player => shouldShowOnRadar(player, localTeam));
+  if (!hasVisiblePlayer) {
+    const message = tr(players.length ? "Filters hide every entity" : "Waiting for live entities");
+    if (el.radarMessage.textContent !== message) el.radarMessage.textContent = message;
   }
+  el.radarMessage.classList.toggle("hidden", hasVisiblePlayer);
 }
 
 function animateScene(timestamp) {
@@ -2692,7 +2959,7 @@ function animateScene(timestamp) {
   }
   S.animationClock = timestamp;
   S.renderPayload = sampleRenderPayload(performance.now()) || S.payload;
-  updateBombStatus(S.renderPayload ? S.renderPayload.m_bomb : null, S.renderPayload ? S.renderPayload.m_players : []);
+  updateBombStatus(S.renderPayload ? S.renderPayload.m_bomb : null);
   renderOverlay(S.renderPayload);
   drawOverlayCanvas();
   S.animationHandle = window.requestAnimationFrame(animateScene);
@@ -2701,7 +2968,8 @@ function animateScene(timestamp) {
 function payloadHasLiveEntities(payload) {
   return !!payload && (
     (Array.isArray(payload.m_players) && payload.m_players.length > 0) ||
-    !!(payload.m_bomb && (payload.m_bomb.m_is_planted || payload.m_bomb.m_is_dropped))
+    !!(payload.m_bomb && (payload.m_bomb.m_is_planted || payload.m_bomb.m_is_dropped)) ||
+    (Array.isArray(payload.m_world_grenades) && payload.m_world_grenades.length > 0)
   );
 }
 
@@ -2727,14 +2995,30 @@ function shouldRetainVisualsOnInvalidFrame() {
 function flushPendingPayload() {
   S.renderHandle = 0;
   const payload = sanitizePayload(S.pendingPayload);
+  const arrivalNow = S.pendingPayloadAt > 0 ? S.pendingPayloadAt : performance.now();
   S.pendingPayload = null;
-  if (!payload || !payload.m_map || payload.m_map === "invalid") return;
+  S.pendingPayloadAt = 0;
+  if (!payload || !payload.m_map || payload.m_map === "invalid") {
+    return;
+  }
   if (!isSnapshotNewer(payload, S.payload)) return;
   requestLanguage(payload.m_language);
 
-  const arrivalNow = performance.now();
+  const sourceHasEntities = payloadHasLiveEntities(payload);
+  const boundary = hasSceneBoundary(payload, S.payload);
+  const inactive = payload.m_scene_state === "idle" || payload.m_scene_state === "stale" ||
+    (payload.m_source_state && payload.m_source_state !== "live");
+  if (boundary || inactive) clearSceneVisuals();
+  applyPendingFollowSelection(payload);
+  if (inactive) {
+    payload.m_players = [];
+    payload.m_bomb = null;
+    payload.m_world_grenades = [];
+  }
+  if (!boundary && !inactive) bridgePlayerReadGap(payload, S.payload);
   const hasLiveEntities = payloadHasLiveEntities(payload);
-  if (hasLiveEntities && (!payload.m_map || payload.m_map === "unknown")) {
+  if (!boundary && !inactive && (hasLiveEntities || payload.m_scene_state === "active") &&
+      (!payload.m_map || payload.m_map === "unknown")) {
     const stableMap = lastStableMapName();
     if (stableMap) {
       payload.m_map = stableMap;
@@ -2749,26 +3033,18 @@ function flushPendingPayload() {
       (payload.m_map === "aim_botz" || payload.m_map === "aim_custom" || payload.m_map.startsWith("dynamic_"))) {
     const previous = S.mapDataCache.get(payload.m_map);
     if (previous && (previous.x !== overview.x || previous.y !== overview.y || previous.scale !== overview.scale)) {
-      resetSnapshotTimeline();
-      for (const marker of S.markers.values()) marker.state.active = false;
+      clearSceneVisuals();
     }
     S.mapDataCache.set(payload.m_map, {x: overview.x, y: overview.y, scale: overview.scale, name: payload.m_map});
   }
   const hasMapData = S.mapDataCache.has(payload.m_map);
-  const sourceLive = !payload.m_source_state || payload.m_source_state === "live";
-  updateConnection(sourceLive ? "live" : "connecting");
-  if (sourceLive) S.lastPayloadAt = arrivalNow;
-  S.currentTransport = S.eventSource ? "sse" : (S.socket ? "websocket" : "poll");
+  S.lastPayloadAt = arrivalNow;
   updateMapAssets(payload.m_map);
-  const mapChanged = !!(S.payload && S.payload.m_map && S.payload.m_map !== payload.m_map);
-  if (mapChanged) {
-    resetSnapshotTimeline();
-  }
-  if (hasLiveEntities) {
+  if (!inactive && (hasLiveEntities || payload.m_scene_state === "active")) {
     if (!ingestSnapshot(payload, arrivalNow)) return;
-    S.lastEntityPayloadAt = arrivalNow;
-  } else {
-    resetSnapshotTimeline();
+    if (sourceHasEntities) S.lastEntityPayloadAt = arrivalNow;
+  } else if (!inactive && !boundary) {
+    clearSceneVisuals();
   }
 
   
@@ -2801,6 +3077,7 @@ function queuePayload(payload) {
     if (!stateChanged && (payload.seq <= pending.seq || payload.ts < pending.ts)) return;
   }
   S.pendingPayload = payload;
+  S.pendingPayloadAt = performance.now();
   schedulePayloadRender();
 }
 
@@ -2823,6 +3100,11 @@ async function primeStatus() {
 }
 
 function stopPolling() {
+  S.pollGeneration = (S.pollGeneration || 0) + 1;
+  if (S.pollAbort) {
+    S.pollAbort.abort();
+    S.pollAbort = null;
+  }
   if (S.pollingTimer) {
     window.clearTimeout(S.pollingTimer);
     S.pollingTimer = 0;
@@ -2847,23 +3129,22 @@ function startEventStream() {
     return;
   }
 
+  scheduleWebSocketRetry();
   S.currentTransport = "sse";
-  updateConnection("connecting");
 
-  const stream = new EventSource(apiUrl("./api/stream", { pv: 2, t: Date.now() }));
+  let stream;
+  try {
+    stream = new EventSource(apiUrl("./api/stream", { pv: 2, t: Date.now() }));
+  } catch {
+    startPolling();
+    return;
+  }
   S.eventSource = stream;
-
-  stream.onopen = () => {
-    if (S.eventSource !== stream) return;
-    S.reconnectDelay = 400;
-    updateConnection("live");
-  };
 
   stream.addEventListener("snapshot", event => {
     if (S.eventSource !== stream) return;
     try {
       queuePayload(JSON.parse(event.data));
-      updateConnection("live");
     } catch (e) {
       console.error("[WR] SSE parse error", e);
     }
@@ -2872,48 +3153,61 @@ function startEventStream() {
   stream.onerror = () => {
     if (S.eventSource !== stream) return;
     stopEventStream();
-    updateConnection("error");
     S.pollingTimer = window.setTimeout(startPolling, 900);
   };
 }
 
-function connectWebSocket() {
+function scheduleWebSocketRetry() {
+  if (S.wsRetryTimer || S.socket || !("WebSocket" in window)) return;
+  const delay = Math.max(1000, S.reconnectDelay);
+  S.wsRetryTimer = window.setTimeout(() => {
+    S.wsRetryTimer = 0;
+    connectWebSocket(true);
+  }, delay);
+}
+
+function connectWebSocket(keepFallback = false) {
   if (!("WebSocket" in window)) {
     startEventStream();
     return;
   }
 
-  stopPolling();
-  stopEventStream();
-  updateConnection("connecting");
-
-  if (S.socket) {
-    try {
-      S.socket.onopen = null;
-      S.socket.onmessage = null;
-      S.socket.onerror = null;
-      S.socket.onclose = null;
-      S.socket.close();
-    } catch {
-    }
-    S.socket = null;
+  if (S.socket) return;
+  if (!keepFallback) {
+    stopPolling();
+    stopEventStream();
   }
 
   const socketUrl = new URL(apiUrl("./api/ws", { pv: 2, t: Date.now() }), window.location.href);
   socketUrl.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(socketUrl.toString());
+  let socket;
+  try {
+    socket = new WebSocket(socketUrl.toString());
+  } catch {
+    if (keepFallback) scheduleWebSocketRetry();
+    else startEventStream();
+    return;
+  }
   S.socket = socket;
-
-  socket.onopen = () => {
-    if (S.socket !== socket) return;
-    S.currentTransport = "websocket";
-    S.reconnectDelay = 400;
-    updateConnection("live");
-  };
+  let confirmed = false;
+  const timeout = window.setTimeout(() => {
+    if (S.socket === socket && !confirmed) socket.close();
+  }, 5000);
 
   socket.onmessage = event => {
+    if (S.socket !== socket) return;
     try {
-      queuePayload(JSON.parse(event.data));
+      const frame = JSON.parse(event.data);
+      if (!frame || !(frame.v === 2 && Array.isArray(frame.p)) &&
+          typeof frame.m_map !== "string") return;
+      if (!confirmed) {
+        confirmed = true;
+        window.clearTimeout(timeout);
+        stopPolling();
+        stopEventStream();
+        S.currentTransport = "websocket";
+      }
+      queuePayload(frame);
       S.reconnectDelay = 400;
     } catch (e) {
       console.error("[WR] WebSocket parse error", e);
@@ -2924,11 +3218,15 @@ function connectWebSocket() {
   };
 
   socket.onclose = () => {
+    window.clearTimeout(timeout);
     if (S.socket !== socket) return;
     S.socket = null;
-    updateConnection("error");
     const delay = S.reconnectDelay;
     S.reconnectDelay = clamp(Math.round(delay * 1.5), 400, 5000);
+    if (keepFallback && !confirmed) {
+      scheduleWebSocketRetry();
+      return;
+    }
     S.pollingTimer = window.setTimeout(startEventStream, delay);
   };
 }
@@ -2937,16 +3235,27 @@ function startPolling() {
   stopPolling();
   stopEventStream();
   S.currentTransport = "poll";
+  const generation = S.pollGeneration;
+  scheduleWebSocketRetry();
   const loop = async () => {
     let nextDelay = POLLING_FALLBACK_INTERVAL_MS;
+    const controller = new AbortController();
+    S.pollAbort = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 2500);
     try {
-      const response = await fetch(apiUrl("./api/live", { pv: 2, t: Date.now() }), { cache: "no-store" });
+      const response = await fetch(apiUrl("./api/live", { pv: 2, t: Date.now() }), {
+        cache: "no-store", signal: controller.signal
+      });
       if (!response.ok) throw new Error("bad response");
-      queuePayload(await response.json());
-      updateConnection("live");
+      const frame = await response.json();
+      if (generation !== S.pollGeneration) return;
+      queuePayload(frame);
     } catch {
+      if (generation !== S.pollGeneration) return;
       nextDelay = 1000;
-      updateConnection("error");
+    } finally {
+      window.clearTimeout(timeout);
+      if (S.pollAbort === controller) S.pollAbort = null;
     }
     S.pollingTimer = window.setTimeout(loop, nextDelay);
   };
@@ -2972,6 +3281,7 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("beforeunload", () => {
   stopPolling();
   stopEventStream();
+  if (S.wsRetryTimer) window.clearTimeout(S.wsRetryTimer);
   if (S.socket) {
     try {
       S.socket.onopen = null;

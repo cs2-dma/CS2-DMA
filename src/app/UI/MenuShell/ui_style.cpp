@@ -4,6 +4,92 @@
 
 #include <imgui.h>
 
+ui::theme::Scope::Scope(bool useMotion)
+{
+    inMenu = true;
+    motion = useMotion;
+    const auto color = [this](ImGuiCol index, ImU32 value) {
+        ImGui::PushStyleColor(index, value);
+        ++colors_;
+    };
+    const auto style = [this](ImGuiStyleVar index, float value) {
+        ImGui::PushStyleVar(index, value);
+        ++vars_;
+    };
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18, 16});
+    ++vars_;
+    style(ImGuiStyleVar_WindowRounding, 28);
+    style(ImGuiStyleVar_ChildRounding, 16);
+    style(ImGuiStyleVar_FrameRounding, 8);
+    style(ImGuiStyleVar_PopupRounding, 12);
+    style(ImGuiStyleVar_ScrollbarSize, 7);
+    style(ImGuiStyleVar_GrabRounding, 6);
+    style(ImGuiStyleVar_TabBarBorderSize, 0);
+    style(ImGuiStyleVar_TabRounding, 8);
+    style(ImGuiStyleVar_TabBorderSize, 0);
+    style(ImGuiStyleVar_PopupBorderSize, 1);
+    color(ImGuiCol_Text, IM_COL32(244,244,244,255));
+    color(ImGuiCol_TextDisabled, IM_COL32(166,166,167,255));
+    color(ImGuiCol_WindowBg, IM_COL32(13,13,15,255));
+    color(ImGuiCol_ChildBg, IM_COL32(5,5,8,186));
+    color(ImGuiCol_PopupBg, IM_COL32(17,17,19,255));
+    color(ImGuiCol_Border, IM_COL32(255,255,255,21));
+    color(ImGuiCol_FrameBg, IM_COL32(255,255,255,10));
+    color(ImGuiCol_FrameBgHovered, IM_COL32(255,255,255,19));
+    color(ImGuiCol_FrameBgActive, IM_COL32(255,255,255,26));
+    color(ImGuiCol_InputTextCursor, IM_COL32(240,240,242,255));
+    color(ImGuiCol_TextLink, IM_COL32(223,223,227,255));
+    color(ImGuiCol_TreeLines, IM_COL32(255,255,255,55));
+    color(ImGuiCol_CheckboxSelectedBg, IM_COL32(255,255,255,32));
+    color(ImGuiCol_DragDropTargetBg, IM_COL32(255,255,255,20));
+    color(ImGuiCol_TextSelectedBg, IM_COL32(255,255,255,52));
+    color(ImGuiCol_NavCursor, IM_COL32(235,235,237,185));
+    color(ImGuiCol_DragDropTarget, IM_COL32(235,235,237,210));
+    color(ImGuiCol_TitleBgCollapsed, IM_COL32(14,14,16,255));
+    color(ImGuiCol_MenuBarBg, IM_COL32(16,16,18,255));
+    color(ImGuiCol_TableHeaderBg, IM_COL32(255,255,255,13));
+    color(ImGuiCol_TableBorderStrong, IM_COL32(255,255,255,28));
+    color(ImGuiCol_TableBorderLight, IM_COL32(255,255,255,17));
+    color(ImGuiCol_TableRowBgAlt, IM_COL32(255,255,255,6));
+    color(ImGuiCol_ModalWindowDimBg, IM_COL32(0,0,0,150));
+    color(ImGuiCol_SeparatorHovered, IM_COL32(255,255,255,63));
+    color(ImGuiCol_SeparatorActive, IM_COL32(255,255,255,106));
+    color(ImGuiCol_TabSelectedOverline, IM_COL32(230,230,232,230));
+    color(ImGuiCol_TabDimmedSelectedOverline, IM_COL32(181,181,183,160));
+    color(ImGuiCol_TitleBg, IM_COL32(14,14,16,255));
+    color(ImGuiCol_TitleBgActive, IM_COL32(20,20,22,255));
+    color(ImGuiCol_ScrollbarBg, IM_COL32(0,0,3,0));
+    color(ImGuiCol_ScrollbarGrab, IM_COL32(255,255,255,41));
+    color(ImGuiCol_ScrollbarGrabHovered, IM_COL32(255,255,255,73));
+    color(ImGuiCol_ScrollbarGrabActive, IM_COL32(255,255,255,101));
+    color(ImGuiCol_CheckMark, IM_COL32(231,231,233,255));
+    color(ImGuiCol_SliderGrab, IM_COL32(141,141,142,130));
+    color(ImGuiCol_SliderGrabActive, IM_COL32(150,150,151,184));
+    color(ImGuiCol_Button, IM_COL32(255,255,255,10));
+    color(ImGuiCol_ButtonHovered, IM_COL32(255,255,255,19));
+    color(ImGuiCol_ButtonActive, IM_COL32(111,111,112,146));
+    color(ImGuiCol_Header, IM_COL32(255,255,255,16));
+    color(ImGuiCol_HeaderHovered, IM_COL32(255,255,255,23));
+    color(ImGuiCol_HeaderActive, IM_COL32(119,119,120,102));
+    color(ImGuiCol_Separator, IM_COL32(255,255,255,20));
+    color(ImGuiCol_Tab, IM_COL32(255,255,255,9));
+    color(ImGuiCol_TabHovered, IM_COL32(255,255,255,23));
+    color(ImGuiCol_TabSelected, IM_COL32(255,255,255,34));
+    color(ImGuiCol_TabDimmed, IM_COL32(27,27,29,255));
+    color(ImGuiCol_TabDimmedSelected, IM_COL32(45,45,47,255));
+    color(ImGuiCol_ResizeGrip, IM_COL32(255,255,255,30));
+    color(ImGuiCol_ResizeGripHovered, IM_COL32(255,255,255,88));
+    color(ImGuiCol_ResizeGripActive, IM_COL32(130,130,131,170));
+}
+
+ui::theme::Scope::~Scope()
+{
+    if (colors_) ImGui::PopStyleColor(colors_);
+    if (vars_) ImGui::PopStyleVar(vars_);
+    inMenu = oldScope_;
+    motion = oldMotion_;
+}
+
 void ui::ApplyStyle()
 {
     ImGui::StyleColorsDark();
@@ -82,8 +168,8 @@ void ui::ApplyStyle()
     c[ImGuiCol_ResizeGripActive] = ImVec4(0.52f, 0.52f, 0.52f, 0.95f);
 }
 
-void ui::RenderMenu()
+std::string_view ui::RenderMenu()
 {
     static ui::MenuController controller;
-    controller.Render();
+    return controller.Render();
 }

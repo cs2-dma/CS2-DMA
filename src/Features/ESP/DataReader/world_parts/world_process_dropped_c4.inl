@@ -76,6 +76,7 @@
                     worldScanC4Score = c4CandidateScore;
                     worldScanC4Entity = ent;
                     worldScanC4Pos = pos;
+                    worldScanC4PositionUs = emittingWorldSampleUs;
                     worldScanC4OwnerIdx = ownerPlayerIndex;
                     worldScanC4NoOwner = noOwner;
                     worldScanC4OwnerAlive = c4OwnerAlive;
@@ -89,5 +90,6 @@
                 droppedOwnerReleased &&
                 worldSceneNodes[idx] != 0 &&
                 posNonOrigin) {
-                pushWorldMarker(WorldMarkerType::DroppedWeapon, pos, itemId, 0.0f, nowUs + 400000);
+                pushWorldMarker(WorldMarkerType::DroppedWeapon, pos, itemId, 0.0f,
+                    emittingWorldSampleUs + esp::data::kWorldMarkerReadGapHoldUs);
             }

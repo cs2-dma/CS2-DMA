@@ -1,0 +1,9 @@
+{
+    "EnableWeb": false,
+    "Host": "",
+    "WebPort": 8080,
+    "SshPort": 22,
+    "Login": "root",
+    "PasswordProtected": "",
+    "RemotePath": "/opt/kevqdma-webradar"
+}

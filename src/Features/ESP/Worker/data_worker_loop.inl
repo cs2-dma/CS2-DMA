@@ -9,6 +9,7 @@
                 nullptr,
                 kHighResolutionTimerFlag,
                 TIMER_MODIFY_STATE | SYNCHRONIZE);
+            highResolution_ = timer_ != nullptr;
             if (!timer_)
                 timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
         }
@@ -21,6 +22,13 @@
 
         WorkerDeadlineTimer(const WorkerDeadlineTimer&) = delete;
         WorkerDeadlineTimer& operator=(const WorkerDeadlineTimer&) = delete;
+
+        std::chrono::microseconds SpinWindow() const noexcept
+        {
+            // Let the high-resolution timer cover more of each wait. Preserve
+            // the wider wake-up margin for regular timers and sleep_until.
+            return std::chrono::microseconds(highResolution_ ? 325 : 450);
+        }
 
         template <typename Duration>
         bool WaitFor(Duration duration) noexcept
@@ -49,16 +57,16 @@
 
     private:
         HANDLE timer_ = nullptr;
+        bool highResolution_ = false;
     };
 
     template <typename Clock, typename TimePoint>
     void PreciseSleepUntil(const TimePoint& target)
     {
-        constexpr auto kSpinWindow = std::chrono::microseconds(150);
-        const auto waitTarget = target - kSpinWindow;
+        static thread_local WorkerDeadlineTimer timer;
+        const auto waitTarget = target - timer.SpinWindow();
         const auto now = Clock::now();
         if (waitTarget > now) {
-            static thread_local WorkerDeadlineTimer timer;
             if (!timer.WaitFor(waitTarget - now))
                 std::this_thread::sleep_until(waitTarget);
         }
@@ -110,12 +118,14 @@
         auto nextTick = Clock::now();
         auto previousCycleStart = Clock::time_point::min();
         auto recentPeakWindowStart = nextTick;
-        std::array<uint64_t, esp::worker::kCycleLatencyUpperBoundsUs.size()>
-            cycleLatencyBuckets = {};
-        uint64_t cycleLatencySamples = 0;
-        s_dataWorkerRecentWindowStartUs.store(
-            TickNowUs(),
-            std::memory_order_relaxed);
+        auto rollingStats = std::make_unique<esp::worker::RollingCycleStats>(true);
+        const uint64_t initialStatsUs = TickNowUs();
+        rollingStats->Reset(initialStatsUs);
+        uint64_t lastStatsPublishUs = initialStatsUs;
+        esp::worker::DisplayInterval displayInterval{};
+        uint64_t latencyScene = s_sceneResetSerial.load(std::memory_order_relaxed);
+        bool latencyLive = false;
+        PublishDataMetrics(rollingStats->Summarize(initialStatsUs, false, true, true));
         auto lastRecoveryAttempt = Clock::now() - std::chrono::seconds(10);
         uint64_t lastSupervisorRunUs = 0;
         auto nonLiveSignOnSince = Clock::time_point::max();
@@ -150,22 +160,21 @@
         while (!stopToken.stop_requested()) {
             try {
                 const auto cycleStart = Clock::now();
-                if (previousCycleStart != Clock::time_point::min() &&
+                const bool skippedDeadline = previousCycleStart != Clock::time_point::min() &&
                     esp::worker::IsWorkerScheduleSkipped(
                         previousCycleStart,
                         cycleStart,
-                        tickInterval)) {
-                    s_dataWorkerDeadlineMissCount.fetch_add(
-                        1,
-                        std::memory_order_relaxed);
-                }
+                        tickInterval);
                 previousCycleStart = cycleStart;
                 const uint64_t cycleStartUs = TickNowUs();
                 s_dataWorkerLastLoopStartUs.store(cycleStartUs, std::memory_order_relaxed);
                 s_dataWorkerInFlightSinceUs.store(cycleStartUs, std::memory_order_relaxed);
                 s_dataWorkerUpdateInFlight.store(true, std::memory_order_release);
 
-                ProcessPendingCacheRefreshRequest();
+                s_measuredDataCycleStages = {};
+                s_measuredDataCycleActiveMask = 0u;
+                const bool refreshRan = ProcessPendingCacheRefreshRequest();
+                const auto refreshEndUs = TickNowUs();
                 esp::UpdateData();
                 UpdateReadQualityTelemetry(TickNowUs());
 
@@ -184,22 +193,22 @@
                        !s_dataWorkerMaxCycleUs.compare_exchange_weak(prevMax, cycleUs, std::memory_order_relaxed))
                     ;
 
-                const bool resetRecentWindow =
+                const auto currentScene = s_sceneResetSerial.load(std::memory_order_relaxed);
+                const bool currentLive = s_engineStatusResolved.load(std::memory_order_relaxed) &&
+                    s_engineInGame.load(std::memory_order_relaxed) && !s_engineMenu.load(std::memory_order_relaxed);
+                const bool sceneChanged = currentScene != latencyScene || currentLive != latencyLive;
+                const bool resetAuxCounters = sceneChanged ||
                     cycleEnd - recentPeakWindowStart >=
                     std::chrono::microseconds(esp::worker::kWorkerRecentPeakWindowUs);
-                if (resetRecentWindow) {
+                if (sceneChanged) {
+                    latencyScene = currentScene;
+                    latencyLive = currentLive;
+                    displayInterval = {};
+                    rollingStats->Reset(cycleEndUs);
+                    lastStatsPublishUs = 0;
+                }
+                if (resetAuxCounters) {
                     recentPeakWindowStart = cycleEnd;
-                    cycleLatencyBuckets.fill(0);
-                    cycleLatencySamples = 0;
-                    s_dataWorkerRecentWindowStartUs.store(
-                        cycleEndUs,
-                        std::memory_order_relaxed);
-                    s_dataWorkerRecentMaxCycleUs.store(cycleUs, std::memory_order_relaxed);
-                    s_dataWorkerDeadlineMissCount.store(0, std::memory_order_relaxed);
-                    s_dataWorkerCycleSampleCount.store(0, std::memory_order_relaxed);
-                    s_dataWorkerCycleOverBudgetCount.store(0, std::memory_order_relaxed);
-                    s_dataWorkerCycleOver5msCount.store(0, std::memory_order_relaxed);
-                    s_dataWorkerCycleOver16msCount.store(0, std::memory_order_relaxed);
                     s_playerCoreAnomalyCount.store(0, std::memory_order_relaxed);
                     s_playerCoreRecoveredCount.store(0, std::memory_order_relaxed);
                     s_playerCoreGlobalRefreshAvoidedCount.store(0, std::memory_order_relaxed);
@@ -211,31 +220,29 @@
                     s_dmaManualRefreshQueuedRecentCount.store(0, std::memory_order_relaxed);
                     s_dmaManualRefreshSuppressedRecentCount.store(0, std::memory_order_relaxed);
                     s_dmaManualRefreshAvoidedRecentCount.store(0, std::memory_order_relaxed);
-                } else {
-                    UpdatePeak(s_dataWorkerRecentMaxCycleUs, cycleUs);
                 }
-                s_dataWorkerCycleSampleCount.fetch_add(1, std::memory_order_relaxed);
-                if (cycleUs > (1000000u / DATA_WORKER_HZ))
-                    s_dataWorkerCycleOverBudgetCount.fetch_add(1, std::memory_order_relaxed);
-                if (cycleUs > 5000u)
-                    s_dataWorkerCycleOver5msCount.fetch_add(1, std::memory_order_relaxed);
-                if (cycleUs > 16667u)
-                    s_dataWorkerCycleOver16msCount.fetch_add(1, std::memory_order_relaxed);
-                ++cycleLatencyBuckets[esp::worker::LatencyBucketIndex(cycleUs)];
-                ++cycleLatencySamples;
-                if (cycleLatencySamples == 1u || (cycleLatencySamples % 64u) == 0u) {
-                    s_dataWorkerCycleP50Us.store(
-                        esp::worker::LatencyPercentileUpperBound(
-                            cycleLatencyBuckets, cycleLatencySamples, 50u),
-                        std::memory_order_relaxed);
-                    s_dataWorkerCycleP95Us.store(
-                        esp::worker::LatencyPercentileUpperBound(
-                            cycleLatencyBuckets, cycleLatencySamples, 95u),
-                        std::memory_order_relaxed);
-                    s_dataWorkerCycleP99Us.store(
-                        esp::worker::LatencyPercentileUpperBound(
-                            cycleLatencyBuckets, cycleLatencySamples, 99u),
-                        std::memory_order_relaxed);
+                const int activeHz = s_dataWorkerTargetHz.load(std::memory_order_relaxed);
+                const uint64_t cycleBudgetUs = esp::DataCycleBudgetUs(activeHz);
+                const uint64_t refreshUs = refreshEndUs >= cycleStartUs ? (refreshEndUs - cycleStartUs) : 0u;
+                s_measuredDataCycleStages[esp::worker::kCycleRefreshLane] = refreshUs;
+                uint32_t activeStageMask = s_measuredDataCycleActiveMask | (1u << esp::worker::kCycleOutsideLane);
+                if (refreshRan || refreshUs > 0u)
+                    activeStageMask |= (1u << esp::worker::kCycleRefreshLane);
+                rollingStats->Record(cycleEndUs, cycleUs, cycleBudgetUs, skippedDeadline,
+                    &s_measuredDataCycleStages, activeStageMask);
+                displayInterval.Record(cycleUs, s_measuredDataCycleStages);
+
+                const bool publishDue = lastStatsPublishUs == 0 ||
+                    cycleEndUs < lastStatsPublishUs ||
+                    (cycleEndUs - lastStatsPublishUs) >= esp::worker::kSlowCycleSnapshotIntervalUs;
+                if (publishDue) {
+                    lastStatsPublishUs = cycleEndUs;
+                    auto summary = rollingStats->Summarize(cycleEndUs, true, true, true);
+                    displayInterval.scene = currentScene;
+                    displayInterval.live = currentLive;
+                    summary.stages.display = displayInterval;
+                    displayInterval = {};
+                    PublishDataMetrics(summary);
                 }
             } catch (const std::exception& exception) {
                 handleLoopException(exception.what());

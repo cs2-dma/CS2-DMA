@@ -1,3 +1,9 @@
+    static thread_local esp::data::PreservedScatterReads<64 * (2 * kMaxInventoryWeapons + 6)> inventoryReadFields;
+    inventoryReadFields.Reset();
+    auto queueInventoryRead = [&](auto readHandle, uintptr_t address, void* output, size_t size, DWORD* completed = nullptr) {
+        inventoryReadFields.Add(mem, readHandle, address, output, size, completed);
+    };
+    auto executeInventoryReads = [&](auto readHandle) { return inventoryReadFields.Execute(mem, readHandle); };
     static uintptr_t s_cachedActiveWeaponEntries[64] = {};
     static uintptr_t s_cachedInventoryWeaponEntries[64][kMaxInventoryWeapons] = {};
     static uintptr_t s_cachedWeaponServicesResolved[64] = {};
@@ -12,6 +18,8 @@
     static uint16_t s_cachedInventoryWeaponIdsResolved[64][kMaxInventoryWeapons] = {};
     static bool s_cachedInventoryHasBombResolved[64] = {};
     static uintptr_t s_cachedInventoryPawns[64] = {};
+    static esp::data::FlashbangStock s_flashbangStock[64] = {};
+    static esp::data::BombCarrySample s_activeC4Samples[64] = {};
     static uint64_t s_inventoryCacheResetSerial = 0;
     static uint64_t s_lastActiveWeaponLaneUs = 0;
     static uint64_t s_lastFullInventoryLaneUs = 0;
@@ -39,10 +47,14 @@
             memset(s_cachedInventoryWeaponIdsResolved, 0, sizeof(s_cachedInventoryWeaponIdsResolved));
             memset(s_cachedInventoryHasBombResolved, 0, sizeof(s_cachedInventoryHasBombResolved));
             memset(s_cachedInventoryPawns, 0, sizeof(s_cachedInventoryPawns));
+            std::fill(std::begin(s_flashbangStock), std::end(s_flashbangStock), esp::data::FlashbangStock{});
+            std::fill(std::begin(s_activeC4Samples), std::end(s_activeC4Samples), esp::data::BombCarrySample{});
         }
     }
 
     auto clearInventorySlotState = [&](int i) {
+        s_flashbangStock[i] = {};
+        s_activeC4Samples[i] = {};
         weaponServices[i] = 0;
         activeWeaponHandles[i] = 0;
         activeWeaponEntries[i] = 0;
@@ -205,7 +217,8 @@
                  (inventoryNowUs - s_lastFullInventoryLaneUs) >= fullInventoryLaneIntervalUs);
     deferredFairness.Observe(DeferredLane::ActiveInventory, activeInventoryRequested, inventoryNowUs);
     deferredFairness.Observe(DeferredLane::FullInventory, fullInventoryRequested, inventoryNowUs);
-    const bool inventorySlotAvailable = !_playerHierarchyActiveTick && !_playerAuxActiveTick && !prioritizeBoneLane;
+    const bool inventorySlotAvailable = !reservedWorldLane && !_playerHierarchyActiveTick &&
+        !_playerAuxActiveTick && !prioritizeBoneLane;
     const bool activeWeaponLaneDue = esp::data::ShouldRunActiveInventoryLane(activeInventoryRequested, !inventorySlotAvailable) &&
         (forcedDeferredLane == DeferredLane::None || forcedDeferredLane == DeferredLane::ActiveInventory);
     const bool fullInventoryLaneDue = esp::data::ShouldRunFullInventoryLane(fullInventoryRequested, !inventorySlotAvailable, activeWeaponLaneDue) &&
@@ -229,6 +242,18 @@
 
     #include "inventory_parts/inventory_active_lane.inl"
     #include "inventory_parts/inventory_full_lane.inl"
+
+    if (_inventoryActiveTick && weaponHandleChainFailures == 0 &&
+        weaponEntryFailures == 0 && weaponEntityFailures == 0 && weaponMetaFailures == 0) {
+        for (int slot = 0; slot < inventoryPlayerSlotCount; ++slot) {
+            const int i = inventoryPlayerSlots[slot];
+            if (!activeWeaponHandleReadFresh[i])
+                continue;
+            s_activeC4Samples[i] = weaponIds[i] == kWeaponC4Id
+                ? esp::data::BombCarrySample{pawns[i], pawnHandles[i], activeWeapons[i], inventoryNowUs}
+                : esp::data::BombCarrySample{};
+        }
+    }
 
     
 

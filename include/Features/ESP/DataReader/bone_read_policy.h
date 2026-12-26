@@ -31,9 +31,9 @@ namespace esp::data
 
     inline bool HasBoneCoreDiscontinuity(const esp::PlayerData& previous,
         uintptr_t pawn, uint32_t handle, int health, uint8_t lifeState,
-        const Vector3& position) noexcept
+        const Vector3& position, bool currentCoreValid) noexcept
     {
-        if (!pawn || previous.pawn != pawn || previous.pawnHandle != handle ||
+        if (!currentCoreValid || !pawn || previous.pawn != pawn || previous.pawnHandle != handle ||
             health <= 0 || lifeState != 0)
             return false;
         return previous.health <= 0 ||

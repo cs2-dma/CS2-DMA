@@ -11,7 +11,8 @@ namespace esp::render
 {
     inline constexpr float kBarValueFontSize = 12.0f;
 
-    inline ImFont* LoadBarValueFont(ImFontAtlas& atlas, const char* path)
+    template<class FontLoader>
+    inline ImFont* LoadBarValueFont(FontLoader& atlas, const char* path)
     {
         ImFontConfig config = {};
         config.SizePixels = kBarValueFontSize;

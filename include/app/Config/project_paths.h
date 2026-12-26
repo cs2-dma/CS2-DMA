@@ -9,6 +9,7 @@ std::filesystem::path FindProjectRoot();
 
 std::filesystem::path GetRuntimeDataDirectory();
 std::filesystem::path GetConfigDirectory();
+std::filesystem::path GetWebMenuAccessPath();
 std::filesystem::path GetOffsetsDirectory();
 std::filesystem::path GetSettingsDirectory();
 std::filesystem::path GetLegacyProfilesDirectory();

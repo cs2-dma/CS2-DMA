@@ -8,11 +8,6 @@
 
 #include <imgui.h>
 
-const char* ui::tabs::RadarTab::Label() const
-{
-    return "Radar";
-}
-
 void ui::tabs::RadarTab::Render(MenuState& state, IStatusSink& statusSink)
 {
     (void)state;

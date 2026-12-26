@@ -15,8 +15,6 @@
 namespace
 {
     using ui::widgets::AnimateFloat;
-    using ui::widgets::ColorU32;
-    using ui::widgets::LerpByte;
     using ui::widgets::Pixel;
     using ui::widgets::ToggleSwitch;
     using ui::icons::Icon;
@@ -29,10 +27,10 @@ namespace
         kPickerFlags | ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel;
 
     constexpr float kSliderWidth = 160.0f;
-    constexpr float kEspRowHeight = 50.0f;
-    constexpr float kEspRowGap = 12.0f;
+    constexpr float kEspRowHeight = 44.0f;
+    constexpr float kEspRowGap = 4.0f;
     constexpr float kEspColumnGap = 18.0f;
-    constexpr float kEspRowRounding = 8.0f;
+    
 
     std::string s_activeSettingsWindow = "";
 
@@ -65,73 +63,6 @@ namespace
         drawList->AddCircleFilled(center, 1.35f, color, 10);
     }
 
-    bool SettingsButton(const char* id, bool selected, bool parentHovered)
-    {
-        ImGui::PushID(id);
-        const ImVec2 size(26.0f, 26.0f);
-        const ImVec2 pos = ImGui::GetCursorScreenPos();
-        ImGui::InvisibleButton("##settings", size);
-        const bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-        const bool hovered = ImGui::IsItemHovered();
-        if (hovered)
-            ImGui::SetItemTooltip("%s", KEVQ_TR("Feature settings"));
-
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const float hoverAmount = AnimateFloat(
-            ImGui::GetID("##hover_animation"),
-            hovered ? 1.0f : 0.0f,
-            22.0f);
-        const float selectedAmount = AnimateFloat(
-            ImGui::GetID("##selected_animation"),
-            selected ? 1.0f : 0.0f,
-            18.0f);
-        const float revealAmount = AnimateFloat(
-            ImGui::GetID("##reveal_animation"),
-            (hovered || selected) ? 1.0f : (parentHovered ? 0.72f : 0.32f),
-            18.0f);
-        const float surfaceAmount = std::max(hoverAmount, selectedAmount);
-        const ImVec2 buttonMin = Pixel(pos.x, pos.y);
-        const ImVec2 buttonMax = Pixel(pos.x + size.x, pos.y + size.y);
-
-        if (surfaceAmount > 0.001f) {
-            drawList->AddRectFilled(
-                buttonMin,
-                buttonMax,
-                ColorU32(
-                    LerpByte(17, 22, selectedAmount),
-                    LerpByte(27, 58, selectedAmount),
-                    LerpByte(41, 108, selectedAmount),
-                    static_cast<int>(std::round(210.0f * surfaceAmount))),
-                7.0f);
-            drawList->AddRect(
-                buttonMin,
-                buttonMax,
-                ColorU32(
-                    LerpByte(72, 65, selectedAmount),
-                    LerpByte(91, 132, selectedAmount),
-                    LerpByte(116, 238, selectedAmount),
-                    static_cast<int>(std::round(170.0f * surfaceAmount))),
-                7.0f,
-                0.8f,
-                0);
-        }
-
-        DrawUiIcon(
-            drawList,
-            Icon::Sliders,
-            pos,
-            size.x,
-            ColorU32(
-                LerpByte(158, 205, selectedAmount),
-                LerpByte(174, 220, selectedAmount),
-                LerpByte(197, 248, selectedAmount),
-                LerpByte(142, 255, revealAmount)),
-            16.0f);
-
-        ImGui::PopID();
-        return clicked;
-    }
-
     void ColorRow(const char* id, const char* label, float* color);
 
     template <typename ExtraFn>
@@ -153,7 +84,7 @@ namespace
         const ImVec2 rowMax = Pixel(rowPos.x + rowWidth, rowPos.y + kEspRowHeight);
         ImDrawList* drawList = ImGui::GetWindowDrawList();
         const bool isEnabled = enabled && *enabled;
-        const bool rowHovered = ImGui::IsMouseHoveringRect(rowPos, rowMax);
+        const bool rowHovered = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(rowPos, rowMax);
         const bool settingsOpen = showSettings && s_activeSettingsWindow == id;
         const float enabledAmount = AnimateFloat(
             ImGui::GetID("##enabled_animation"),
@@ -168,47 +99,7 @@ namespace
             settingsOpen ? 1.0f : 0.0f,
             18.0f);
 
-        const int backgroundHoverLift = static_cast<int>(std::round(4.0f * hoverAmount));
-        const int backgroundSettingsLift = static_cast<int>(std::round(2.0f * settingsAmount));
-
-        drawList->AddRectFilled(
-            rowPos,
-            rowMax,
-            ColorU32(
-                std::clamp(LerpByte(8, 9, enabledAmount) + backgroundHoverLift, 0, 255),
-                std::clamp(LerpByte(16, 21, enabledAmount) + backgroundHoverLift + backgroundSettingsLift, 0, 255),
-                std::clamp(LerpByte(26, 35, enabledAmount) + backgroundHoverLift * 2 + backgroundSettingsLift, 0, 255),
-                LerpByte(244, 251, hoverAmount)),
-            kEspRowRounding);
-        drawList->AddRect(
-            rowPos,
-            rowMax,
-            ColorU32(
-                LerpByte(32, 37, enabledAmount) + static_cast<int>(std::round(8.0f * hoverAmount)),
-                LerpByte(44, 53, enabledAmount) + static_cast<int>(std::round(11.0f * hoverAmount)),
-                LerpByte(59, 72, enabledAmount) + static_cast<int>(std::round(15.0f * hoverAmount)),
-                std::clamp(
-                    88 +
-                        static_cast<int>(std::round(12.0f * enabledAmount)) +
-                        static_cast<int>(std::round(36.0f * hoverAmount)) +
-                        static_cast<int>(std::round(10.0f * settingsAmount)),
-                    0,
-                    255)),
-            kEspRowRounding,
-            0.75f,
-            0);
-
-        if (enabledAmount > 0.001f) {
-            drawList->AddRectFilled(
-                ImVec2(rowPos.x + 1.0f, rowPos.y + 10.0f),
-                ImVec2(rowPos.x + 3.0f, rowMax.y - 10.0f),
-                ColorU32(
-                    47,
-                    124,
-                    246,
-                    static_cast<int>(std::round(218.0f * enabledAmount))),
-                2.0f);
-        }
+        ui::widgets::RowSurface(rowPos, rowMax, enabledAmount, hoverAmount, settingsAmount);
 
         const float contentAmount = std::max(
             enabledAmount,
@@ -220,34 +111,22 @@ namespace
             icon,
             iconPos,
             iconSize,
-            ColorU32(
-                LerpByte(151, 207, contentAmount),
-                LerpByte(166, 220, contentAmount),
-                LerpByte(188, 239, contentAmount),
-                LerpByte(184, 250, contentAmount)));
+            ui::widgets::FeatureInk(contentAmount, true));
 
         const float rightPad = 12.0f;
         const float settingsWidth = showSettings ? 32.0f : 0.0f;
         const float toggleX = rowMax.x - rightPad - settingsWidth - 38.0f - (showSettings ? 8.0f : 0.0f);
         const ImVec2 labelPos(rowPos.x + 55.0f, rowPos.y + (kEspRowHeight - ImGui::GetFontSize()) * 0.5f);
-        const ImVec4 labelClip(labelPos.x, rowPos.y, std::max(labelPos.x, toggleX - 8.0f), rowMax.y);
-        drawList->AddText(
-            nullptr, 0.0f,
-            labelPos,
-            ColorU32(
-                LerpByte(172, 228, contentAmount),
-                LerpByte(185, 236, contentAmount),
-                LerpByte(203, 248, contentAmount),
-                LerpByte(208, 255, contentAmount)),
-            app::localization::Get(label), nullptr, 0.0f, &labelClip);
-        if (rowHovered && ImGui::GetMousePos().x < toggleX)
-            ImGui::SetTooltip("%s", app::localization::Get(label));
-        ImGui::SetCursorScreenPos(ImVec2(toggleX, rowPos.y + (kEspRowHeight - 20.0f) * 0.5f));
+        ui::widgets::FeatureLabel(label, labelPos, {toggleX-8,rowMax.y}, contentAmount, rowHovered);
+        ImGui::SetCursorScreenPos(ImVec2(toggleX, rowPos.y + (kEspRowHeight - 22.0f) * 0.5f));
         ToggleSwitch("toggle", enabled);
 
         if (showSettings) {
             ImGui::SetCursorScreenPos(ImVec2(rowMax.x - rightPad - 26.0f, rowPos.y + (kEspRowHeight - 26.0f) * 0.5f));
-            if (SettingsButton("settings", settingsOpen, rowHovered)) {
+            ImGui::PushID("settings");
+            const bool pressed = ui::widgets::SettingsGear(g::fontUiIcons, settingsOpen, rowHovered);
+            ImGui::PopID();
+            if (pressed) {
                 if (s_activeSettingsWindow == id) {
                     s_activeSettingsWindow = "";
                 } else {
@@ -260,20 +139,7 @@ namespace
         ImGui::Dummy(ImVec2(rowWidth, 1.0f));
 
         if (s_activeSettingsWindow == id) {
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 8.0f));
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
-            ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.16f, 0.24f, 0.36f, 0.82f));
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.07f, 0.10f, 0.15f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.10f, 0.14f, 0.21f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.20f, 0.48f, 1.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.20f, 0.48f, 1.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
-            ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.055f, 0.085f, 0.125f, 0.98f));
-            ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
+            const ui::widgets::PanelStyle style;
 
             char windowTitle[128];
             std::snprintf(
@@ -292,17 +158,7 @@ namespace
             ImGui::SetNextWindowSizeConstraints(ImVec2(popupWidth, 0.0f), ImVec2(popupWidth, popupHeight));
 
             bool open = true;
-            if (ImGui::Begin(windowTitle, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
-                ImDrawList* popupDrawList = ImGui::GetWindowDrawList();
-                const ImVec2 linePos = ImGui::GetCursorScreenPos();
-                popupDrawList->AddRectFilled(
-                    linePos,
-                    ImVec2(linePos.x + ImGui::GetContentRegionAvail().x, linePos.y + 1.0f),
-                    ColorU32(52, 105, 186, 138),
-                    1.0f);
-                ImGui::Spacing();
-                ImGui::Spacing();
-
+            if (ui::widgets::BeginPanel(windowTitle, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
                 if (color)
                     ColorRow("accent", "Accent Color", color);
 
@@ -313,9 +169,6 @@ namespace
             if (!open) {
                 s_activeSettingsWindow = "";
             }
-
-            ImGui::PopStyleColor(10);
-            ImGui::PopStyleVar(4);
         }
 
         ImGui::PopID();
@@ -344,14 +197,9 @@ namespace
         row.min = Pixel(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y);
         row.max = Pixel(row.min.x + row.width, row.min.y + row.height);
         ImDrawList* drawList = ImGui::GetWindowDrawList();
-        drawList->AddRectFilled(row.min, row.max, ColorU32(8, 17, 29, 238), 7.0f);
-        drawList->AddRect(
-            row.min,
-            row.max,
-            active ? ColorU32(38, 92, 162, 102) : ColorU32(41, 58, 82, inactiveBorderAlpha),
-            7.0f,
-            0.65f,
-            0);
+        (void)inactiveBorderAlpha;
+        ui::widgets::DrawRowFrame(row.min, row.max, active, ImGui::IsWindowHovered() &&
+            ImGui::IsMouseHoveringRect(row.min, row.max));
         // Reserve the controls' portion even with long translations/high DPI.
         const float controlsWidth = minimumWidth >= 430.0f ? 272.0f :
             minimumWidth >= 340.0f ? kSliderWidth + 24.0f : minimumWidth >= 320.0f ? 104.0f : 62.0f;
@@ -359,9 +207,10 @@ namespace
         drawList->AddText(
             nullptr, 0.0f,
             ImVec2(row.min.x + 12.0f, row.min.y + (row.height - ImGui::GetFontSize()) * 0.5f),
-            ColorU32(226, 234, 246, active ? 255 : inactiveLabelAlpha),
+            ImGui::GetColorU32(ImGuiCol_Text, active ? 1.f : inactiveLabelAlpha/255.f),
             app::localization::Get(label), nullptr, 0.0f, &labelClip);
-        if (ImGui::IsMouseHoveringRect(row.min, ImVec2(row.max.x - controlsWidth, row.max.y)))
+        if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(row.min, ImVec2(row.max.x - controlsWidth, row.max.y)) &&
+            ImGui::CalcTextSize(app::localization::Get(label)).x > labelClip.z-labelClip.x-12)
             ImGui::SetTooltip("%s", app::localization::Get(label));
         return row;
     }
@@ -425,6 +274,7 @@ namespace
             minValue,
             maxValue,
             app::localization::Get(format));
+        ui::widgets::SliderTrack(*value, minValue, maxValue);
         EndSettingsRow(row);
     }
 
@@ -451,6 +301,7 @@ namespace
         ImGui::SetCursorScreenPos(ImVec2(row.max.x - kSliderWidth - 12.0f, row.min.y + 8.0f));
         ImGui::SetNextItemWidth(kSliderWidth);
         ImGui::SliderInt("##s", value, minValue, maxValue, format);
+        ui::widgets::SliderTrack(*value, minValue, maxValue);
         EndSettingsRow(row);
     }
 
@@ -466,7 +317,7 @@ namespace
             BeginSettingsRow(id, label, 340.0f, 38.0f, false, 116, 230);
         ImGui::SetCursorScreenPos(ImVec2(row.max.x - kSliderWidth - 12.0f, row.min.y + 7.0f));
         ImGui::SetNextItemWidth(kSliderWidth);
-        if (ImGui::BeginCombo("##choice", app::localization::Get(options[selected]))) {
+        if (ui::widgets::BeginMenuList("##choice", app::localization::Get(options[selected]))) {
             for (int i = 0; i < optionCount; ++i) {
                 const bool isSelected = i == selected;
                 if (ImGui::Selectable(app::localization::Get(options[i]), isSelected) && value)
@@ -497,6 +348,7 @@ namespace
             0.0f,
             24.0f,
             *size == 0.0f ? KEVQ_TR("Default") : "%.0f");
+        ui::widgets::SliderTrack(*size, 0, 24);
         EndSettingsRow(row);
     }
 
@@ -630,7 +482,7 @@ void ui::tabs::esp_sections::RenderOptionsGrid()
                 ChoiceSettingsRow("name_side", "Name position", &p.nameSide, nameSides, 4);
                 SliderSettingsRow("name_width", "Name max width", &p.nameMaxWidth, 50, 300, "%.0f px");
                 IntSliderSettingsRow("flag_limit", "Status limit", &p.flagsLimit, 1, 7, "%d");
-                if (ImGui::TreeNode(KEVQ_TR("Status priority"))) {
+                if (ui::widgets::Disclosure(KEVQ_TR("Status priority"))) {
                     static constexpr const char* names[] = {"Defusing", "Reloading", "Blind", "Scoped", "C4", "Kit", "Money"};
                     p.flagsOrder = esp::render::NormalizeFlagOrder(p.flagsOrder);
                     for (int i = 0; i < 7; ++i) {
@@ -645,7 +497,6 @@ void ui::tabs::esp_sections::RenderOptionsGrid()
                         }
                         ImGui::PopID();
                     }
-                    ImGui::TreePop();
                 }
                 ImGui::EndTable();
             }, true, width); });

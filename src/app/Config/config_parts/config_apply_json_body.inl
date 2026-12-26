@@ -383,6 +383,7 @@
         LoadFloat(root, "Screen", "MappingWidth", g::displaySettings.mapping.width);
         LoadFloat(root, "Screen", "MappingHeight", g::displaySettings.mapping.height);
 
+        LoadBool(root, "UI", "MenuMotion", g::uiSettings.menuMotion);
         LoadBool(root, "UI", "EspPreviewOpen", g::espPreviewOpen);
         LoadBool(root, "UI", "RadarCalibrationOpen", g::radarCalibrationOpen);
         LoadBool(root, "UI", "WebRadarQrOpen", g::webRadarQrOpen);
@@ -391,6 +392,7 @@
         LoadInt(root, "UI", "OverlayToggleKey", g::overlayToggleKey);
         LoadInt(root, "UI", "OverlayMonitorIndex", g::overlayMonitorIndex);
         LoadInt(root, "UI", "InputDeviceKind", g::inputDeviceKind);
+        LoadInt(root, "UI", "InputDeviceMakcuBaud", g::inputDeviceMakcuBaud);
         LoadString(root, "UI", "InputDeviceNetHost", g::inputDeviceNetHost);
         LoadInt(root, "UI", "InputDeviceNetPort", g::inputDeviceNetPort);
         LoadString(root, "UI", "InputDeviceNetKey", g::inputDeviceNetKey);

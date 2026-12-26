@@ -136,7 +136,9 @@ namespace
             const uint32_t size = std::max(
                 header.Misc.VirtualSize,
                 header.SizeOfRawData);
-            if (size == 0 || size > 64u * 1024u * 1024u)
+            if (size == 0 || size > 64u * 1024u * 1024u ||
+                (header.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u ||
+                (header.Characteristics & IMAGE_SCN_MEM_READ) == 0u)
                 continue;
             RemoteSection section;
             section.address = module + header.VirtualAddress;
@@ -370,21 +372,7 @@ namespace
             });
     }
 
-    template <typename T>
-    bool ReadValue(const ReadContext& context, size_t index, T& value)
-    {
-        if (index >= s_requested.size() ||
-            !IsGamePointer(s_requested[index].pointer)) {
-            return false;
-        }
-        const bool succeeded = context.Read(
-            s_requested[index].pointer + 0x58u,
-            &value,
-            sizeof(value));
-        s_requested[index].readFailures = target::convars::policy::NextReadFailureCount(
-            s_requested[index].readFailures, succeeded);
-        return succeeded;
-    }
+
 
     target::convars::Values Refresh(const ReadContext& context)
     {
@@ -406,7 +394,67 @@ namespace
             ResolveConVars(context, nowUs);
         target::convars::Values next;
         if (context.canceled()) return next;
-        next.updatedAtUs = NowUs();
+
+        std::array<std::array<uint8_t, 8>, 11> rawBuffers{};
+        std::array<DWORD, 11> bytesRead{};
+        std::array<bool, 11> valueOk{};
+        const auto expectedSize = [](ValueKind kind) noexcept -> size_t {
+            switch (kind) {
+            case ValueKind::Boolean: return sizeof(uint8_t);
+            case ValueKind::Integer: return sizeof(int);
+            case ValueKind::Float:
+            default:                 return sizeof(float);
+            }
+        };
+
+        if (VMMDLL_SCATTER_HANDLE scatter = mem.CreateScatterHandle()) {
+            bool anyQueued = false;
+            for (size_t index = 0; index < s_requested.size(); ++index) {
+                if (!IsGamePointer(s_requested[index].pointer))
+                    continue;
+                mem.AddScatterReadRequest(
+                    scatter,
+                    s_requested[index].pointer + 0x58u,
+                    rawBuffers[index].data(),
+                    expectedSize(s_requested[index].kind),
+                    &bytesRead[index]);
+                anyQueued = true;
+            }
+            const bool dispatched = !anyQueued || mem.ExecuteReadScatter(scatter);
+            mem.CloseScatterHandle(scatter);
+            for (size_t index = 0; index < s_requested.size(); ++index) {
+                if (!IsGamePointer(s_requested[index].pointer))
+                    continue;
+                const bool ok = dispatched &&
+                    bytesRead[index] == expectedSize(s_requested[index].kind);
+                valueOk[index] = ok;
+                s_requested[index].readFailures = target::convars::policy::NextReadFailureCount(
+                    s_requested[index].readFailures, ok);
+            }
+        } else {
+            for (size_t index = 0; index < s_requested.size(); ++index) {
+                if (context.canceled()) return target::convars::Values{};
+                if (!IsGamePointer(s_requested[index].pointer))
+                    continue;
+                const size_t sz = expectedSize(s_requested[index].kind);
+                const bool ok = context.Read(
+                    s_requested[index].pointer + 0x58u,
+                    rawBuffers[index].data(),
+                    sz);
+                valueOk[index] = ok;
+                s_requested[index].readFailures = target::convars::policy::NextReadFailureCount(
+                    s_requested[index].readFailures, ok);
+            }
+        }
+        if (context.canceled()) return target::convars::Values{};
+
+        const auto readScalar = [&]<typename T>(size_t index, T& out) noexcept {
+            if (!valueOk[index])
+                return false;
+            std::memcpy(&out, rawBuffers[index].data(), sizeof(T));
+            return true;
+        };
+
         float forceSpread = 0.0f;
         uint8_t noSpread = 0;
         float jumpImpulse = 0.0f;
@@ -415,21 +463,21 @@ namespace
         float ctBody = 0.0f;
         float tBody = 0.0f;
         next.accuracyValid =
-            ReadValue(context, 0, forceSpread) && ReadValue(context, 1, noSpread) &&
+            readScalar(0, forceSpread) && readScalar(1, noSpread) &&
             std::isfinite(forceSpread) && forceSpread >= -1.0f &&
             forceSpread <= 1.0f && noSpread <= 1u;
         if (next.accuracyValid) {
             next.weaponAccuracyForceSpread = forceSpread;
             next.weaponAccuracyNoSpread = noSpread != 0u;
         }
-        next.jumpValid = ReadValue(context, 2, jumpImpulse) &&
+        next.jumpValid = readScalar(2, jumpImpulse) &&
             std::isfinite(jumpImpulse) && jumpImpulse >= 50.0f &&
             jumpImpulse <= 1000.0f;
         if (next.jumpValid)
             next.jumpImpulse = jumpImpulse;
         next.damageScaleValid =
-            ReadValue(context, 3, ctHead) && ReadValue(context, 4, tHead) &&
-            ReadValue(context, 5, ctBody) && ReadValue(context, 6, tBody) &&
+            readScalar(3, ctHead) && readScalar(4, tHead) &&
+            readScalar(5, ctBody) && readScalar(6, tBody) &&
             std::isfinite(ctHead) && std::isfinite(tHead) &&
             std::isfinite(ctBody) && std::isfinite(tBody) &&
             ctHead >= 0.0f && ctHead <= 10.0f &&
@@ -446,8 +494,8 @@ namespace
         float ratio = 0.0f;
         int updateRate = 0;
         next.interpolationValid =
-            ReadValue(context, 7, interpolation) && ReadValue(context, 8, ratio) &&
-            ReadValue(context, 9, updateRate) && std::isfinite(interpolation) &&
+            readScalar(7, interpolation) && readScalar(8, ratio) &&
+            readScalar(9, updateRate) && std::isfinite(interpolation) &&
             std::isfinite(ratio) && interpolation >= 0.0f &&
             interpolation <= 0.25f && ratio >= 0.0f && ratio <= 10.0f &&
             updateRate >= 16 && updateRate <= 1024;
@@ -457,12 +505,14 @@ namespace
             next.clientUpdateRate = updateRate;
         }
         float recoilScale = 2.0f;
-        next.recoilScaleValid = ReadValue(context, 10, recoilScale) && std::isfinite(recoilScale) &&
+        next.recoilScaleValid = readScalar(10, recoilScale) && std::isfinite(recoilScale) &&
             recoilScale >= 0.0f && recoilScale <= 10.0f;
         if (next.recoilScaleValid) next.recoilScale = recoilScale;
         next.resolved = next.accuracyValid && next.jumpValid &&
             next.damageScaleValid;
-        return context.canceled() ? target::convars::Values{} : next;
+        if (context.canceled()) return target::convars::Values{};
+        next.updatedAtUs = NowUs();
+        return next;
     }
 
     void ResetResolver()

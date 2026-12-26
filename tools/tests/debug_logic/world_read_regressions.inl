@@ -29,6 +29,8 @@ void TestWorldIdentityReplay()
         DWORD worldDesignerNameReadBytes[capacity] = {};
         const int s_worldCandidateIndices[] = {65, 66};
         const int worldCandidateCount = 2, blockCount = 1, handle = 0, cachedIdentityRefreshCount = 0;
+        const uintptr_t worldBlocks[] = {0x800000};
+        constexpr uintptr_t s_activeEntitySlotSize = 0x70, kEntitySlotMask = 0x1FF;
         constexpr uint16_t kWeaponC4Id = 49;
         const bool worldScanOk = true, bombOnlyWorldMode = false, wantsWorldOwnerHandles = true;
         const bool wantsWorldIdentityData = true, wantsWorldUtilityData = true;
@@ -38,6 +40,7 @@ void TestWorldIdentityReplay()
         const auto needsWorldOwnerRefreshForItemId = [](uint16_t) { return true; };
         const auto rememberEntityClass = [](uint32_t, WorldEntityClass) {};
         const auto executeOptionalScatterRead = [&]() { return mem.Execute(); };
+        const auto timedService = [&](auto batch) { return mem.ExecuteReadScatter(batch); };
         const auto resetWorldScratchSlot = [&](int idx) {
             worldEntities[idx] = worldSceneNodes[idx] = worldIdentities[idx] = worldDesignerNamePtrs[idx] = 0;
             std::memset(worldDesignerNames[idx], 0, sizeof(worldDesignerNames[idx]));
@@ -75,11 +78,12 @@ void TestWorldIdentityReplay()
             mem.shortAddress = 0x100030;
         }
         if (scenario == 4) mem.shortAddress = 0x100040;
+        if (scenario == 4) mem.Set(worldBlocks[0] + 65 * s_activeEntitySlotSize + 0x20, uintptr_t{0x400003});
         #include "../../../src/Features/ESP/DataReader/world_parts/world_read_identity.inl"
         CHECK(worldDetailsReadQueued[65] == 1 && worldDetailsReadQueued[66] == 1);
         CHECK(worldEntityReadComplete[65] == 1 && newEntityCount == 2);
         CHECK(worldBasicDetailsComplete[65] == (scenario != 2 && scenario != 3 && scenario != 5));
-        CHECK(worldBasicDetailsComplete[66] == (scenario != 5));
+        CHECK(worldBasicDetailsComplete[66] == 1u);
         CHECK(dynamicRefreshCount == (scenario == 5 ? 0 : scenario == 2 || scenario == 3 ? 1 : 2));
         CHECK(worldClassKinds[65] == static_cast<uint8_t>(scenario >= 8 ? WorldEntityClass::DroppedWeapon :
             scenario == 4 ? WorldEntityClass::Unknown : WorldEntityClass::SmokeProjectile));

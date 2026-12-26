@@ -27,12 +27,7 @@ namespace
     }
 }
 
-const char* ui::tabs::WebRadarTab::Label() const
-{
-    return "WEBRadar";
-}
-
-void ui::tabs::WebRadarTab::Render(MenuState& state, IStatusSink& statusSink)
+void ui::tabs::WebRadarTab::Render(MenuState&, IStatusSink& statusSink)
 {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 12.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 8.0f));
@@ -43,14 +38,15 @@ void ui::tabs::WebRadarTab::Render(MenuState& state, IStatusSink& statusSink)
         ? wr.listenPort
         : static_cast<uint16_t>(std::clamp(g::webRadarPort, 1025, 65535));
 
-    const std::vector<std::string> lanLinks = ui::menu_utils::BuildLanRadarLinks(effectivePort);
     const std::string localLink = ui::menu_utils::BuildLocalRadarLink(effectivePort);
-    const std::string localQrLink = lanLinks.empty() ? localLink : lanLinks.front();
+    const std::vector<std::string> lanLinks = g::webRadarQrOpen && g::webRadarBindLan && wr.serverListening
+        ? ui::menu_utils::BuildLanRadarLinks(effectivePort) : std::vector<std::string>{};
+    const std::string localQrLink = lanLinks.empty() ? std::string{} : lanLinks.front();
     const std::string webLink = BuildRemoteRadarLink();
 
-    webradar_sections::RenderConnectionSection(state, localLink, webLink, statusSink);
+    webradar_sections::RenderConnectionSection(localLink, webLink, statusSink);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
-    webradar_sections::RenderRemoteSection(state, statusSink);
+    webradar_sections::RenderRemoteSection(statusSink);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
     webradar_sections::RenderQrSection(localQrLink, webLink);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));

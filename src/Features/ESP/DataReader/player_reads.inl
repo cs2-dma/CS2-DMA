@@ -158,8 +158,17 @@
     if (localCrosshairReadValid &&
         localCrosshairEntityIndex > 0 &&
         localCrosshairEntityIndex < 4096) {
-        localCrosshairTargetSlot =
-            findPlayerIndexByEntityHandle(static_cast<uint32_t>(localCrosshairEntityIndex));
+        const uint32_t crosshairHandle = static_cast<uint32_t>(localCrosshairEntityIndex);
+        for (int i = 0; i < 64; ++i) {
+            if (pawns[i] &&
+                esp::data::DoesEntityHandleReferenceIndex(
+                    pawnHandles[i],
+                    crosshairHandle,
+                    kEntityHandleMask)) {
+                localCrosshairTargetSlot = i;
+                break;
+            }
+        }
     }
     auto& itemServices = s_playerReadScratch.itemServices;
     auto& hasDefuserFlags = s_playerReadScratch.hasDefuserFlags;
@@ -200,6 +209,7 @@
     static int s_cachedPlayerMoneys[64] = {};
     static uintptr_t s_cachedDynamicPawns[64] = {};
     static uintptr_t s_cachedItemServices[64] = {};
+    static uintptr_t s_cachedItemServicePawns[64] = {};
     static uint8_t s_cachedHasDefuserFlags[64] = {};
     static uint8_t s_cachedScopedFlags[64] = {};
     static uint8_t s_cachedDefusingFlags[64] = {};
@@ -220,6 +230,7 @@
             memset(s_cachedPlayerMoneys, 0, sizeof(s_cachedPlayerMoneys));
             memset(s_cachedDynamicPawns, 0, sizeof(s_cachedDynamicPawns));
             memset(s_cachedItemServices, 0, sizeof(s_cachedItemServices));
+            memset(s_cachedItemServicePawns, 0, sizeof(s_cachedItemServicePawns));
             memset(s_cachedHasDefuserFlags, 0, sizeof(s_cachedHasDefuserFlags));
             memset(s_cachedScopedFlags, 0, sizeof(s_cachedScopedFlags));
             memset(s_cachedDefusingFlags, 0, sizeof(s_cachedDefusingFlags));
@@ -289,6 +300,10 @@
             spottedMasks[i][0] = 0;
             spottedMasks[i][1] = 0;
         }
+        if (pawns[i] != s_cachedItemServicePawns[i]) {
+            itemServices[i] = 0;
+            hasDefuserFlags[i] = 0;
+        }
         if (!pawns[i]) {
             teams[i] = 0;
             armors[i] = 0;
@@ -349,22 +364,31 @@
     uint64_t incompleteCoreMask = 0;
     uint64_t invalidCoreMask = 0;
     static uint64_t lastCoreRejectTraceUs[64] = {};
+    static uint64_t coreRejectTraceSerial = 0;
+    const uint64_t currentCoreRejectSerial = s_sceneResetSerial.load(std::memory_order_relaxed);
+    if (coreRejectTraceSerial != currentCoreRejectSerial) {
+        coreRejectTraceSerial = currentCoreRejectSerial;
+        std::memset(lastCoreRejectTraceUs, 0, sizeof(lastCoreRejectTraceUs));
+    }
     for (int resolvedIdx = 0; resolvedIdx < playerResolvedSlotCount; ++resolvedIdx) {
         const int slot = playerResolvedSlots[resolvedIdx];
-        if (coreReadPlausible[slot])
+        if (coreReadPlausible[slot]) {
             ++plausibleCoreCount;
-        else if (!coreReadCompleted(slot))
+            continue;
+        }
+        const uint16_t missingFields = coreReadMissingFields(slot);
+        if (missingFields != 0u)
             incompleteCoreMask |= uint64_t{1} << slot;
-        else {
+        else
             invalidCoreMask |= uint64_t{1} << slot;
-            const uint64_t rejectNowUs = TickNowUs();
-            if (lastCoreRejectTraceUs[slot] == 0 || rejectNowUs < lastCoreRejectTraceUs[slot] ||
-                rejectNowUs - lastCoreRejectTraceUs[slot] >= 1000000u) {
-                lastCoreRejectTraceUs[slot] = rejectNowUs;
-                RecordEspEvent({EspEventType::CoreRejected, static_cast<uint8_t>(slot),
-                    static_cast<uint16_t>(esp::data::ResolveCoreRejectionReason(teamLooksValid(teams[slot]),
-                        healths[slot], armors[slot], lifeStates[slot], isValidWorldPos(positions[slot])))});
-            }
+        const uint64_t rejectNowUs = TickNowUs();
+        if (lastCoreRejectTraceUs[slot] == 0 || rejectNowUs < lastCoreRejectTraceUs[slot] ||
+            rejectNowUs - lastCoreRejectTraceUs[slot] >= 1000000u) {
+            lastCoreRejectTraceUs[slot] = rejectNowUs;
+            RecordEspEvent({missingFields != 0u ? EspEventType::CoreIncomplete : EspEventType::CoreRejected,
+                static_cast<uint8_t>(slot), missingFields != 0u ? missingFields :
+                static_cast<uint16_t>(esp::data::ResolveCoreRejectionReason(teamLooksValid(teams[slot]),
+                    healths[slot], armors[slot], lifeStates[slot], isValidWorldPos(positions[slot])))});
         }
     }
     s_playerCoreIncompleteMask.store(incompleteCoreMask, std::memory_order_relaxed);

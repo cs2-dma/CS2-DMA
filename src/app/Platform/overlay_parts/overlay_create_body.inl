@@ -71,6 +71,7 @@
     ImGui::CreateContext();
     s_imguiContextCreated = true;
     ImGuiIO& io = ImGui::GetIO();
+    auto& fontFiles = s_fontFiles.emplace(*io.Fonts);
     static std::string s_imguiIniPath;
     if (s_imguiIniPath.empty()) {
         const auto iniPath = ResolveImGuiIniPath();
@@ -172,31 +173,32 @@
     g::fontOverlayText = nullptr;
     g::fontBarValues = nullptr;
     g::fontUiIcons = nullptr;
+    g::fontState.fontMenuOutline = nullptr;
     g::fontWeaponIcons = nullptr;
     g::fontWeaponIconsSmall = nullptr;
     g::fontWeaponIconsLarge = nullptr;
 
     if (!segoeRegularPath.empty()) {
-        g::fontDefault = io.Fonts->AddFontFromFileTTF(
+        g::fontDefault = fontFiles.AddFontFromFileTTF(
             segoeRegularPath.c_str(),
             baseFontSize,
             nullptr,
             glyphRanges);
     }
     if (!segoeSemiboldPath.empty()) {
-        g::fontUiSemibold = io.Fonts->AddFontFromFileTTF(
+        g::fontUiSemibold = fontFiles.AddFontFromFileTTF(
             segoeSemiboldPath.c_str(),
             baseFontSize,
             nullptr,
             glyphRanges);
-        g::fontUiTitle = io.Fonts->AddFontFromFileTTF(
+        g::fontUiTitle = fontFiles.AddFontFromFileTTF(
             segoeSemiboldPath.c_str(),
             titleFontSize,
             nullptr,
             glyphRanges);
     }
     if (!segoeBoldPath.empty()) {
-        g::fontEspName = io.Fonts->AddFontFromFileTTF(
+        g::fontEspName = fontFiles.AddFontFromFileTTF(
             segoeBoldPath.c_str(),
             std::max(8.0f, g::espNameFontSize),
             nullptr,
@@ -206,7 +208,7 @@
         ImFontConfig overlayTextConfig = {};
         overlayTextConfig.OversampleH = 2;
         overlayTextConfig.OversampleV = 2;
-        g::fontOverlayText = io.Fonts->AddFontFromFileTTF(
+        g::fontOverlayText = fontFiles.AddFontFromFileTTF(
             segoeRegularPath.c_str(),
             18.0f,
             &overlayTextConfig,
@@ -230,7 +232,7 @@
     if (!g::fontOverlayText)
         g::fontOverlayText = g::fontDefault;
     io.FontDefault = g::fontDefault;
-    g::fontBarValues = esp::render::LoadBarValueFont(*io.Fonts, segoeBoldPath.c_str());
+    g::fontBarValues = esp::render::LoadBarValueFont(fontFiles, segoeBoldPath.c_str());
 
     if (!std::filesystem::exists(cjkRegularPath))
         cjkRegularPath.clear();
@@ -252,7 +254,7 @@
         cjkConfig.OversampleH = 1;
         cjkConfig.OversampleV = 1;
         cjkConfig.PixelSnapH = true;
-        io.Fonts->AddFontFromFileTTF(
+        fontFiles.AddFontFromFileTTF(
             fontPath.c_str(),
             fontSize,
             &cjkConfig,
@@ -281,28 +283,9 @@
         mergeCjkGlyphs(g::fontOverlayText, cjkRegularPath, 18.0f);
     }
 
-    const HRSRC iconFontResource =
-        FindResourceW(hInst, ui::icons::kFontResourceName, RT_RCDATA);
-    if (iconFontResource) {
-        const DWORD iconFontSize = SizeofResource(hInst, iconFontResource);
-        const HGLOBAL loadedIconFont = LoadResource(hInst, iconFontResource);
-        void* const iconFontData = loadedIconFont ? LockResource(loadedIconFont) : nullptr;
-        if (iconFontData &&
-            iconFontSize > 0 &&
-            iconFontSize <= static_cast<DWORD>(std::numeric_limits<int>::max())) {
-            ImFontConfig iconCfg = {};
-            iconCfg.FontDataOwnedByAtlas = false;
-            iconCfg.OversampleH = 2;
-            iconCfg.OversampleV = 2;
-            iconCfg.PixelSnapH = true;
-            g::fontUiIcons = io.Fonts->AddFontFromMemoryTTF(
-                iconFontData,
-                static_cast<int>(iconFontSize),
-                20.0f,
-                &iconCfg,
-                ui::icons::kGlyphRanges);
-        }
-    }
+    g::fontUiIcons = ui::icons::LoadFont(io, ui::icons::kFontResourceName, ui::icons::kGlyphRanges);
+    g::fontState.fontMenuOutline = ui::icons::LoadFont(io, ui::icons::kOutlineResourceName, ui::icons::kOutlineRanges);
+    g::fontState.menuLogoRect = ui::icons::LoadBrand(io);
 
     ImFontConfig weaponCfg = {};
     weaponCfg.PixelSnapH = true;

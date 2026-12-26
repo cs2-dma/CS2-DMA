@@ -59,13 +59,6 @@
     };
 
     auto tryResolveEngineState = [&]() -> bool {
-        if (!engine2Base)
-            engine2Base = mem.GetModuleBase("engine2.dll");
-        if (!engine2Base || ofs.dwNetworkGameClient <= 0)
-            return false;
-
-        g::engine2Base = engine2Base;
-
         const std::ptrdiff_t signOffsets[3] = {
             ofs.dwNetworkGameClient_signOnState,
             static_cast<std::ptrdiff_t>(0x230),
@@ -79,6 +72,27 @@
         DWORD rootBytes = 0;
         DWORD signBytes[3] = {};
         DWORD localSlotBytes = 0, maxClientsBytes = 0, backgroundBytes = 0;
+        auto recordReadFailure = [&](const char* stage) {
+            char detail[96] = {};
+            std::snprintf(detail, sizeof(detail),
+                "root=%lu ptr=0x%llX sign=%lu/%d max=%lu/%d bg=%lu/%u",
+                static_cast<unsigned long>(rootBytes), static_cast<unsigned long long>(networkGameClient),
+                static_cast<unsigned long>(signBytes[0]), signOnCandidates[0],
+                static_cast<unsigned long>(maxClientsBytes), rawMaxClients,
+                static_cast<unsigned long>(backgroundBytes), static_cast<unsigned>(rawBackgroundMap));
+            RecordEngineReadFailure({.action = stage, .reason = detail});
+        };
+        auto failRead = [&](const char* stage) {
+            s_zeroNetworkGameClientSinceUs = 0;
+            s_nonLiveSignOnSinceUs = 0;
+            recordReadFailure(stage);
+            return false;
+        };
+        if (!engine2Base)
+            engine2Base = mem.GetModuleBase("engine2.dll");
+        if (!engine2Base || ofs.dwNetworkGameClient <= 0)
+            return failRead("module_or_offset");
+        g::engine2Base = engine2Base;
         const uintptr_t speculativeNetworkGameClient =
             isLikelyGamePointer(s_cachedNetworkGameClient)
                 ? s_cachedNetworkGameClient
@@ -88,7 +102,7 @@
             if (!s_engineScatterHandle)
                 s_engineScatterHandle = CreateTrackedScatterHandle(mem);
             if (!s_engineScatterHandle)
-                return false;
+                return failRead("handle_create");
             mem.AddScatterReadRequest(
                 s_engineScatterHandle,
                 engine2Base + ofs.dwNetworkGameClient,
@@ -133,7 +147,7 @@
             if (!mem.ExecuteReadScatter(s_engineScatterHandle)) {
                 CloseTrackedScatterHandle(mem, s_engineScatterHandle);
                 s_engineScatterHandle = nullptr;
-                return false;
+                recordReadFailure("root_batch");
             }
             dependentStateRead =
                 speculativeNetworkGameClient != 0 &&
@@ -142,9 +156,10 @@
 
         // A zero-filled partial root is not evidence of a disconnect.
         if (rootBytes != sizeof(networkGameClient))
-            return false;
+            return failRead("root_incomplete");
 
         if (networkGameClient == 0) {
+            s_nonLiveSignOnSinceUs = 0;
             const bool requireZeroConfirmation =
                 s_cachedEngineResolved &&
                 (s_cachedEngineInGame || s_cachedEngineSignOnState == 6);
@@ -171,8 +186,7 @@
         }
 
         if (!isLikelyGamePointer(networkGameClient)) {
-            s_zeroNetworkGameClientSinceUs = 0;
-            return false;
+            return failRead("root_invalid");
         }
         s_zeroNetworkGameClientSinceUs = 0;
 
@@ -180,7 +194,7 @@
             if (!s_engineScatterHandle)
                 s_engineScatterHandle = CreateTrackedScatterHandle(mem);
             if (!s_engineScatterHandle)
-                return false;
+                return failRead("dependent_handle");
 
             std::fill(std::begin(signOnCandidates), std::end(signOnCandidates), -1);
             std::fill(std::begin(signBytes), std::end(signBytes), 0);
@@ -203,12 +217,12 @@
             if (!mem.ExecuteReadScatter(s_engineScatterHandle)) {
                 CloseTrackedScatterHandle(mem, s_engineScatterHandle);
                 s_engineScatterHandle = nullptr;
-                return false;
+                recordReadFailure("dependent_batch");
             }
         }
 
         if (signOffsets[0] > 0 && signBytes[0] != sizeof(int32_t))
-            return false; // A short configured-field read is not an offset migration.
+            return failRead("signon_incomplete");
         const int32_t signOnValue = esp::data::SelectSignOnStateCandidate(
             signBytes[0] == sizeof(int32_t) ? signOnCandidates[0] : -1,
             signBytes[1] == sizeof(int32_t) ? signOnCandidates[1] : -1,
@@ -218,7 +232,7 @@
             s_cachedEngineInGame);
         if (!esp::data::IsCompleteEngineActivitySample(
                 signOnValue, rawMaxClients, rawBackgroundMap, maxClientsBytes, backgroundBytes))
-            return false;
+            return failRead("activity_invalid");
 
         engineSignonResolved = true;
         engineSignonState = signOnValue;
@@ -256,7 +270,7 @@
         return true;
     };
 
-    constexpr uint64_t kEngineResolveInGameIntervalUs = 12000;
+    constexpr uint64_t kEngineResolveInGameIntervalUs = 20000;
     constexpr uint64_t kEngineResolveIdleIntervalUs = 30000;
     const uint64_t engineResolveIntervalUs =
         (s_cachedEngineResolved && s_cachedEngineInGame)
@@ -371,7 +385,8 @@
             s_cachedNetworkGameClient,
             s_dmaSessionGeneration.load(std::memory_order_relaxed),
             engineNowUs,
-            engineSignonResolved && engineSignonMenu);
+            engineSignonResolved && engineSignonMenu,
+            engineSignonResolved);
         if (transition.transition) {
             handleSceneTransition(
                 esp::data::SceneTransitionReasonName(transition.reason),

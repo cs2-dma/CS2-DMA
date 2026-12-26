@@ -25,41 +25,6 @@ namespace
         GrenadeHelper,
     };
 
-    void PushSettingsWindowStyle()
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 8.0f));
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.16f, 0.24f, 0.36f, 0.82f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.07f, 0.10f, 0.15f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.10f, 0.14f, 0.21f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.20f, 0.48f, 1.0f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.20f, 0.48f, 1.0f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.055f, 0.085f, 0.125f, 0.98f));
-        ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(0.035f, 0.055f, 0.085f, 0.98f));
-    }
-
-    void PopSettingsWindowStyle()
-    {
-        ImGui::PopStyleColor(10);
-        ImGui::PopStyleVar(4);
-    }
-
-    void DrawSettingsWindowHeader()
-    {
-        const ImVec2 linePos = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddRectFilled(
-            linePos,
-            ImVec2(linePos.x + ImGui::GetContentRegionAvail().x, linePos.y + 1.0f),
-            ui::widgets::ColorU32(52, 105, 186, 138),
-            1.0f);
-        ImGui::Spacing();
-        ImGui::Spacing();
-    }
 
     bool DrawFeatureRow(
         const char* id,
@@ -77,61 +42,8 @@ namespace
             50.0f,
             enabled && *enabled,
             enabled && *enabled ? 255 : 210);
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImVec2 iconMin(row.min.x + 14.0f, row.min.y + 15.0f);
-        (void)ui::icons::DrawCentered(
-            drawList,
-            g::fontUiIcons,
-            icon,
-            iconMin,
-            20.0f,
-            18.0f,
-            ui::widgets::ColorU32(174, 196, 225, 238));
-        drawList->AddText(
-            ImVec2(row.min.x + 48.0f, row.min.y + (row.height - ImGui::GetFontSize()) * 0.5f),
-            ui::widgets::ColorU32(226, 234, 246, enabled && *enabled ? 255 : 210),
-            app::localization::Get(label));
-
-        ImGui::SetCursorScreenPos(ImVec2(row.max.x - (showSettings ? 88.0f : 50.0f), row.min.y + 15.0f));
-        ui::widgets::ToggleSwitch("toggle", enabled);
-
-        bool settingsClicked = false;
-        if (showSettings) {
-            ImGui::SetCursorScreenPos(ImVec2(row.max.x - 38.0f, row.min.y + 12.0f));
-            ImGui::InvisibleButton("##settings", ImVec2(26.0f, 26.0f));
-            settingsClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-            const bool settingsHovered = ImGui::IsItemHovered();
-            if (settingsHovered)
-                ImGui::SetItemTooltip("%s", KEVQ_TR("Feature settings"));
-            const ImVec2 buttonMin = ImGui::GetItemRectMin();
-            const ImVec2 buttonMax = ImGui::GetItemRectMax();
-            if (settingsSelected || settingsHovered) {
-                drawList->AddRectFilled(
-                    buttonMin,
-                    buttonMax,
-                    settingsSelected
-                        ? ui::widgets::ColorU32(17, 45, 83, 235)
-                        : ui::widgets::ColorU32(15, 27, 42, 225),
-                    7.0f);
-                drawList->AddRect(
-                    buttonMin,
-                    buttonMax,
-                    settingsSelected
-                        ? ui::widgets::ColorU32(65, 132, 238, 205)
-                        : ui::widgets::ColorU32(72, 91, 116, 145),
-                    7.0f,
-                    0,
-                    0.8f);
-            }
-            (void)ui::icons::DrawCentered(
-                drawList,
-                g::fontUiIcons,
-                ui::icons::Icon::Sliders,
-                buttonMin,
-                26.0f,
-                16.0f,
-                ui::widgets::ColorU32(188, 208, 235, settingsSelected ? 255 : 205));
-        }
+        const bool settingsClicked = ui::widgets::FeatureControls(
+            row, label, enabled, icon, g::fontUiIcons, settingsSelected, showSettings);
         ui::widgets::EndControlRow(row);
         return settingsClicked;
     }
@@ -183,10 +95,10 @@ namespace
             ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs);
 
         ImGui::SeparatorText(KEVQ_TR("Categories"));
-        if (ImGui::Button(KEVQ_TR("Select All"), ImVec2(112.0f, 30.0f)))
+        if (ui::widgets::Button(KEVQ_TR("Select All"), ImVec2(112.0f, 30.0f)))
             SetAllDroppedItemsEnabled(true);
         ImGui::SameLine();
-        if (ImGui::Button(KEVQ_TR("Clear All"), ImVec2(112.0f, 30.0f)))
+        if (ui::widgets::Button(KEVQ_TR("Clear All"), ImVec2(112.0f, 30.0f)))
             SetAllDroppedItemsEnabled(false);
 
         if (ImGui::BeginTable(
@@ -265,11 +177,6 @@ namespace
     }
 }
 
-const char* ui::tabs::WorldTab::Label() const
-{
-    return "World";
-}
-
 void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
 {
     (void)state;
@@ -278,9 +185,10 @@ void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
     ImGui::BeginChild("##worldchild", ImVec2(0, 0), ImGuiChildFlags_Borders);
 
     static WorldSettingsPanel activePanel = WorldSettingsPanel::None;
+    const bool stacked = ImGui::GetContentRegionAvail().x < 540.0f;
     if (ImGui::BeginTable(
             "##world_features",
-            2,
+            stacked ? 1 : 2,
             ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
@@ -294,7 +202,7 @@ void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
                 ? WorldSettingsPanel::None
                 : WorldSettingsPanel::WorldEsp;
         }
-        ImGui::TableSetColumnIndex(1);
+        ImGui::TableNextColumn();
         if (DrawFeatureRow(
                 "dropped_items",
                 "Dropped Items",
@@ -326,15 +234,17 @@ void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
     if (activePanel == WorldSettingsPanel::None)
         return;
 
-    const ImVec2 parentPos = ImGui::GetWindowPos();
-    ImGui::SetNextWindowPos(ImVec2(parentPos.x + 550.0f, parentPos.y), ImGuiCond_FirstUseEver);
-    if (activePanel == WorldSettingsPanel::GrenadeHelper)
-        ImGui::SetNextWindowSizeConstraints(ImVec2(760.0f, 0.0f), ImVec2(920.0f, FLT_MAX));
-    else if (activePanel == WorldSettingsPanel::DroppedItems)
-        ImGui::SetNextWindowSizeConstraints(ImVec2(480.0f, 0.0f), ImVec2(620.0f, FLT_MAX));
-    else
-        ImGui::SetNextWindowSizeConstraints(ImVec2(380.0f, 0.0f), ImVec2(560.0f, FLT_MAX));
-    PushSettingsWindowStyle();
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const auto screen = viewport->WorkSize;
+    const auto widths = activePanel == WorldSettingsPanel::GrenadeHelper ? ImVec2(760, 920) :
+        activePanel == WorldSettingsPanel::DroppedItems ? ImVec2(480, 620) : ImVec2(380, 560);
+    const float maxWidth = std::clamp(screen.x - 16.0f, 1.0f, widths.y);
+    const float startX = std::min(ImGui::GetWindowPos().x + 550.f,
+        viewport->WorkPos.x + std::max(8.f,screen.x-maxWidth-8.f));
+    ImGui::SetNextWindowPos({startX,viewport->GetWorkCenter().y}, ImGuiCond_Appearing, {0,0.5f});
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(widths.x, maxWidth), 0.0f),
+        ImVec2(maxWidth, std::max(1.0f, screen.y - 16.0f)));
+    const ui::widgets::PanelStyle style;
 
     bool open = true;
     if (activePanel == WorldSettingsPanel::WorldEsp) {
@@ -344,18 +254,13 @@ void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
             sizeof(title),
             "%s###world_esp_settings_window",
             KEVQ_TR("World ESP Settings"));
-        if (ImGui::Begin(title, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
-            DrawSettingsWindowHeader();
+        if (ui::widgets::BeginPanel(title, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::BeginDisabled(!g::espWorld);
             ui::widgets::ToggleRow("projectiles", "Projectiles", &g::espWorldProjectiles);
             ui::widgets::ToggleRow("smoke_timer", "Smoke Timer", &g::espWorldSmokeTimer);
-            ImGui::BeginDisabled(!g::espWorldSmokeTimer);
-            ui::widgets::ColorRow("smoke_timer_color", "Smoke Timer Color", g::espWorldSmokeTimerColor, ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs);
-            ImGui::EndDisabled();
+            ui::widgets::ColorRow("smoke_timer_color", "Smoke Label Color", g::espWorldSmokeTimerColor, ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs);
             ui::widgets::ToggleRow("molotov_timer", "Molotov Timer", &g::espWorldInfernoTimer);
-            ImGui::BeginDisabled(!g::espWorldInfernoTimer);
-            ui::widgets::ColorRow("molotov_timer_color", "Molotov Timer Color", g::espWorldInfernoTimerColor, ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs);
-            ImGui::EndDisabled();
+            ui::widgets::ColorRow("molotov_timer_color", "Molotov Label Color", g::espWorldInfernoTimerColor, ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs);
             ui::widgets::ToggleRow("decoy_timer", "Decoy Timer", &g::espWorldDecoyTimer);
             ui::widgets::ColorRow("world_color", "World Color", g::espWorldColor, ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_NoInputs);
             ImGui::EndDisabled();
@@ -368,12 +273,11 @@ void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
             sizeof(title),
             "%s###dropped_items_settings_window",
             KEVQ_TR("Dropped Items Settings"));
-        if (ImGui::Begin(
+        if (ui::widgets::BeginPanel(
                 title,
                 &open,
                 ImGuiWindowFlags_NoCollapse |
                     ImGuiWindowFlags_AlwaysAutoResize)) {
-            DrawSettingsWindowHeader();
             DrawDroppedItemsSettings();
         }
         ImGui::End();
@@ -384,16 +288,15 @@ void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
             sizeof(title),
             "%s###grenade_helper_settings_window",
             KEVQ_TR("Grenade Helper Settings"));
-        if (ImGui::Begin(title, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
-            DrawSettingsWindowHeader();
-            if (ImGui::BeginTabBar("##grenade_helper_tabs")) {
-                if (ImGui::BeginTabItem(KEVQ_TR("Options"))) {
+        if (ui::widgets::BeginPanel(title, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (ui::widgets::BeginPanelTabs("##grenade_helper_tabs")) {
+                if (ui::widgets::BeginPanelTab(KEVQ_TR("Options"))) {
                     ImGui::BeginDisabled(!g::grenadeHelperEnabled);
                     world::grenade_helper::RenderSettings(statusSink);
                     ImGui::EndDisabled();
                     ImGui::EndTabItem();
                 }
-                if (ImGui::BeginTabItem(KEVQ_TR("Lineups"))) {
+                if (ui::widgets::BeginPanelTab(KEVQ_TR("Lineups"))) {
                     world::grenade_helper::RenderSpotList(statusSink);
                     ImGui::EndTabItem();
                 }
@@ -405,5 +308,4 @@ void ui::tabs::WorldTab::Render(MenuState& state, IStatusSink& statusSink)
 
     if (!open)
         activePanel = WorldSettingsPanel::None;
-    PopSettingsWindowStyle();
 }

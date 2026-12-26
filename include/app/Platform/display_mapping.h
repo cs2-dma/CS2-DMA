@@ -13,6 +13,8 @@ namespace app::display {
         float y = 0.0f;
         float width = 1.0f;
         float height = 1.0f;
+
+        bool operator==(const MappingSettings&) const = default;
     };
 
     struct HudSettings {
@@ -25,6 +27,8 @@ namespace app::display {
         float scale = 1.0f;
         float safeX = 1.0f;
         float safeY = 1.0f;
+
+        bool operator==(const HudSettings&) const = default;
     };
 
     struct Rect {

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <emmintrin.h>
 #include <string>
 #include <string_view>
 
@@ -73,36 +74,190 @@ namespace esp::render {
         }
     };
 
+    inline bool ProjectUnclippedPoint(const Vector3& point, const view_matrix_t& matrix,
+        float width, float height, ScreenPos& screen) noexcept {
+        screen = {};
+        if (!IsFiniteVec(point) || !std::isfinite(width) || !std::isfinite(height) ||
+            width <= 1 || height <= 1) return false;
+        const double w = static_cast<double>(matrix[3][0])*point.x +
+            static_cast<double>(matrix[3][1])*point.y + static_cast<double>(matrix[3][2])*point.z + matrix[3][3];
+        if (!std::isfinite(w) || w < 0.001) return false;
+        const double x = static_cast<double>(matrix[0][0])*point.x +
+            static_cast<double>(matrix[0][1])*point.y + static_cast<double>(matrix[0][2])*point.z + matrix[0][3];
+        const double y = static_cast<double>(matrix[1][0])*point.x +
+            static_cast<double>(matrix[1][1])*point.y + static_cast<double>(matrix[1][2])*point.z + matrix[1][3];
+        screen = {static_cast<float>((1 + x/w)*width*0.5),
+            static_cast<float>((1 - y/w)*height*0.5), true};
+        return std::isfinite(screen.x) && std::isfinite(screen.y);
+    }
+
+    inline bool ProjectPlayerExtent(const Vector3& head, const Vector3& feet,
+        const view_matrix_t& matrix, float width, float height,
+        ScreenPos& screenHead, ScreenPos& screenFeet) noexcept {
+        if (!ProjectUnclippedPoint(head,matrix,width,height,screenHead) ||
+            !ProjectUnclippedPoint(feet,matrix,width,height,screenFeet)) return false;
+        const float projectedHeight = screenFeet.y-screenHead.y;
+        const float halfWidth = projectedHeight*0.25f;
+        return std::isfinite(projectedHeight) && projectedHeight > 0 &&
+            screenFeet.y >= 0 && screenHead.y <= height &&
+            screenHead.x+halfWidth >= 0 && screenHead.x-halfWidth <= width;
+    }
+
+    inline bool ProjectWorldBounds(const Vector3& origin, const Vector3& mins,
+        const Vector3& maxs, const view_matrix_t& matrix, float width, float height,
+        ScreenPos& lower, ScreenPos& upper) noexcept {
+        if (!IsFiniteVec(origin) || !IsFiniteVec(mins) || !IsFiniteVec(maxs) ||
+            mins.x >= maxs.x || mins.y >= maxs.y || mins.z >= maxs.z ||
+            !std::isfinite(width) || !std::isfinite(height) || width <= 1 || height <= 1) return false;
+        std::array<std::array<double,3>,8> corners{};
+        for (int i=0; i<8; ++i) {
+            const Vector3 p = origin + Vector3{(i&1) ? maxs.x : mins.x,
+                (i&2) ? maxs.y : mins.y, (i&4) ? maxs.z : mins.z};
+            for (int j=0; j<3; ++j) {
+                const int row = j==2 ? 3 : j;
+                corners[i][j] = static_cast<double>(matrix[row][0])*p.x +
+                    static_cast<double>(matrix[row][1])*p.y +
+                    static_cast<double>(matrix[row][2])*p.z + matrix[row][3];
+                if (!std::isfinite(corners[i][j])) return false;
+            }
+        }
+        double minX=width, minY=height, maxX=0, maxY=0;
+        bool projected=false;
+        const auto accumulate = [&](const std::array<double,3>& p) {
+            const double x=(1+p[0]/p[2])*width*0.5, y=(1-p[1]/p[2])*height*0.5;
+            minX=std::min(minX,x); minY=std::min(minY,y);
+            maxX=std::max(maxX,x); maxY=std::max(maxY,y); projected=true;
+        };
+        constexpr double nearW=0.001;
+        for (int i=0; i<8; ++i) {
+            const auto& a=corners[i];
+            if (a[2]>=nearW) accumulate(a);
+            for (int bit=1; bit<=4; bit*=2) {
+                if ((i&bit)!=0) continue;
+                const auto& b=corners[i|bit];
+                if ((a[2]<nearW)==(b[2]<nearW)) continue;
+                const double t=(nearW-a[2])/(b[2]-a[2]);
+                accumulate({a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,nearW});
+            }
+        }
+        if (!projected || maxX<=0 || minX>=width || maxY<=0 || minY>=height) return false;
+        lower={static_cast<float>(std::max(0.0,minX)),static_cast<float>(std::max(0.0,minY)),true};
+        upper={static_cast<float>(std::min<double>(width,maxX)),static_cast<float>(std::min<double>(height,maxY)),true};
+        return upper.x>lower.x && upper.y>lower.y;
+    }
+
+    struct ClipSpacePoint {
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        bool valid = false;
+    };
+
+    struct ViewMatrixColumns {
+        __m128 col0{};
+        __m128 col1{};
+        __m128 col2{};
+        __m128 col3{};
+
+        static ViewMatrixColumns FromMatrix(const view_matrix_t& m) noexcept {
+            ViewMatrixColumns cols;
+            cols.col0 = _mm_set_ps(m[3][0], 0.0f, m[1][0], m[0][0]);
+            cols.col1 = _mm_set_ps(m[3][1], 0.0f, m[1][1], m[0][1]);
+            cols.col2 = _mm_set_ps(m[3][2], 0.0f, m[1][2], m[0][2]);
+            cols.col3 = _mm_set_ps(m[3][3], 0.0f, m[1][3], m[0][3]);
+            return cols;
+        }
+    };
+
+    inline void ProjectBoneClipAndScreen(const Vector3& point, const ViewMatrixColumns& cols,
+        float width, float height, ClipSpacePoint& outClip, ScreenPos& outScreen) noexcept {
+        outClip = {};
+        outScreen = {};
+        if (!IsFiniteVec(point))
+            return;
+        const __m128 px = _mm_set1_ps(point.x);
+        const __m128 py = _mm_set1_ps(point.y);
+        const __m128 pz = _mm_set1_ps(point.z);
+        __m128 clip = _mm_mul_ps(cols.col0, px);
+        clip = _mm_add_ps(clip, _mm_mul_ps(cols.col1, py));
+        clip = _mm_add_ps(clip, _mm_mul_ps(cols.col2, pz));
+        clip = _mm_add_ps(clip, cols.col3);
+        alignas(16) float v[4];
+        _mm_store_ps(v, clip);
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[3]))
+            return;
+        outClip = {v[0], v[1], v[3], true};
+        if (v[3] >= 0.001f && std::isfinite(width) && std::isfinite(height)) {
+            const float invW = 1.0f / v[3];
+            const float sx = width * 0.5f + 0.5f * (v[0] * invW) * width;
+            const float sy = height * 0.5f - 0.5f * (v[1] * invW) * height;
+            if (std::isfinite(sx) && std::isfinite(sy)) {
+                outScreen = {
+                    sx,
+                    sy,
+                    sx >= -64.0f && sx <= (width + 64.0f) &&
+                        sy >= -64.0f && sy <= (height + 64.0f)
+                };
+            }
+        }
+    }
+
+    inline bool ClipProjectedClipPoints(const ClipSpacePoint& ca, const ClipSpacePoint& cb,
+        float width, float height, ScreenPos& pa, ScreenPos& pb) noexcept {
+        if (!ca.valid || !cb.valid || !std::isfinite(width) || !std::isfinite(height) ||
+            width <= 1.0f || height <= 1.0f) {
+            return false;
+        }
+        const double ax = ca.x, ay = ca.y, aw = ca.w;
+        const double bx = cb.x, by = cb.y, bw = cb.w;
+        const double da[5] = {aw - 0.001, aw + ax, aw - ax, aw + ay, aw - ay};
+        const double db[5] = {bw - 0.001, bw + bx, bw - bx, bw + by, bw - by};
+        double lo = 0.0, hi = 1.0;
+        for (int n = 0; n < 5; ++n) {
+            if (da[n] < 0.0 && db[n] < 0.0) return false;
+            if ((da[n] < 0.0) != (db[n] < 0.0)) {
+                const double t = da[n] / (da[n] - db[n]);
+                if (da[n] < 0.0) lo = std::max(lo, t); else hi = std::min(hi, t);
+            }
+        }
+        if (lo > hi) return false;
+        const auto project = [&](double t) {
+            const double w = aw + (bw - aw) * t;
+            return ScreenPos{
+                static_cast<float>((1.0 + (ax + (bx - ax) * t) / w) * width * 0.5),
+                static_cast<float>((1.0 - (ay + (by - ay) * t) / w) * height * 0.5),
+                true
+            };
+        };
+        pa = project(lo);
+        pb = project(hi);
+        return std::isfinite(pa.x) && std::isfinite(pa.y) && std::isfinite(pb.x) && std::isfinite(pb.y);
+    }
+
     inline bool ClipProjectedSegment(const Vector3& a, const Vector3& b,
         const view_matrix_t& matrix, float width, float height, ScreenPos& pa, ScreenPos& pb) {
         if (!IsFiniteVec(a) || !IsFiniteVec(b) || !std::isfinite(width) || !std::isfinite(height) ||
             width <= 1 || height <= 1) return false;
         const auto clip = [&](const Vector3& p) {
-            return std::array<double, 3>{
-                matrix[0][0]*p.x + matrix[0][1]*p.y + matrix[0][2]*p.z + matrix[0][3],
-                matrix[1][0]*p.x + matrix[1][1]*p.y + matrix[1][2]*p.z + matrix[1][3],
-                matrix[3][0]*p.x + matrix[3][1]*p.y + matrix[3][2]*p.z + matrix[3][3]};
+            return ClipSpacePoint{
+                static_cast<float>(static_cast<double>(matrix[0][0]) * p.x +
+                    static_cast<double>(matrix[0][1]) * p.y +
+                    static_cast<double>(matrix[0][2]) * p.z + matrix[0][3]),
+                static_cast<float>(static_cast<double>(matrix[1][0]) * p.x +
+                    static_cast<double>(matrix[1][1]) * p.y +
+                    static_cast<double>(matrix[1][2]) * p.z + matrix[1][3]),
+                static_cast<float>(static_cast<double>(matrix[3][0]) * p.x +
+                    static_cast<double>(matrix[3][1]) * p.y +
+                    static_cast<double>(matrix[3][2]) * p.z + matrix[3][3]),
+                true};
         };
-        const auto ca = clip(a), cb = clip(b);
-        for (int n = 0; n < 3; ++n) if (!std::isfinite(ca[n]) || !std::isfinite(cb[n])) return false;
-        const std::array<double, 5> da = {ca[2] - 0.001, ca[2]+ca[0], ca[2]-ca[0], ca[2]+ca[1], ca[2]-ca[1]};
-        const std::array<double, 5> db = {cb[2] - 0.001, cb[2]+cb[0], cb[2]-cb[0], cb[2]+cb[1], cb[2]-cb[1]};
-        double lo = 0, hi = 1;
-        for (int n = 0; n < 5; ++n) {
-            if (da[n] < 0 && db[n] < 0) return false;
-            if ((da[n] < 0) != (db[n] < 0)) {
-                const double t = da[n] / (da[n] - db[n]);
-                if (da[n] < 0) lo = std::max(lo, t); else hi = std::min(hi, t);
-            }
+        const ClipSpacePoint ca = clip(a);
+        const ClipSpacePoint cb = clip(b);
+        if (!std::isfinite(ca.x) || !std::isfinite(ca.y) || !std::isfinite(ca.w) ||
+            !std::isfinite(cb.x) || !std::isfinite(cb.y) || !std::isfinite(cb.w)) {
+            return false;
         }
-        if (lo > hi) return false;
-        const auto project = [&](double t) {
-            const double w = ca[2] + (cb[2]-ca[2])*t;
-            return ScreenPos{static_cast<float>((1 + (ca[0]+(cb[0]-ca[0])*t)/w)*width*0.5),
-                static_cast<float>((1 - (ca[1]+(cb[1]-ca[1])*t)/w)*height*0.5), true};
-        };
-        pa = project(lo); pb = project(hi);
-        return std::isfinite(pa.x) && std::isfinite(pa.y) && std::isfinite(pb.x) && std::isfinite(pb.y);
+        return ClipProjectedClipPoints(ca, cb, width, height, pa, pb);
     }
 
     inline Vector3 PoseRenderOffset(const Vector3& anchor, bool valid,

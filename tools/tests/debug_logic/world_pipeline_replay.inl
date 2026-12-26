@@ -4,13 +4,36 @@ struct WorldPipelineReplay {
         uintptr_t partialAddress = 0;
         size_t partialBytes = 0;
         uintptr_t unreadablePage = 0;
+        bool denseSlotPagesAvailable = false;
+        bool failAll = false;
         void AddScatterReadRequest(int handle, uintptr_t address, void* output, size_t size, DWORD* completed) {
             ++readCounts[address];
             PlayerRepairReplay::Reader::AddScatterReadRequest(handle, address, output, size, completed);
         }
         bool Execute() {
             ++batches;
+            if (failAll) {
+                requests.clear();
+                return false;
+            }
             for (const auto& request : requests) {
+                if (denseSlotPagesAvailable && request.size > sizeof(uintptr_t) &&
+                    request.address >= 0x200000 && request.address + request.size <= 0x220000) {
+                    if ((shortAddress >= request.address && shortAddress < request.address + request.size) ||
+                        (partialAddress >= request.address && partialAddress < request.address + request.size) ||
+                        ((request.address & ~uintptr_t{4095}) == unreadablePage))
+                        continue;
+                    auto* bytes = static_cast<uint8_t*>(request.output);
+                    std::memset(bytes, 0, request.size);
+                    auto next = memory.lower_bound(request.address);
+                    for (; next != memory.end() && next->first < request.address + request.size; ++next) {
+                        const auto offset = static_cast<size_t>(next->first - request.address);
+                        std::memcpy(bytes + offset, next->second.data(),
+                            (std::min)(request.size - offset, next->second.size()));
+                    }
+                    *request.completed = static_cast<DWORD>(request.size);
+                    continue;
+                }
                 auto found = memory.upper_bound(request.address);
                 if (found == memory.begin()) continue;
                 --found;
@@ -50,6 +73,10 @@ struct WorldPipelineReplay {
     std::atomic<uint64_t> s_worldTrackedEntityCountStat{}, s_worldCandidateCountStat{};
     std::atomic<uint64_t> s_worldUtilityCandidateCountStat{}, s_worldClassifiedCandidateCountStat{};
     std::atomic<uint64_t> s_worldIdentityPendingCountStat{}, s_worldReadCountsStat{}, s_worldReadDemandStat{};
+    std::atomic<uint64_t> s_worldInfernoReadsStat{};
+    std::array<std::atomic<uint64_t>, 6> s_worldReadScheduleStats{};
+    esp::data::WorldReadReservation worldReadReservation{};
+    std::atomic<uint32_t> s_worldInfernoProbeStat{};
     std::atomic<uint64_t> s_lastWorldScanCommittedUs{}, s_worldMarkerCapacityDropsStat{};
     std::atomic<uint64_t> s_worldMarkerReadGapHoldsStat{}, s_worldPositionReadMissesStat{};
     uintptr_t s_worldEntityRefs[8192]{};
@@ -143,6 +170,8 @@ struct WorldPipelineReplay {
     bool wantsEspBombInfo = false, wantsRadarShowBomb = false;
     bool bombDroppedByRules = false, bombPlantedByRules = false, bombRoundChangedThisTick = false;
     bool weaponC4PosValid = false;
+    uintptr_t observedPlantedC4Entity = 0;
+    bool observedWideBombDiscovery = false;
     uintptr_t entityList = 0x100000, weaponC4Entity = 0;
     Vector3 weaponC4WorldPos{};
     bool _playerHierarchyActiveTick = false, _playerAuxActiveTick = false;
@@ -158,9 +187,11 @@ struct WorldPipelineReplay {
     struct Debug { bool Enabled(unsigned) const { return false; } } narrowDebug;
     template<class... Args> void DmaLogPrintf(const char*, Args...) {}
     void logUpdateDataIssue(const char*, const char*) {}
-    void SetSubsystemUnknown(RuntimeSubsystem) {}
-    void MarkSubsystemHealthy(RuntimeSubsystem, uint64_t) {}
-    void MarkSubsystemDegraded(RuntimeSubsystem, uint64_t) {}
+    int worldHealth = 0;
+    uint64_t worldLastGoodUs = 0;
+    void SetSubsystemUnknown(RuntimeSubsystem) { worldHealth = 0; worldLastGoodUs = 0; }
+    void MarkSubsystemHealthy(RuntimeSubsystem, uint64_t stamp) { worldHealth = 1; worldLastGoodUs = stamp; }
+    void MarkSubsystemDegraded(RuntimeSubsystem, uint64_t) { worldHealth = -1; }
     int findPlayerIndexByEntityHandle(uint32_t) const { return -1; }
     bool executeOptionalScatterRead() { return mem.Execute(); }
     bool isLikelyGamePointer(uintptr_t pointer) const { return pointer >= 0x10000; }
@@ -257,7 +288,7 @@ struct WorldPipelineReplay {
         ofs.C_Inferno_m_firePositions = 0x200;
         for (int b = 0; b < 2; ++b)
             mem.Set(entityList + 0x10 + b * 8, uintptr_t{0x200000u + b * 0x10000u});
-        for (int slot = 64; slot <= highestEntityIndex; ++slot)
+        for (int slot = esp::data::kFirstWorldEntitySlot; slot <= highestEntityIndex; ++slot)
             mem.Set(0x200000 + (slot >> 9) * 0x10000 + (slot & 0x1FF) * s_activeEntitySlotSize, uintptr_t{0});
         AddEntity(65, "smokegrenade_projectile", 45);
         AddEntity(66, "inferno", 65535);
@@ -284,7 +315,16 @@ struct WorldPipelineReplay {
         s_lastStableGameTimeUs = nowUs;
         WorldMarker scannedMarkers[esp::data::kWorldMarkerScratchCapacity]{};
         int scannedMarkerCount = 0;
+        const bool reservedWorldLane = worldReadReservation.Consume(s_sceneResetSerial.load(), nowUs);
+        using esp::diagnostics::WorldPhase;
+        esp::diagnostics::WorldPass worldPass;
+        ULONG64 worldBeginCycles = 0;
+        const auto _stageBoneEnd = nowUs;
+        const auto TickNowUs = [&]() { return nowUs; };
+        const auto timedService = [&](auto batch) { return mem.ExecuteReadScatter(batch); };
         #include "../../../src/Features/ESP/DataReader/world_reads.inl"
+        observedPlantedC4Entity = worldScanPlantedC4Entity;
+        observedWideBombDiscovery = worldScanAttempted && forceBombWorldDiscovery;
         #include "../../../src/Features/ESP/DataReader/commit_world.inl"
         (void)localWeaponIdResolved;
     }
@@ -298,6 +338,272 @@ struct WorldPipelineReplay {
 
 void TestWorldPipelineReplay() {
     using Type = esp::WorldMarkerType;
+    {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.mem.denseSlotPagesAvailable = true;
+        f.highestEntityIndex = 511;
+        for (int i = 0; i < 10; ++i) f.Tick();
+        using namespace esp::data;
+        CHECK(f.s_worldReadScheduleStats[WorldPageSpans].load() != 0);
+        CHECK(f.s_worldReadScheduleStats[WorldSlotsCollapsed].load() > 200);
+        CHECK(f.s_worldReadScheduleStats[WorldSlotsRetried].load() == 0);
+        CHECK(f.Find(Type::Smoke, 45) && f.Find(Type::Inferno, 46));
+        f.mem.shortAddress = 0x200000 + 67 * f.s_activeEntitySlotSize;
+        f.Tick();
+        CHECK(f.s_worldReadScheduleStats[WorldSlotsRetried].load() > 0);
+        CHECK(f.Find(Type::DroppedWeapon, 7));
+        f.mem.shortAddress = 0;
+        const auto reservedBefore = f.s_worldReadScheduleStats[WorldReservedScans].load();
+        f._boneReadsActiveTick = true;
+        f.Tick(100000);
+        CHECK(f.s_worldReadScheduleStats[WorldYieldedToOptional].load() != 0);
+        f._boneReadsActiveTick = false;
+        f.Tick(4000);
+        CHECK(f.s_worldReadScheduleStats[WorldReservedScans].load() == reservedBefore + 1);
+        CHECK(f.Find(Type::Smoke, 45) && f.Find(Type::Inferno, 46));
+    }
+    {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.wantsEspBombInfo = true;
+        f.highestEntityIndex = 511;
+        int wideScans = 0, ordinaryScans = 0;
+        for (int i = 0; i < 250; ++i) {
+            const auto prior = f.s_lastWorldScanUs;
+            f.Tick(4000);
+            wideScans += f.observedWideBombDiscovery;
+            ordinaryScans += f.s_lastWorldScanUs != prior && !f.observedWideBombDiscovery;
+        }
+        CHECK(wideScans == 4 && ordinaryScans > 0);
+        f.bombDroppedByRules = true;
+        f.Tick(4000);
+        CHECK(f.observedWideBombDiscovery);
+    }
+    for (const char* name : {"inferno", "C_Inferno", "CInferno", "cInferno"}) {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.AddEntity(66,name,65535);
+        for (int i=0;i<12;++i) f.Tick();
+        CHECK(f.Find(Type::Inferno,46));
+        const auto stages = f.s_worldInfernoReadsStat.load();
+        if ((stages & 0xFFu) != 1u)
+            std::cerr << "Inferno alias stages name=" << name << " packed=" << std::hex << stages << std::dec << '\n';
+        CHECK((stages & 0xFFu) == 1u);
+        CHECK(((stages >> 8) & 0xFFu) == 1u);
+        CHECK(((stages >> 48) & 0xFFu) == 1u);
+    }
+    for (int scenario = 0; scenario < 9; ++scenario) {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        const int slot = scenario < 2 ? 43 : 66;
+        const char* name = scenario == 0 || scenario == 8 ? "inferno" :
+            scenario == 2 ? "entity" : scenario == 4 ? "weapon_molotov" :
+            scenario == 5 ? "molotov_projectile" : "";
+        f.AddEntity(slot, name, scenario == 4 || scenario == 5 ? 46 : 0);
+        if (slot < 64)
+            f.highestEntityIndex = 51;
+        f.wantsEspWorldProjectiles = false;
+        f.ofs.C_Inferno_m_bFireIsBurning = 0x610;
+        const auto ent = f.Entity(slot);
+        f.mem.Set(ent + f.ofs.C_BaseEntity_m_pGameSceneNode, uintptr_t{0});
+        f.mem.Set(ent + f.ofs.C_Inferno_m_nFireEffectTickBegin, scenario == 6 ? 2048 : 6400);
+        f.mem.Set(ent + f.ofs.C_Inferno_m_nFireLifetime, 7.0f);
+        f.mem.Set(ent + f.ofs.C_Inferno_m_fireCount, 2);
+        f.mem.Set(ent + f.ofs.C_Inferno_m_bInPostEffectTime, uint8_t{0});
+        uint8_t burning[64]{};
+        burning[1] = scenario == 0 || scenario == 3 ? 0u : 1u;
+        f.mem.Set(ent + f.ofs.C_Inferno_m_bFireIsBurning, burning);
+        Vector3 points[64]{};
+        points[1] = {600, 700, 50};
+        f.mem.Set(ent + f.ofs.C_Inferno_m_firePositions, points);
+        if (scenario == 7)
+            f.mem.shortAddress = ent + f.ofs.C_Inferno_m_nFireLifetime;
+        if (scenario == 8)
+            f.mem.shortAddress = ent + f.ofs.C_BaseEntity_m_pGameSceneNode;
+        uint32_t probed = 0, qualified = 0;
+        for (int i = 0; i < 12; ++i) {
+            f.Tick();
+            const auto stats = f.s_worldInfernoProbeStat.load();
+            probed = (std::max)(probed, stats & 0xFFFFu);
+            qualified += stats >> 16;
+        }
+        const auto* fire = f.Find(Type::Inferno, 46);
+        CHECK((fire != nullptr) == (scenario < 3 || scenario == 8));
+        CHECK(probed <= 12u);
+        if (scenario == 1 || scenario == 2) CHECK(qualified > 0);
+        if (scenario >= 3) CHECK(qualified == 0);
+        if (fire) {
+            CHECK(fire->sourceSlot == slot && fire->position.x == 600);
+            const auto deadline = fire->expiresUs;
+            f.Tick();
+            fire = f.Find(Type::Inferno, 46);
+            CHECK(fire && fire->expiresUs <= deadline + 2000);
+            f.mem.Set(ent + f.ofs.C_Inferno_m_bInPostEffectTime, uint8_t{1});
+            for (int i = 0; i < 4; ++i) f.Tick();
+            CHECK(!f.Find(Type::Inferno, 46));
+        }
+    }
+    for (int scenario=0;scenario<8;++scenario) {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.ofs.C_Inferno_m_bFireIsBurning = 0x610;
+        uint8_t burning[64]{};
+        burning[1]=1;
+        f.mem.Set(f.Entity(66)+0x610,burning);
+        f.mem.Set(f.Entity(66)+f.ofs.C_BaseEntity_m_pGameSceneNode,uintptr_t{0});
+        f.mem.shortAddress=f.Entity(66)+f.ofs.C_Inferno_m_fireCount;
+        if(scenario==1) f.mem.Set(f.Entity(66)+f.ofs.C_Inferno_m_nFireEffectTickBegin,int{0});
+        if(scenario==2) {
+            burning[1]=255;
+            f.mem.Set(f.Entity(66)+0x610,burning);
+        }
+        if(scenario==3) {
+            f.mem.shortAddress=0;
+            f.mem.partialAddress=f.Entity(66)+0x610;
+            f.mem.partialBytes=8;
+        }
+        if(scenario==4) {
+            burning[1]=0;
+            f.mem.Set(f.Entity(66)+0x610,burning);
+        }
+        if(scenario==5) {
+            burning[1]=0; burning[63]=1;
+            f.mem.Set(f.Entity(66)+0x610,burning);
+            Vector3 points[64]{};
+            points[63]={900,800,50};
+            f.mem.Set(f.Entity(66)+f.ofs.C_Inferno_m_firePositions,points);
+        }
+        if(scenario==6) f.mem.Set(f.Entity(66)+f.ofs.C_Inferno_m_bInPostEffectTime,uint8_t{1});
+        if(scenario==7) {
+            f.mem.shortAddress=0;
+            f.mem.Set(f.Entity(66)+f.ofs.C_BaseEntity_m_pGameSceneNode,f.Node(66));
+            burning[1]=0;
+            f.mem.Set(f.Entity(66)+0x610,burning);
+            for(int i=0;i<3;++i) f.Tick();
+            CHECK(f.Find(Type::Inferno,46));
+            burning[1]=1;
+            f.mem.Set(f.Entity(66)+0x610,burning);
+        }
+        uint64_t observedStages = 0;
+        for(int i=0;i<12;++i) {
+            f.Tick();
+            observedStages |= f.s_worldInfernoReadsStat.load();
+        }
+        const auto* fire=f.Find(Type::Inferno,46);
+        const bool expected=scenario==0 || scenario==1 || scenario==3 || scenario==5 || scenario==7;
+        CHECK((fire!=nullptr)==expected);
+        const auto stages = observedStages;
+        CHECK((stages & 0xFFu) == 1u);
+        CHECK(((stages >> 32) & 0xFFu) == (scenario == 2 || scenario == 3 ? 0u : 1u));
+        CHECK(((stages >> 48) & 0xFFu) == (expected ? 1u : 0u));
+        CHECK((stages >> 56) == 0x3Fu);
+        if(fire) {
+            CHECK(fire->position.x==(scenario==5 ? 900 : scenario==3 ? 600 : 610));
+            const uint64_t deadline=fire->expiresUs;
+            if (scenario==0) {
+                std::memset(burning,0,sizeof(burning));
+                f.mem.Set(f.Entity(66)+0x610,burning);
+                f.Tick();
+                CHECK(f.Find(Type::Inferno,46));
+                burning[1]=1;
+                f.mem.Set(f.Entity(66)+0x610,burning);
+                f.Tick();
+                fire = f.Find(Type::Inferno,46);
+                CHECK(fire && fire->expiresUs <= deadline);
+                burning[1]=0;
+                f.mem.Set(f.Entity(66)+0x610,burning);
+                f.Tick();
+                f.Tick();
+                CHECK(!f.Find(Type::Inferno,46));
+                burning[1]=1;
+                f.mem.Set(f.Entity(66)+0x610,burning);
+            }
+            for(int i=0;i<80;++i) {
+                f.Tick();
+                fire=f.Find(Type::Inferno,46);
+                CHECK(!fire || fire->expiresUs<=deadline);
+            }
+            CHECK(!f.Find(Type::Inferno,46));
+        }
+    }
+    for (const int scenario : {0, 1, 2}) {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        const int effectTick = scenario == 2 ? 6400 : 0;
+        f.ofs.C_Inferno_m_bFireIsBurning = 0x610;
+        const uint8_t burning[64]{};
+        f.mem.Set(f.Entity(66) + 0x610, burning);
+        f.mem.Set(f.Entity(66) + f.ofs.C_Inferno_m_nFireEffectTickBegin, effectTick);
+        if (scenario != 0)
+            f.mem.shortAddress = f.Entity(66) + f.ofs.C_Inferno_m_fireCount;
+        for (int i = 0; i < 12; ++i) f.Tick();
+        const auto* fire = f.Find(Type::Inferno, 46);
+        CHECK((fire != nullptr) == (effectTick != 0));
+        if (fire) {
+            const auto deadline = fire->expiresUs;
+            for (int i = 0; i < 5; ++i) {
+                f.Tick();
+                const auto* next = f.Find(Type::Inferno, 46);
+                CHECK(next && next->expiresUs <= deadline);
+            }
+        }
+    }
+    {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.mem.shortAddress = f.Entity(66) + f.ofs.CEntityInstance_m_pEntity;
+        f.mem.Set(0x200000 + 66 * f.s_activeEntitySlotSize + f.ofs.CEntityIdentity_m_designerName,
+            f.Entity(66) + 0x4003);
+        for (int i = 0; i < 12; ++i) f.Tick();
+        const auto* fire = f.Find(Type::Inferno, 46);
+        CHECK(fire && fire->expiresUs > f.nowUs);
+        CHECK(fire && fire->position.x == 600);
+    }
+    {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.wantsEspItem = false;
+        f.wantsEspWorld = false;
+        f.wantsEspBombInfo = true;
+        f.bombPlantedByRules = true;
+        f.s_bombState.planted = true;
+        f.s_bombState.ticking = true;
+        f.s_bombState.position = {NAN, NAN, NAN};
+        f.AddEntity(70, "planted_c4", 0);
+        f.Tick();
+        CHECK(f.observedPlantedC4Entity == f.Entity(70));
+        f.Tick();
+        CHECK(f.observedPlantedC4Entity == f.Entity(70));
+    }
+    {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.AddEntity(66, "inferno", 65535, f.Entity(66) + 0x9003);
+        f.ofs.C_Inferno_m_bFireIsBurning = 0x4FF0;
+        uint8_t burning[64]{};
+        burning[63] = 1u;
+        f.mem.Set(f.Entity(66) + 0x4FF0, burning);
+        f.mem.unreadablePage = f.Entity(66) + 0x4000;
+        f.mem.Set(f.Entity(66) + f.ofs.C_BaseEntity_m_pGameSceneNode, uintptr_t{0});
+        f.mem.shortAddress = f.Entity(66) + f.ofs.C_Inferno_m_fireCount;
+        Vector3 points[64]{};
+        points[63] = {820, 900, 50};
+        f.mem.Set(f.Entity(66) + f.ofs.C_Inferno_m_firePositions, points);
+        f.currentGameTime = 500.0f;
+        for (int i = 0; i < 10; ++i) f.Tick();
+        const auto* fire = f.Find(Type::Inferno,46);
+        CHECK(fire && fire->position.x == 820 && fire->expiresUs > f.nowUs);
+        if (fire) {
+            const auto deadline = fire->expiresUs;
+            f.Tick();
+            fire = f.Find(Type::Inferno,46);
+            CHECK(fire && fire->expiresUs <= deadline);
+        }
+        f.mem.Set(f.Entity(66) + f.ofs.C_Inferno_m_bInPostEffectTime, uint8_t{1});
+        f.Tick();
+        CHECK(!f.Find(Type::Inferno,46));
+    }
     for (int scenario = 0; scenario < 9; ++scenario) {
         auto fixture = std::make_unique<WorldPipelineReplay>();
         auto& f = *fixture;
@@ -319,6 +625,7 @@ void TestWorldPipelineReplay() {
             f.mem.shortAddress = 0;
         }
         for (int i = 0; i < 12; ++i) f.Tick();
+        if (!f.Find(Type::DroppedWeapon, 7)) std::cerr << "Dropped-item discovery scenario: " << scenario << '\n';
         CHECK(f.Find(Type::DroppedWeapon, 7));
         CHECK(f.Find(Type::DroppedWeapon, 48));
         CHECK(f.Find(Type::DroppedWeapon, 32));
@@ -558,10 +865,110 @@ void TestWorldRoundAndFireContinuity() {
             CHECK(f.Find(Type::Inferno, 46));
         }
     }
+    // Round 2 sharded discovery regression: unspecified-name C_Inferno spawning
+    // during steady-state sharding (including when active utility is not due on
+    // the discovery tick, when ignition lags by ~120ms, and when irrelevant map
+    // entities carry non-zero garbage bytes at the item-definition offset).
+    for (int scenario = 0; scenario < 2; ++scenario) {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.highestEntityIndex = 900;
+        f.ofs.C_Inferno_m_bFireIsBurning = 0x610;
+        // Populate dense irrelevant map entities (some with null scene nodes)
+        // carrying non-zero garbage bytes at the Econ item-definition offset.
+        for (int slot = 80; slot < 260; ++slot) {
+            f.AddEntity(slot, (slot % 3 == 0) ? "env_cubemap" : "prop_dynamic", 0x4321);
+            if (slot % 4 == 0)
+                f.mem.Set(f.Entity(slot) + f.ofs.C_BaseEntity_m_pGameSceneNode, uintptr_t{0});
+        }
+        // Round 1 settles into steady-state sharded discovery.
+        for (int i = 0; i < 150; ++i) f.Tick(4000);
+        CHECK(f.Find(Type::Inferno, 46));
+
+        // Transition to Round 2 and clear Round 1 inferno.
+        f.mem.Set(0x200000 + 66 * f.s_activeEntitySlotSize, uintptr_t{0});
+        f.bombRoundChangedThisTick = true;
+        f.Tick(4000);
+        f.bombRoundChangedThisTick = false;
+        // Settle Round 2 caches into steady-state sharding (worldWarmupScans >= 2).
+        for (int i = 0; i < 200; ++i) f.Tick(4000);
+        CHECK(!f.Find(Type::Inferno, 46));
+
+        // Spawn Round 2 C_Inferno with unspecified designer name and valid scene node
+        // (matching live CS2 fallback_probed behavior).
+        const int fireSlot = 420;
+        const uintptr_t ent = f.Entity(fireSlot);
+        f.AddEntity(fireSlot, "", 0x7777);
+        const int fireStartTick = static_cast<int>(f.currentGameTime * 64.0f);
+        f.mem.Set(ent + f.ofs.C_Inferno_m_nFireEffectTickBegin, fireStartTick);
+        f.mem.Set(ent + f.ofs.C_Inferno_m_nFireLifetime, 7.0f);
+        f.mem.Set(ent + f.ofs.C_Inferno_m_fireCount, scenario == 1 ? 0 : 2);
+        f.mem.Set(ent + f.ofs.C_Inferno_m_bInPostEffectTime, uint8_t{0});
+        uint8_t burning[64]{};
+        burning[1] = scenario == 1 ? 0u : 1u;
+        f.mem.Set(ent + f.ofs.C_Inferno_m_bFireIsBurning, burning);
+        Vector3 points[64]{};
+        points[1] = {720, 810, 50};
+        f.mem.Set(ent + f.ofs.C_Inferno_m_firePositions, points);
+
+        if (scenario == 1) {
+            // Unlit for first 120ms so discovery caches the entity before ignition.
+            for (int i = 0; i < 30; ++i) f.Tick(4000);
+            CHECK(!f.Find(Type::Inferno, 46));
+            f.mem.Set(ent + f.ofs.C_Inferno_m_nFireEffectTickBegin, static_cast<int>(f.currentGameTime * 64.0f));
+            f.mem.Set(ent + f.ofs.C_Inferno_m_fireCount, 2);
+            burning[1] = 1u;
+            f.mem.Set(ent + f.ofs.C_Inferno_m_bFireIsBurning, burning);
+        }
+
+        // Must be detected rapidly (< 400ms), never starved for 4+ seconds.
+        const esp::WorldMarker* round2Fire = nullptr;
+        for (int i = 0; i < 100; ++i) {
+            f.Tick(4000);
+            round2Fire = f.Find(Type::Inferno, 46);
+            if (round2Fire) break;
+        }
+        if (!round2Fire)
+            std::cerr << "Round 2 unspecified inferno missed scenario=" << scenario << '\n';
+        CHECK(round2Fire != nullptr);
+        if (round2Fire) {
+            CHECK(round2Fire->sourceSlot == fireSlot);
+            CHECK(round2Fire->position.x == 720.0f);
+            CHECK(round2Fire->expiresUs > f.nowUs + 5000000u);
+        }
+    }
 }
 
 void TestWorldStabilityGuards() {
     using Type = esp::WorldMarkerType;
+    {
+        auto fixture = std::make_unique<WorldPipelineReplay>();
+        auto& f = *fixture;
+        f.s_lastSceneResetUs = f.nowUs;
+        f.Tick(4000);
+        CHECK(f.worldHealth == 0 && f.worldLastGoodUs == 0);
+        f.Tick(2100000);
+        CHECK(f.worldHealth == 1 && f.worldLastGoodUs == f.nowUs);
+        const auto goodUs = f.worldLastGoodUs;
+        const auto batches = f.mem.batches;
+        f.Tick(4000);
+        CHECK(f.mem.batches == batches && f.worldLastGoodUs == goodUs);
+        f.mem.failAll = true;
+        f.Tick(66000);
+        CHECK(f.worldHealth == -1 && f.worldLastGoodUs == goodUs);
+        const auto failedBatches = f.mem.batches;
+        f._boneReadsActiveTick = true;
+        f.Tick(1000);
+        CHECK(f.mem.batches == failedBatches);
+        CHECK(f.worldHealth == -1 && f.worldLastGoodUs == goodUs);
+        f.mem.failAll = false;
+        f._boneReadsActiveTick = false;
+        f.Tick(100000);
+        CHECK(f.worldHealth == 1 && f.worldLastGoodUs == f.nowUs);
+        f.s_engineMenu = true;
+        f.Tick(4000);
+        CHECK(f.worldHealth == 0 && f.worldLastGoodUs == 0);
+    }
     for (int scenario = 0; scenario < 9; ++scenario) {
         auto fixture = std::make_unique<WorldPipelineReplay>();
         auto& f = *fixture;
@@ -660,6 +1067,28 @@ void TestWorldStabilityGuards() {
 }
 
 void TestWorldFaultStress() {
+    {
+        using Type = esp::WorldMarkerType;
+        auto replay = std::make_unique<WorldPipelineReplay>();
+        auto& f = *replay;
+        for (int i = 0; i < 12; ++i) f.Tick();
+        const auto* dropped = f.Find(Type::DroppedWeapon, 7);
+        CHECK(dropped);
+        const auto lastGood = dropped ? dropped->sourceSampleUs : 0;
+        f.mem.unreadablePage = f.Node(67) & ~uintptr_t{4095};
+        f.Tick();
+        dropped = f.Find(Type::DroppedWeapon, 7);
+        CHECK(dropped && dropped->sourceSampleUs == lastGood);
+        for (int i = 0; i < 3; ++i) f.Tick();
+        CHECK(!f.Find(Type::DroppedWeapon, 7));
+        f.mem.unreadablePage = 0;
+        f.Tick();
+        CHECK(f.Find(Type::DroppedWeapon, 7));
+        f.mem.unreadablePage = f.Node(67) & ~uintptr_t{4095};
+        f.mem.Set(f.Entity(67) + f.ofs.C_BaseEntity_m_hOwnerEntity, uint32_t{0x8080});
+        f.Tick();
+        CHECK(!f.Find(Type::DroppedWeapon, 7));
+    }
     auto fixture = std::make_unique<WorldPipelineReplay>();
     auto& f = *fixture;
     f.highestEntityIndex = 250;

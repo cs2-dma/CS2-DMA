@@ -18,15 +18,20 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace esp {
     namespace {
-        std::mutex s_dataSettingsSnapshotMutex;
-        DataSettingsSnapshot s_dataSettingsSnapshot = {};
-        bool s_dataSettingsSnapshotInitialized = false;
+        state::AtomicSlot<DataSettingsSnapshot> s_dataSettingsSlots[3] = {};
+        std::atomic<int> s_publishedDataSettingsIdx{-1};
+        std::mutex s_dataSettingsPublishMutex;
+        int s_nextDataSettingsWriteIdx = 0;
+        std::atomic<bool> s_publishedEspWorld{false};
+        std::mutex s_snapshotPublishMutex;
         std::mutex s_readQualityMutex;
         worker::CounterIntervalSample<4> s_readQualityInterval;
     }
@@ -64,7 +69,7 @@ namespace esp {
             snapshot.espSkeleton = g::espEnabled && g::espSkeleton;
             snapshot.espShowTeammates = g::espShowTeammates;
             snapshot.espWeaponIconNoKnife = g::espWeaponIconNoKnife;
-            snapshot.espBombInfo = g::espBombInfo ||
+            snapshot.espBombInfo = g::espBombInfo || g::espBombTime ||
                 (g::espEnabled && g::espFlags && g::espSettings.presentation.flagBomb);
             snapshot.radarShowBomb = g::radarShowBomb;
             snapshot.espWeapon = g::espEnabled && g::espWeapon;
@@ -119,20 +124,28 @@ namespace esp {
             snapshot.espWorldProjectiles = g::espWorldProjectiles;
         }
 
-        std::lock_guard<std::mutex> lock(s_dataSettingsSnapshotMutex);
-        s_dataSettingsSnapshot = std::move(snapshot);
-        s_dataSettingsSnapshotInitialized = true;
+        s_publishedEspWorld.store(snapshot.espWorld, std::memory_order_release);
+        std::lock_guard<std::mutex> publishLock(s_dataSettingsPublishMutex);
+        state::TryPublishAtomicSlot(
+            s_dataSettingsSlots,
+            s_publishedDataSettingsIdx,
+            s_nextDataSettingsWriteIdx,
+            [&](DataSettingsSnapshot& target) { target = snapshot; });
     }
 
     bool TryReadDataSettingsSnapshot(DataSettingsSnapshot& out)
     {
-        std::unique_lock<std::mutex> lock(
-            s_dataSettingsSnapshotMutex,
-            std::try_to_lock);
-        if (!lock.owns_lock() || !s_dataSettingsSnapshotInitialized)
+        const auto lease = state::TryAcquirePublishedLease(
+            s_dataSettingsSlots, s_publishedDataSettingsIdx);
+        if (!lease)
             return false;
-        out = s_dataSettingsSnapshot;
+        out = *lease;
         return true;
+    }
+
+    bool GetPublishedEspWorldEnabled() noexcept
+    {
+        return s_publishedEspWorld.load(std::memory_order_acquire);
     }
 
     std::atomic<bool> s_dmaCacheProfileVerified{false};
@@ -362,6 +375,9 @@ namespace esp {
     BombState s_bombState = {};
     SpectatorEntry s_spectators[64] = {};
     int s_spectatorCount = 0;
+    std::atomic<uint64_t> s_spectatorPollStat{0};
+    std::atomic<uint64_t> s_spectatorPollTimeUs{0};
+    std::atomic<uint32_t> s_spectatorPanelStat{0};
     uintptr_t s_localPawnFarewellPtr = 0;
     uint32_t s_localPawnFarewellHandle = 0;
     uint64_t s_localPawnFarewellExpiryUs = 0;
@@ -460,6 +476,7 @@ namespace esp {
 
     std::mutex s_dmaEventMutex;
     DmaEventRecord s_dmaEvents[esp::DmaHealthStats::kMaxEvents] = {};
+    static DmaEventRecord s_lastEngineReadFailure = {};
     uint32_t s_dmaEventWriteIndex = 0;
     uint32_t s_dmaEventCount = 0;
     std::atomic<uint64_t> s_publishCount{0};
@@ -470,36 +487,32 @@ namespace esp {
     std::atomic<uint64_t> s_lastPublishUs{0};
     std::atomic<uint64_t> s_sessionStartUs{0};
     std::atomic<uint64_t> s_dataWorkerCycleUs{0};
+    static std::mutex s_metricsMutex;
+    static worker::RollingCycleStats::Summary s_dataMetrics;
+    static worker::RollingCycleStats::Window s_cameraMetrics;
+
+    void PublishDataMetrics(const worker::RollingCycleStats::Summary& snapshot)
+    {
+        std::lock_guard lock(s_metricsMutex);
+        s_dataMetrics = snapshot;
+    }
+
+    void PublishCameraMetrics(const worker::RollingCycleStats::Window& snapshot)
+    {
+        std::lock_guard lock(s_metricsMutex);
+        s_cameraMetrics = snapshot;
+    }
     std::atomic<int> s_dataWorkerTargetHz{0};
     std::atomic<int> s_cameraWorkerTargetHz{0};
     std::atomic<bool> s_cameraReadsEnabled{false};
     std::atomic<uint64_t> s_dataWorkerMaxCycleUs{0};
-    std::atomic<uint64_t> s_dataWorkerRecentMaxCycleUs{0};
-    std::atomic<uint64_t> s_dataWorkerRecentWindowStartUs{0};
-    std::atomic<uint64_t> s_dataWorkerCycleP50Us{0};
-    std::atomic<uint64_t> s_dataWorkerCycleP95Us{0};
-    std::atomic<uint64_t> s_dataWorkerCycleP99Us{0};
-    std::atomic<uint64_t> s_dataWorkerDeadlineMissCount{0};
-    std::atomic<uint64_t> s_dataWorkerCycleSampleCount{0};
-    std::atomic<uint64_t> s_dataWorkerCycleOverBudgetCount{0};
-    std::atomic<uint64_t> s_dataWorkerCycleOver5msCount{0};
-    std::atomic<uint64_t> s_dataWorkerCycleOver16msCount{0};
     std::atomic<uint64_t> s_dataWorkerLastLoopStartUs{0};
     std::atomic<uint64_t> s_dataWorkerLastLoopEndUs{0};
     std::atomic<uint64_t> s_dataWorkerInFlightSinceUs{0};
     std::atomic<bool> s_dataWorkerUpdateInFlight{false};
     std::atomic<uint64_t> s_cameraWorkerCycleUs{0};
     std::atomic<uint64_t> s_cameraWorkerMaxCycleUs{0};
-    std::atomic<uint64_t> s_cameraWorkerRecentMaxCycleUs{0};
-    std::atomic<uint64_t> s_cameraWorkerRecentWindowStartUs{0};
-    std::atomic<uint64_t> s_cameraWorkerCycleP50Us{0};
-    std::atomic<uint64_t> s_cameraWorkerCycleP95Us{0};
-    std::atomic<uint64_t> s_cameraWorkerCycleP99Us{0};
-    std::atomic<uint64_t> s_cameraWorkerDeadlineMissCount{0};
-    std::atomic<uint64_t> s_cameraWorkerCycleSampleCount{0};
-    std::atomic<uint64_t> s_cameraWorkerCycleOverBudgetCount{0};
-    std::atomic<uint64_t> s_cameraWorkerCycleOver5msCount{0};
-    std::atomic<uint64_t> s_cameraWorkerCycleOver16msCount{0};
+    std::atomic<uint64_t> s_cameraDisplayAvgUs{0};
     std::atomic<uint64_t> s_playerCoreAnomalyCount{0};
     std::atomic<uint64_t> s_playerCoreRecoveredCount{0};
     std::atomic<uint64_t> s_playerCoreGlobalRefreshAvoidedCount{0};
@@ -525,6 +538,9 @@ namespace esp {
     std::atomic<int32_t>  s_worldClassifiedCandidateCountStat{0};
     std::atomic<int32_t>  s_worldIdentityPendingCountStat{0};
     std::atomic<uint64_t> s_worldReadCountsStat{0};
+    std::atomic<uint64_t> s_worldInfernoReadsStat{0};
+    std::array<std::atomic<uint64_t>, 6> s_worldReadScheduleStats{};
+    std::atomic<uint32_t> s_worldInfernoProbeStat{0};
     std::atomic<uint32_t> s_worldReadDemandStat{0};
     std::atomic<uint64_t> s_worldMarkerCapacityDropsStat{0};
     std::atomic<uint64_t> s_worldMarkerReadGapHoldsStat{0};
@@ -612,62 +628,37 @@ namespace esp {
     std::atomic<uint32_t> s_pendingRefreshFlags{0};
     std::atomic<bool> s_dmaAdminThreadStarted{false};
     std::mutex s_dmaAdminLifecycleMutex;
+    std::mutex s_dmaAdminWakeMutex;
+    std::condition_variable_any s_dmaAdminWakeCv;
     std::jthread s_dmaAdminThread;
 
     uint32_t s_requiredReadFailureCount = 0;
 
     namespace {
-        template <typename Slot, typename Frame, size_t SlotCount>
+        template <typename Frame, size_t SlotCount>
         bool ReadPublishedFrame(
-            Slot (&slots)[SlotCount],
+            state::AtomicSlot<Frame> (&slots)[SlotCount],
             const std::atomic<int>& publishedIndex,
             Frame& out)
         {
-            for (;;) {
-                const int readIndex = publishedIndex.load(std::memory_order_acquire);
-                if (readIndex < 0 || readIndex >= static_cast<int>(SlotCount)) {
-                    out = {};
-                    return false;
-                }
-
-                Slot& slot = slots[readIndex];
-                std::shared_lock lock(slot.mutex);
-                if (publishedIndex.load(std::memory_order_acquire) != readIndex)
-                    continue;
-
-                out = slot.data;
-                return true;
-            }
+            const auto result = state::ReadPublishedAtomicSlot(slots, publishedIndex,
+                [&](const Frame& frame) { out = frame; });
+            if (result == state::FrameReadResult::Unavailable)
+                out = {};
+            return result == state::FrameReadResult::Read;
         }
 
-        template <typename Slot, size_t SlotCount, typename WriteFn>
+        template <typename Frame, size_t SlotCount, typename WriteFn>
         bool TryPublishFrame(
-            Slot (&slots)[SlotCount],
+            state::AtomicSlot<Frame> (&slots)[SlotCount],
             std::atomic<int>& publishedIndex,
             std::mutex& publishMutex,
             int& nextWriteIndex,
             WriteFn&& writeFrame)
         {
             const std::lock_guard publishLock(publishMutex);
-            const int currentPublishedIndex =
-                publishedIndex.load(std::memory_order_acquire);
-            for (int offset = 0; offset < static_cast<int>(SlotCount); ++offset) {
-                const int writeIndex =
-                    (nextWriteIndex + offset) % static_cast<int>(SlotCount);
-                if (writeIndex == currentPublishedIndex)
-                    continue;
-
-                std::unique_lock lock(slots[writeIndex].mutex, std::try_to_lock);
-                if (!lock.owns_lock())
-                    continue;
-
-                writeFrame(slots[writeIndex].data);
-                publishedIndex.store(writeIndex, std::memory_order_release);
-                nextWriteIndex =
-                    (writeIndex + 1) % static_cast<int>(SlotCount);
-                return true;
-            }
-            return false;
+            return state::TryPublishAtomicSlot(
+                slots, publishedIndex, nextWriteIndex, std::forward<WriteFn>(writeFrame));
         }
     }
 
@@ -696,53 +687,24 @@ namespace esp {
         s_nextSnapshotWriteIdx = state::AdvanceSnapshotWriteCursor(usedIdx, publishedIdx);
     }
 
+    state::SnapshotLease<EntitySnapshot> AcquireCurrentSnapshotLease() noexcept
+    {
+        return state::TryAcquirePublishedLease(s_snapshotSlots, s_publishedSnapshotIdx);
+    }
+
     bool ReadCurrentSnapshot(EntitySnapshot& out)
     {
-        for (;;) {
-            const int publishedIdx = s_publishedSnapshotIdx.load(std::memory_order_acquire);
-            if (!state::IsSnapshotSlotIndexValid(publishedIdx)) {
-                memset(&out, 0, sizeof(out));
-                return false;
-            }
-
-            SnapshotSlot& slot = s_snapshotSlots[publishedIdx];
-            std::shared_lock lock(slot.mutex);
-            if (s_publishedSnapshotIdx.load(std::memory_order_acquire) != publishedIdx)
-                continue;
-
-            out = slot.data;
-            return true;
-        }
+        return ReadPublishedFrame(s_snapshotSlots, s_publishedSnapshotIdx, out);
     }
 
     void PublishCurrentSnapshot()
     {
-        const int publishedIdx = s_publishedSnapshotIdx.load(std::memory_order_acquire);
-        int writeIdx = -1;
-        std::unique_lock<std::shared_mutex> writeLock;
-        for (int offset = 0; offset < state::kSnapshotRingSlotCount; ++offset) {
-            const int candidate = state::NormalizeSnapshotSlotIndex(
-                s_nextSnapshotWriteIdx + offset);
-            if (candidate == publishedIdx)
-                continue;
-
-            std::unique_lock candidateLock(
-                s_snapshotSlots[candidate].mutex,
-                std::try_to_lock);
-            if (!candidateLock.owns_lock())
-                continue;
-
-            writeIdx = candidate;
-            writeLock = std::move(candidateLock);
-            break;
-        }
-        if (writeIdx < 0) {
-            s_publishDropCount.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        SnapshotSlot& writeSlot = s_snapshotSlots[writeIdx];
-        EntitySnapshot& snap = writeSlot.data;
+        const bool published = TryPublishFrame(
+            s_snapshotSlots,
+            s_publishedSnapshotIdx,
+            s_snapshotPublishMutex,
+            s_nextSnapshotWriteIdx,
+            [&](EntitySnapshot& snap) {
         const auto warmupState = static_cast<esp::SceneWarmupState>(
             s_sceneWarmupState.load(std::memory_order_relaxed));
         const bool exposePlayerRoster = esp::data::ShouldExposePlayerRoster(
@@ -755,11 +717,12 @@ namespace esp {
         if (exposePlayerRoster) {
             memcpy(snap.players, s_players, sizeof(snap.players));
             memcpy(snap.prevPlayers, s_prevPlayers, sizeof(snap.prevPlayers));
-            memcpy(snap.webRadarPlayers, s_webRadarPlayers, sizeof(snap.webRadarPlayers));
+            std::copy(std::begin(s_webRadarPlayers), std::end(s_webRadarPlayers),
+                std::begin(snap.webRadarPlayers));
         } else {
-            memset(snap.players, 0, sizeof(snap.players));
-            memset(snap.prevPlayers, 0, sizeof(snap.prevPlayers));
-            memset(snap.webRadarPlayers, 0, sizeof(snap.webRadarPlayers));
+            std::fill(std::begin(snap.players), std::end(snap.players), esp::PlayerData{});
+            std::fill(std::begin(snap.prevPlayers), std::end(snap.prevPlayers), esp::PlayerData{});
+            std::fill(std::begin(snap.webRadarPlayers), std::end(snap.webRadarPlayers), esp::WebRadarPlayerData{});
         }
         memcpy(snap.localName, s_localName, sizeof(snap.localName));
         memset(snap.activeMapKey, 0, sizeof(snap.activeMapKey));
@@ -822,10 +785,13 @@ namespace esp {
         memcpy(snap.worldMarkers, s_worldMarkers, sizeof(snap.worldMarkers));
         snap.bombState = s_bombState;
         snap.spectatorCount = std::clamp(s_spectatorCount, 0, 64);
-        memcpy(snap.spectators, s_spectators, sizeof(snap.spectators));
-
-        s_publishedSnapshotIdx.store(writeIdx, std::memory_order_release);
-        AdvanceSnapshotWriteIndex(writeIdx);
+        if (snap.spectatorCount != 0)
+            memcpy(snap.spectators, s_spectators, sizeof(snap.spectators[0]) * snap.spectatorCount);
+            });
+        if (!published) {
+            s_publishDropCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         s_publishCount.fetch_add(1, std::memory_order_relaxed);
         s_lastPublishUs.store(TickNowUs(), std::memory_order_relaxed);
     }
@@ -901,8 +867,9 @@ namespace esp {
         if (!ReadCameraFrame(camera) || !camera.viewValid)
             return 0.0f;
         const uint64_t nowUs = TickNowUs();
-        if (camera.viewUpdatedUs == 0 || nowUs < camera.viewUpdatedUs ||
-            nowUs - camera.viewUpdatedUs > 250000u)
+        if (!state::IsSceneSnapshotFresh(camera.sceneSerial,
+                s_sceneResetSerial.load(std::memory_order_relaxed),
+                camera.viewUpdatedUs, nowUs, 250000u))
             return 0.0f;
         return app::display::CameraAspect(camera.viewMatrix);
     }
@@ -1040,6 +1007,9 @@ namespace esp {
             }
             s_bombState = {};
             s_spectatorCount = 0;
+            s_spectatorPollStat.store(0, std::memory_order_relaxed);
+            s_spectatorPollTimeUs.store(0, std::memory_order_relaxed);
+            s_spectatorPanelStat.store(0, std::memory_order_relaxed);
             memset(s_spectators, 0, sizeof(s_spectators));
             s_localPawnFarewellPtr = 0;
             s_localPawnFarewellHandle = 0;
@@ -1120,6 +1090,8 @@ namespace esp {
             s_worldClassifiedCandidateCountStat.store(0, std::memory_order_relaxed);
             s_worldIdentityPendingCountStat.store(0, std::memory_order_relaxed);
             s_worldReadCountsStat.store(0, std::memory_order_relaxed);
+            s_worldInfernoReadsStat.store(0, std::memory_order_relaxed);
+            s_worldInfernoProbeStat.store(0, std::memory_order_relaxed);
             s_worldReadDemandStat.store(0, std::memory_order_relaxed);
             s_worldMarkerCapacityDropsStat.store(0, std::memory_order_relaxed);
             s_worldMarkerReadGapHoldsStat.store(0, std::memory_order_relaxed);
@@ -1175,6 +1147,7 @@ namespace esp {
                 (stageSequence + 2u) & ~uint64_t{1},
                 std::memory_order_release);
             s_cameraWorkerCycleUs.store(0, std::memory_order_relaxed);
+            s_cameraDisplayAvgUs.store(0, std::memory_order_relaxed);
             ResetWorldUtilityTrackingState();
             s_lastStableIntervalPerTick = 0.015625f;
             s_lastStableGameTime = 0.0f;
@@ -1365,13 +1338,24 @@ namespace esp {
     void DmaAdminThreadFn(const std::stop_token& stopToken) noexcept
     {
         while (!stopToken.stop_requested()) {
+            {
+                std::unique_lock<std::mutex> wakeLock(s_dmaAdminWakeMutex);
+                s_dmaAdminWakeCv.wait(wakeLock, stopToken, [&] {
+                    return s_pendingRefreshFlags.load(std::memory_order_acquire) != 0u &&
+                           !s_dmaRecovering.load(std::memory_order_relaxed);
+                });
+                if (stopToken.stop_requested())
+                    break;
+            }
             uint32_t flags = 0;
             try {
                 flags = s_pendingRefreshFlags.exchange(0, std::memory_order_acq_rel);
                 if (flags && !s_dmaRecovering.load(std::memory_order_relaxed)) {
-                    struct ScopedCameraPause {
-                        bool refreshInProgress = false;
+                    const bool wantFull = (flags & 0x4u) != 0u;
+                    const bool wantRepair = (flags & 0x2u) != 0u;
+                    const bool needsCameraPause = wantFull || wantRepair;
 
+                    struct ScopedCameraPause {
                         ScopedCameraPause()
                         {
                             s_dmaAdminPauseActive.store(
@@ -1382,33 +1366,46 @@ namespace esp {
 
                         ~ScopedCameraPause()
                         {
-                            if (refreshInProgress) {
-                                s_dmaManualRefreshInProgress.store(
-                                    false,
-                                    std::memory_order_release);
-                            }
                             ReleaseCameraWorkerPauseRequest();
                             s_dmaAdminPauseActive.store(
                                 false,
                                 std::memory_order_release);
                         }
-                    } cameraPause;
+                    };
+                    struct ScopedRefreshFlag {
+                        bool active = false;
+                        void Begin()
+                        {
+                            active = true;
+                            s_dmaManualRefreshInProgress.store(true, std::memory_order_release);
+                        }
+                        ~ScopedRefreshFlag()
+                        {
+                            if (active)
+                                s_dmaManualRefreshInProgress.store(false, std::memory_order_release);
+                        }
+                    } refreshFlagGuard;
 
-                    const auto pauseDeadline =
-                        std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(750);
-                    while (s_cameraWorkerRunning.load(std::memory_order_acquire) &&
-                           !s_cameraWorkerPaused.load(std::memory_order_acquire) &&
-                           !stopToken.stop_requested() &&
-                           std::chrono::steady_clock::now() < pauseDeadline) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(250));
-                    }
-                    if (stopToken.stop_requested())
-                        break;
-                    if (s_cameraWorkerRunning.load(std::memory_order_acquire) &&
-                        !s_cameraWorkerPaused.load(std::memory_order_acquire)) {
-                        s_pendingRefreshFlags.fetch_or(flags, std::memory_order_acq_rel);
-                        continue;
+                    std::optional<ScopedCameraPause> cameraPause;
+                    if (needsCameraPause) {
+                        cameraPause.emplace();
+                        const auto pauseDeadline =
+                            std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(750);
+                        while (s_cameraWorkerRunning.load(std::memory_order_acquire) &&
+                               !s_cameraWorkerPaused.load(std::memory_order_acquire) &&
+                               !stopToken.stop_requested() &&
+                               std::chrono::steady_clock::now() < pauseDeadline) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(250));
+                        }
+                        if (stopToken.stop_requested())
+                            break;
+                        if (s_cameraWorkerRunning.load(std::memory_order_acquire) &&
+                            !s_cameraWorkerPaused.load(std::memory_order_acquire)) {
+                            s_pendingRefreshFlags.fetch_or(flags, std::memory_order_acq_rel);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            continue;
+                        }
                     }
                     if (s_dmaRecovering.load(std::memory_order_acquire)) {
                         s_pendingRefreshFlags.fetch_or(flags, std::memory_order_acq_rel);
@@ -1418,9 +1415,13 @@ namespace esp {
                     std::unique_lock<std::shared_timed_mutex> lifecycleLock(
                         s_dmaLifecycleMutex,
                         std::defer_lock);
-                    if (!lifecycleLock.try_lock_for(std::chrono::milliseconds(750)) ||
+                    const auto lockTimeout = needsCameraPause
+                        ? std::chrono::milliseconds(750)
+                        : std::chrono::milliseconds(150);
+                    if (!lifecycleLock.try_lock_for(lockTimeout) ||
                         !mem.vHandle) {
                         s_pendingRefreshFlags.fetch_or(flags, std::memory_order_acq_rel);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
                         continue;
                     }
                     if (stopToken.stop_requested())
@@ -1430,8 +1431,6 @@ namespace esp {
                         continue;
                     }
 
-                    const bool wantFull = (flags & 0x4u) != 0u;
-                    const bool wantRepair = (flags & 0x2u) != 0u;
                     const bool wantProbe = (flags & 0x1u) != 0u;
                     const DmaRefreshTier selectedTier =
                         wantFull
@@ -1440,8 +1439,7 @@ namespace esp {
                                 ? DmaRefreshTier::Repair
                                 : DmaRefreshTier::Probe;
                     const auto refreshStartedAt = std::chrono::steady_clock::now();
-                    s_dmaManualRefreshInProgress.store(true, std::memory_order_release);
-                    cameraPause.refreshInProgress = true;
+                    refreshFlagGuard.Begin();
 
                     const uint32_t operations =
                         esp::recovery::DmaRefreshOperations(selectedTier);
@@ -1552,7 +1550,6 @@ namespace esp {
                     DmaLogPrintf("[ERROR] DMA admin refresh exception caught, retrying");
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
 
@@ -1569,6 +1566,7 @@ namespace esp {
     {
         std::lock_guard<std::mutex> lock(s_dmaAdminLifecycleMutex);
         s_dmaAdminThread.request_stop();
+        s_dmaAdminWakeCv.notify_all();
         if (s_dmaAdminThread.joinable())
             s_dmaAdminThread.join();
         s_pendingRefreshFlags.store(0, std::memory_order_release);
@@ -1651,6 +1649,7 @@ namespace esp {
         EnsureDmaAdminThread();
         const uint32_t previousFlags =
             s_pendingRefreshFlags.fetch_or(decision.pendingFlag, std::memory_order_acq_rel);
+        s_dmaAdminWakeCv.notify_one();
         s_dmaManualRefreshQueuedCount.fetch_add(1, std::memory_order_relaxed);
         s_dmaManualRefreshQueuedRecentCount.fetch_add(1, std::memory_order_relaxed);
         if ((previousFlags & decision.pendingFlag) != 0u)
@@ -1726,6 +1725,16 @@ namespace esp {
         s_dmaEventWriteIndex = (s_dmaEventWriteIndex + 1u) % esp::DmaHealthStats::kMaxEvents;
         if (s_dmaEventCount < esp::DmaHealthStats::kMaxEvents)
             ++s_dmaEventCount;
+    }
+
+    void RecordEngineReadFailure(DmaEventDescriptor descriptor)
+    {
+        std::lock_guard<std::mutex> lock(s_dmaEventMutex);
+        s_lastEngineReadFailure.timeUs = SubsystemNowUs();
+        strncpy_s(s_lastEngineReadFailure.action, sizeof(s_lastEngineReadFailure.action),
+            descriptor.action ? descriptor.action : "unknown", _TRUNCATE);
+        strncpy_s(s_lastEngineReadFailure.reason, sizeof(s_lastEngineReadFailure.reason),
+            descriptor.reason ? descriptor.reason : "unspecified", _TRUNCATE);
     }
 
     void SetSubsystemUnknown(RuntimeSubsystem subsystem)
@@ -1843,6 +1852,7 @@ namespace esp {
         case EspEventType::SlotEvictedDead: return "slot_evicted_dead";
         case EspEventType::BulkRecoveryEntered: return "bulk_recovery_entered";
         case EspEventType::BoneRejected: return "bone_rejected";
+        case EspEventType::CoreIncomplete: return "core_incomplete";
         default: return "unknown";
         }
     }
@@ -1965,15 +1975,138 @@ namespace esp {
                 target.ageMs = eventAgeMs;
             }
             stats.eventCount = collectedEvents;
+            if (s_lastEngineReadFailure.timeUs != 0) {
+                auto& target = stats.lastEngineReadFailure;
+                strncpy_s(target.action, sizeof(target.action), s_lastEngineReadFailure.action, _TRUNCATE);
+                strncpy_s(target.reason, sizeof(target.reason), s_lastEngineReadFailure.reason, _TRUNCATE);
+                const uint64_t failureMs = s_lastEngineReadFailure.timeUs / 1000u;
+                target.ageMs = nowMs >= failureMs ? nowMs - failureMs : 0;
+            }
         }
         stats.gameStatus = static_cast<esp::GameStatus>(s_gameStatus.load(std::memory_order_relaxed));
         return stats;
     }
 
-    esp::DebugStats GetDebugStats()
+    esp::DebugStats GetDebugPanelStats()
     {
         const uint64_t nowUs = TickNowUs();
         esp::DebugStats stats = {};
+        stats.lastPublishUs = s_lastPublishUs.load(std::memory_order_relaxed);
+        {
+            std::lock_guard lock(s_metricsMutex);
+            const auto& data = s_dataMetrics;
+            stats.stageWindow = data.stages;
+            stats.slowCycles = data.slow;
+            stats.recentMaxCycleUs = data.peakUs;
+            stats.cycleWindowAgeUs = data.DurationUs();
+            stats.cycleObservedHz = data.ObservedHz();
+            stats.cycleAvgUs = data.avgUs;
+            stats.cycleP50Us = data.p50Us;
+            stats.cycleP95Us = data.p95Us;
+            stats.cycleP99Us = data.p99Us;
+            stats.cycleP999Us = data.p999Us;
+            stats.deadlineMissCount = data.deadlineMisses;
+            stats.cycleSampleCount10s = data.samples;
+            stats.cycleOverBudgetCount10s = data.overBudget;
+            stats.cycleOver5msCount10s = data.over5ms;
+            stats.cycleOver16msCount10s = data.over16ms;
+            const auto& camera = s_cameraMetrics;
+            stats.camera.recentMaxCycleUs = camera.peakUs;
+            stats.camera.recentWindowAgeUs = camera.DurationUs();
+            stats.camera.avgUs = camera.avgUs;
+            stats.camera.p50Us = camera.p50Us;
+            stats.camera.p95Us = camera.p95Us;
+            stats.camera.p99Us = camera.p99Us;
+            stats.camera.p999Us = camera.p999Us;
+            stats.camera.deadlineMissCount = camera.deadlineMisses;
+            stats.camera.sampleCount10s = camera.samples;
+            stats.camera.overBudgetCount10s = camera.overBudget;
+            stats.camera.over5msCount10s = camera.over5ms;
+            stats.camera.over16msCount10s = camera.over16ms;
+        }
+        stats.activePlayers = s_activePlayerCount.load(std::memory_order_relaxed);
+        stats.playerSlotBudget = s_playerSlotScanLimitStat.load(std::memory_order_relaxed);
+        stats.highestEntityIdx = s_highestEntityIdxStat.load(std::memory_order_relaxed);
+        stats.worldMarkerCount = s_worldMarkerCountStat.load(std::memory_order_relaxed);
+        stats.uptimeUs = nowUs;
+        const uint64_t lastWorldScanUs = s_lastWorldScanCommittedUs.load(std::memory_order_relaxed);
+        if (lastWorldScanUs > 0 && nowUs >= lastWorldScanUs)
+            stats.worldScanAgeUs = nowUs - lastWorldScanUs;
+        stats.camera.displayAvgUs = s_cameraDisplayAvgUs.load(std::memory_order_relaxed);
+        stats.dmaHealth = GetDmaHealthStats();
+        {
+            CameraFrame cameraFrame = {};
+            if (ReadCameraFrame(cameraFrame)) {
+                const uint64_t cameraSampledAtUs = TickNowUs();
+                const bool cameraSceneMatches =
+                    cameraFrame.sceneSerial ==
+                    s_sceneResetSerial.load(std::memory_order_relaxed);
+                stats.liveViewValid =
+                    cameraSceneMatches && cameraFrame.viewValid;
+                stats.liveLocalPosValid =
+                    cameraSceneMatches && cameraFrame.localPosValid;
+                if (cameraFrame.viewUpdatedUs > 0 && cameraSampledAtUs >= cameraFrame.viewUpdatedUs)
+                    stats.cameraViewAgeUs = cameraSampledAtUs - cameraFrame.viewUpdatedUs;
+                if (cameraFrame.localPosUpdatedUs > 0 && cameraSampledAtUs >= cameraFrame.localPosUpdatedUs)
+                    stats.cameraLocalPosAgeUs = cameraSampledAtUs - cameraFrame.localPosUpdatedUs;
+            }
+        }
+        stats.liveViewFresh =
+            stats.liveViewValid &&
+            stats.cameraViewAgeUs <= kLiveCameraFreshnessUs;
+        stats.liveLocalPosFresh =
+            stats.liveLocalPosValid &&
+            stats.cameraLocalPosAgeUs <= kLiveCameraFreshnessUs;
+        stats.engineMenu = s_engineMenu.load(std::memory_order_relaxed);
+        stats.dataWorkerTargetHz = s_dataWorkerTargetHz.load(std::memory_order_relaxed);
+        stats.cameraWorkerTargetHz = s_cameraWorkerTargetHz.load(std::memory_order_relaxed);
+        stats.cameraReadsEnabled = s_cameraReadsEnabled.load(std::memory_order_relaxed);
+        stats.engineInGame = s_engineInGame.load(std::memory_order_relaxed);
+        stats.engineResolved = s_engineStatusResolved.load(std::memory_order_relaxed);
+        if (!worker::ShouldReadLiveCamera(true, stats.engineResolved,
+                stats.engineInGame, stats.engineMenu, false)) {
+            stats.liveViewValid = stats.liveViewFresh = false;
+            stats.liveLocalPosValid = stats.liveLocalPosFresh = false;
+        }
+        stats.sceneEpoch = s_sceneResetSerial.load(std::memory_order_relaxed);
+        stats.playersCore = GetSubsystemHealthInfo(RuntimeSubsystem::PlayersCore, nowUs);
+        stats.cameraView = GetSubsystemHealthInfo(RuntimeSubsystem::CameraView, nowUs);
+        stats.gamerulesMap = GetSubsystemHealthInfo(RuntimeSubsystem::GameRulesMap, nowUs);
+        stats.bones = GetSubsystemHealthInfo(RuntimeSubsystem::Bones, nowUs);
+        stats.world = GetSubsystemHealthInfo(RuntimeSubsystem::World, nowUs);
+        const uint32_t bombFlags = s_bombDebugFlags.load(std::memory_order_relaxed);
+        stats.bombPlanted = (bombFlags & (1u << 0)) != 0u;
+        stats.bombTicking = (bombFlags & (1u << 1)) != 0u;
+        stats.bombBeingDefused = (bombFlags & (1u << 2)) != 0u;
+        stats.bombDropped = (bombFlags & (1u << 3)) != 0u;
+        stats.bombBoundsValid = (bombFlags & (1u << 4)) != 0u;
+        stats.bombPositionValid = (bombFlags & (1u << 5)) != 0u;
+        stats.bombDropPublicationDebug = s_bombDropPublicationDebug.load(std::memory_order_relaxed);
+        const uint64_t bombPositionSampleUs = s_bombDebugPositionSampleUs.load(std::memory_order_relaxed);
+        if (stats.bombPositionValid && bombPositionSampleUs > 0 && nowUs >= bombPositionSampleUs)
+            stats.bombPositionAgeUs = nowUs - bombPositionSampleUs;
+        stats.bombSourceFlags = s_bombDebugSourceFlags.load(std::memory_order_relaxed);
+        stats.bombRawFlags = s_bombDebugRawFlags.load(std::memory_order_relaxed);
+        stats.bombConfidence = s_bombDebugConfidence.load(std::memory_order_relaxed);
+        stats.bombDefuserSlot = s_bombDebugDefuserSlot.load(std::memory_order_relaxed);
+        stats.bombBlowLeftMs = s_bombDebugBlowLeftMs.load(std::memory_order_relaxed);
+        stats.bombDefuseLeftMs = s_bombDebugDefuseLeftMs.load(std::memory_order_relaxed);
+        stats.bombCarried =
+            !stats.bombPlanted &&
+            !stats.bombDropped &&
+            stats.bombConfidence > 0 &&
+            (stats.bombSourceFlags &
+             (BombResolveSourceCarrySignal |
+              BombResolveSourceCarrySticky |
+              BombResolveSourceAttachGrace |
+              BombResolveSourceSpatialVeto)) != 0u;
+        return stats;
+    }
+
+    esp::DebugStats GetDebugStats()
+    {
+        auto stats = GetDebugPanelStats();
+        const uint64_t nowUs = stats.uptimeUs;
         {
             std::lock_guard<std::mutex> lock(s_playerFlagDiagnosticsMutex);
             if (s_playerFlagDiagnostics.sceneSerial == s_sceneResetSerial.load(std::memory_order_relaxed) &&
@@ -1988,28 +2121,8 @@ namespace esp {
             s_cameraPublishDropCount.load(std::memory_order_relaxed);
         stats.settingsSnapshotReuseCount =
             s_settingsSnapshotReuseCount.load(std::memory_order_relaxed);
-        stats.lastPublishUs = s_lastPublishUs.load(std::memory_order_relaxed);
         stats.cycleUs = s_dataWorkerCycleUs.load(std::memory_order_relaxed);
         stats.maxCycleUs = s_dataWorkerMaxCycleUs.load(std::memory_order_relaxed);
-        stats.recentMaxCycleUs =
-            s_dataWorkerRecentMaxCycleUs.load(std::memory_order_relaxed);
-        const uint64_t dataWindowStartUs =
-            s_dataWorkerRecentWindowStartUs.load(std::memory_order_relaxed);
-        if (dataWindowStartUs > 0 && nowUs >= dataWindowStartUs)
-            stats.cycleWindowAgeUs = nowUs - dataWindowStartUs;
-        stats.cycleP50Us = s_dataWorkerCycleP50Us.load(std::memory_order_relaxed);
-        stats.cycleP95Us = s_dataWorkerCycleP95Us.load(std::memory_order_relaxed);
-        stats.cycleP99Us = s_dataWorkerCycleP99Us.load(std::memory_order_relaxed);
-        stats.deadlineMissCount =
-            s_dataWorkerDeadlineMissCount.load(std::memory_order_relaxed);
-        stats.cycleSampleCount10s =
-            s_dataWorkerCycleSampleCount.load(std::memory_order_relaxed);
-        stats.cycleOverBudgetCount10s =
-            s_dataWorkerCycleOverBudgetCount.load(std::memory_order_relaxed);
-        stats.cycleOver5msCount10s =
-            s_dataWorkerCycleOver5msCount.load(std::memory_order_relaxed);
-        stats.cycleOver16msCount10s =
-            s_dataWorkerCycleOver16msCount.load(std::memory_order_relaxed);
         stats.playerCoreAnomalyCount10s =
             s_playerCoreAnomalyCount.load(std::memory_order_relaxed);
         stats.playerCoreRecoveredCount10s =
@@ -2048,19 +2161,19 @@ namespace esp {
             s_playerZeroPawnHeldSlotCount.load(std::memory_order_relaxed);
         stats.playerCoreHeldSlots =
             s_playerCoreHeldSlotCount.load(std::memory_order_relaxed);
-        stats.activePlayers = s_activePlayerCount.load(std::memory_order_relaxed);
-        stats.playerSlotBudget = s_playerSlotScanLimitStat.load(std::memory_order_relaxed);
         stats.engineMaxClients = s_engineMaxClients.load(std::memory_order_relaxed);
-        stats.highestEntityIdx = s_highestEntityIdxStat.load(std::memory_order_relaxed);
         stats.entitySlotStride =
             s_entitySlotStrideStat.load(std::memory_order_relaxed);
-        stats.worldMarkerCount = s_worldMarkerCountStat.load(std::memory_order_relaxed);
         stats.worldTrackedEntityCount = s_worldTrackedEntityCountStat.load(std::memory_order_relaxed);
         stats.worldCandidateCount = s_worldCandidateCountStat.load(std::memory_order_relaxed);
         stats.worldUtilityCandidateCount = s_worldUtilityCandidateCountStat.load(std::memory_order_relaxed);
         stats.worldClassifiedCandidateCount = s_worldClassifiedCandidateCountStat.load(std::memory_order_relaxed);
         stats.worldIdentityPendingCount = s_worldIdentityPendingCountStat.load(std::memory_order_relaxed);
         stats.worldReadCounts = s_worldReadCountsStat.load(std::memory_order_relaxed);
+        stats.worldInfernoReads = s_worldInfernoReadsStat.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < stats.worldReadSchedule.size(); ++i)
+            stats.worldReadSchedule[i] = s_worldReadScheduleStats[i].load(std::memory_order_relaxed);
+        stats.worldInfernoProbes = s_worldInfernoProbeStat.load(std::memory_order_relaxed);
         stats.worldReadDemand = s_worldReadDemandStat.load(std::memory_order_relaxed);
         stats.worldMarkerCapacityDrops = s_worldMarkerCapacityDropsStat.load(std::memory_order_relaxed);
         stats.worldMarkerReadGapHolds = s_worldMarkerReadGapHoldsStat.load(std::memory_order_relaxed);
@@ -2074,7 +2187,19 @@ namespace esp {
             stats.visibilityCommitAgeUs = nowUs - visibilityLastCommitUs;
         stats.visibilityEnabled = s_visibilityEnabled.load(std::memory_order_relaxed);
         stats.visibilityLocalMaskResolved = s_visibilityLocalMaskResolved.load(std::memory_order_relaxed);
-        stats.uptimeUs = nowUs;
+        const auto spectatorPanel = s_spectatorPanelStat.load(std::memory_order_relaxed);
+        stats.spectatorListActive = spectatorPanel != 0u;
+        if (stats.spectatorListActive) {
+            const auto pollTime = s_spectatorPollTimeUs.load(std::memory_order_relaxed);
+            const auto poll = s_spectatorPollStat.load(std::memory_order_relaxed);
+            stats.spectatorsShown = spectatorPanel - 1u;
+            stats.spectatorCandidates = static_cast<uint32_t>(poll & 0xFFu);
+            stats.spectatorResolved = static_cast<uint32_t>((poll >> 8) & 0xFFu);
+            stats.spectatorHeld = static_cast<uint32_t>((poll >> 16) & 0xFFu);
+            stats.spectatorPollUs = poll >> 24;
+            if (pollTime != 0 && nowUs >= pollTime)
+                stats.spectatorPollAgeUs = nowUs - pollTime;
+        }
         const uint64_t sessionStartUs = s_sessionStartUs.load(std::memory_order_relaxed);
         if (sessionStartUs > 0 && nowUs >= sessionStartUs)
             stats.sessionUptimeUs = nowUs - sessionStartUs;
@@ -2082,9 +2207,6 @@ namespace esp {
         else if (stats.highestEntityIdx <= 1200) stats.worldScanTargetIntervalUs = 70000;
         else if (stats.highestEntityIdx <= 2000) stats.worldScanTargetIntervalUs = 90000;
         else stats.worldScanTargetIntervalUs = 120000;
-        const uint64_t lastWorldScanUs = s_lastWorldScanCommittedUs.load(std::memory_order_relaxed);
-        if (lastWorldScanUs > 0 && nowUs >= lastWorldScanUs)
-            stats.worldScanAgeUs = nowUs - lastWorldScanUs;
         uint64_t playerAuxLastAtUs = 0;
         uint64_t inventoryLastAtUs = 0;
         uint64_t boneReadsLastAtUs = 0;
@@ -2162,41 +2284,16 @@ namespace esp {
             (std::max)(stats.stages.totalUs, fixedCurrentUs + deferredLanePeakUs);
         stats.camera.cycleUs = s_cameraWorkerCycleUs.load(std::memory_order_relaxed);
         stats.camera.maxCycleUs = s_cameraWorkerMaxCycleUs.load(std::memory_order_relaxed);
-        stats.camera.recentMaxCycleUs =
-            s_cameraWorkerRecentMaxCycleUs.load(std::memory_order_relaxed);
-        const uint64_t cameraWindowStartUs =
-            s_cameraWorkerRecentWindowStartUs.load(std::memory_order_relaxed);
-        if (cameraWindowStartUs > 0 && nowUs >= cameraWindowStartUs)
-            stats.camera.recentWindowAgeUs = nowUs - cameraWindowStartUs;
-        stats.camera.p50Us = s_cameraWorkerCycleP50Us.load(std::memory_order_relaxed);
-        stats.camera.p95Us = s_cameraWorkerCycleP95Us.load(std::memory_order_relaxed);
-        stats.camera.p99Us = s_cameraWorkerCycleP99Us.load(std::memory_order_relaxed);
-        stats.camera.deadlineMissCount =
-            s_cameraWorkerDeadlineMissCount.load(std::memory_order_relaxed);
-        stats.camera.sampleCount10s =
-            s_cameraWorkerCycleSampleCount.load(std::memory_order_relaxed);
-        stats.camera.overBudgetCount10s =
-            s_cameraWorkerCycleOverBudgetCount.load(std::memory_order_relaxed);
-        stats.camera.over5msCount10s =
-            s_cameraWorkerCycleOver5msCount.load(std::memory_order_relaxed);
-        stats.camera.over16msCount10s =
-            s_cameraWorkerCycleOver16msCount.load(std::memory_order_relaxed);
         stats.dma.executeScatterTotalUs = Memory::DMA_EXECUTE_SCATTER_TOTAL_US.load(std::memory_order_relaxed);
         stats.dma.executeScatterPeakUs = Memory::DMA_EXECUTE_SCATTER_PEAK_US.load(std::memory_order_relaxed);
-        stats.dma.executeScatterRecentPeakUs =
-            Memory::DMA_EXECUTE_SCATTER_RECENT_PEAK_US.load(std::memory_order_relaxed);
-        const uint64_t scatterWindowStartUs =
-            Memory::DMA_EXECUTE_SCATTER_RECENT_WINDOW_START_US.load(
-                std::memory_order_relaxed);
-        const uint64_t scatterNowUs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-        if (scatterWindowStartUs > 0 &&
-            scatterNowUs >= scatterWindowStartUs) {
-            stats.dma.executeScatterRecentWindowAgeUs =
-                scatterNowUs - scatterWindowStartUs;
-        }
+        const auto scatterSummary = Memory::GetScatterLatencySummary();
+        stats.dma.executeScatterRecentPeakUs = scatterSummary.peakUs;
+        stats.dma.executeScatterRecentWindowAgeUs = scatterSummary.windowAgeUs;
+        stats.dma.executeScatterAvgUs = scatterSummary.avgUs;
+        stats.dma.executeScatterP50Us = scatterSummary.p50Us;
+        stats.dma.executeScatterP95Us = scatterSummary.p95Us;
+        stats.dma.executeScatterP99Us = scatterSummary.p99Us;
+        stats.dma.executeScatterP999Us = scatterSummary.p999Us;
         stats.dma.executeScatterCount = Memory::DMA_EXECUTE_SCATTER_COUNT.load(std::memory_order_relaxed);
         stats.dma.scatterBudgetUs = Memory::DMA_SCATTER_BUDGET_US.load(std::memory_order_relaxed);
         stats.dma.scatterRequestedBytes = Memory::DMA_SCATTER_REQUESTED_BYTES.load(std::memory_order_relaxed);
@@ -2205,6 +2302,16 @@ namespace esp {
         stats.dma.scatterIncompleteRequests = Memory::DMA_SCATTER_INCOMPLETE_REQUESTS.load(std::memory_order_relaxed);
         stats.dma.scatterPartialBatches = Memory::DMA_SCATTER_PARTIAL_BATCHES.load(std::memory_order_relaxed);
         stats.dma.scatterSetupFailures = Memory::DMA_SCATTER_SETUP_FAILURES.load(std::memory_order_relaxed);
+        stats.dma.directReadCount = Memory::DMA_DIRECT_READ_COUNT.load(std::memory_order_relaxed);
+        stats.dma.totalBytesRead = Memory::DMA_TOTAL_BYTES_READ.load(std::memory_order_relaxed);
+        stats.dma.backgroundReadCount = Memory::DMA_BACKGROUND_READ_COUNT.load(std::memory_order_relaxed);
+        stats.dma.backgroundDeferredCount = Memory::DMA_BACKGROUND_DEFERRED_COUNT.load(std::memory_order_relaxed);
+        stats.dma.backgroundBytes = Memory::DMA_BACKGROUND_BYTES.load(std::memory_order_relaxed);
+        stats.dma.foregroundCount = Memory::READ_PRIORITY.ForegroundCount();
+        stats.dma.foregroundPressure = Memory::READ_PRIORITY.UnderPressure(dma::ReadPriority::NowUs());
+        stats.dma.scatterCoalescedMerges = Memory::DMA_SCATTER_COALESCED_MERGES.load(std::memory_order_relaxed);
+        stats.dma.scatterPhysicalRanges = Memory::DMA_SCATTER_PHYSICAL_RANGES.load(std::memory_order_relaxed);
+        stats.dma.scatterCachedBatches = Memory::DMA_SCATTER_CACHED_BATCHES.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(s_readQualityMutex);
             stats.dma.readQualityInterval = s_readQualityInterval;
@@ -2212,16 +2319,11 @@ namespace esp {
         if (stats.dma.readQualityInterval.valid &&
             nowUs >= stats.dma.readQualityInterval.completedAtUs)
             stats.dma.readQualityIntervalAgeUs = nowUs - stats.dma.readQualityInterval.completedAtUs;
-        stats.dma.executeScatterRecentCount =
-            Memory::DMA_EXECUTE_SCATTER_RECENT_COUNT.load(std::memory_order_relaxed);
-        stats.dma.executeScatterOver1msRecentCount =
-            Memory::DMA_EXECUTE_SCATTER_OVER_1MS_RECENT_COUNT.load(std::memory_order_relaxed);
-        stats.dma.executeScatterOverBudgetRecentCount =
-            Memory::DMA_EXECUTE_SCATTER_OVER_BUDGET_RECENT_COUNT.load(std::memory_order_relaxed);
-        stats.dma.executeScatterOver5msRecentCount =
-            Memory::DMA_EXECUTE_SCATTER_OVER_5MS_RECENT_COUNT.load(std::memory_order_relaxed);
-        stats.dma.executeScatterOver16msRecentCount =
-            Memory::DMA_EXECUTE_SCATTER_OVER_16MS_RECENT_COUNT.load(std::memory_order_relaxed);
+        stats.dma.executeScatterRecentCount = scatterSummary.samples;
+        stats.dma.executeScatterOver1msRecentCount = scatterSummary.over1ms;
+        stats.dma.executeScatterOverBudgetRecentCount = scatterSummary.overBudget;
+        stats.dma.executeScatterOver5msRecentCount = scatterSummary.over5ms;
+        stats.dma.executeScatterOver16msRecentCount = scatterSummary.over16ms;
         stats.dma.scatterHandleCreateTotalUs =
             s_scatterHandleCreateTotalUs.load(std::memory_order_relaxed);
         stats.dma.scatterHandleCreatePeakUs =
@@ -2299,51 +2401,39 @@ namespace esp {
         stats.dma.cacheMode = static_cast<uint8_t>(cacheMode);
         stats.dma.cacheProfileVerified = s_dmaCacheProfileVerified.load(std::memory_order_acquire);
         const auto overlayStats = overlay::GetPerfStats();
+        stats.overlay.menu = overlayStats.menu;
+        stats.overlay.visible = overlayStats.visible;
+        stats.overlay.framesRecorded = overlayStats.history.framesRecorded;
+        stats.overlay.lastFrameAgeUs = overlayStats.LastFrameAgeUs();
         stats.overlay.frameUs = overlayStats.frameUs;
         stats.overlay.maxFrameUs = overlayStats.maxFrameUs;
         stats.overlay.syncUs = overlayStats.syncUs;
         stats.overlay.drawUs = overlayStats.drawUs;
         stats.overlay.presentUs = overlayStats.presentUs;
         stats.overlay.pacingWaitUs = overlayStats.pacingWaitUs;
+        stats.overlay.avgFrameUs = overlayStats.avgFrameUs;
+        stats.overlay.p50FrameUs = overlayStats.p50FrameUs;
+        stats.overlay.p95FrameUs = overlayStats.p95FrameUs;
+        stats.overlay.p99FrameUs = overlayStats.p99FrameUs;
+        stats.overlay.p95DrawUs = overlayStats.p95DrawUs;
+        stats.overlay.frameSamples10s = overlayStats.frameSamples10s;
+        stats.overlay.slowFrames = overlayStats.history.slowFrames;
+        stats.overlay.pacingTimeouts = overlayStats.history.pacingTimeouts;
+        stats.overlay.worstFrameUs = overlayStats.history.worst.frameUs;
+        stats.overlay.menuOpen = overlayStats.visible && overlayStats.history.last.menuOpen;
+        stats.overlay.menuUs = overlayStats.history.last.menuUs;
+        stats.overlay.menuFirstFrameUs = overlayStats.history.menuFirstFrameUs;
+        const auto& slowFrame = overlayStats.history.lastSlow;
+        stats.overlay.lastSlowUs = slowFrame.frameUs;
+        stats.overlay.lastSlowMenuUs = slowFrame.menuUs;
+        stats.overlay.lastSlowDrawUs = slowFrame.drawUs;
+        stats.overlay.lastSlowPacingUs = slowFrame.pacingWaitUs;
+        stats.overlay.lastSlowPresentUs = slowFrame.presentUs;
+        stats.overlay.lastSlowMessagesUs = slowFrame.messagesUs;
         stats.overlay.graphicsRecoveries = overlayStats.graphicsRecoveries;
         stats.overlay.graphicsLastError = overlayStats.graphicsLastError;
-        {
-            CameraFrame cameraFrame = {};
-            if (ReadCameraFrame(cameraFrame)) {
-                const uint64_t cameraSampledAtUs = TickNowUs();
-                const bool cameraSceneMatches =
-                    cameraFrame.sceneSerial ==
-                    s_sceneResetSerial.load(std::memory_order_relaxed);
-                stats.liveViewValid =
-                    cameraSceneMatches && cameraFrame.viewValid;
-                stats.liveLocalPosValid =
-                    cameraSceneMatches && cameraFrame.localPosValid;
-                if (cameraFrame.viewUpdatedUs > 0 && cameraSampledAtUs >= cameraFrame.viewUpdatedUs)
-                    stats.cameraViewAgeUs = cameraSampledAtUs - cameraFrame.viewUpdatedUs;
-                if (cameraFrame.localPosUpdatedUs > 0 && cameraSampledAtUs >= cameraFrame.localPosUpdatedUs)
-                    stats.cameraLocalPosAgeUs = cameraSampledAtUs - cameraFrame.localPosUpdatedUs;
-            }
-        }
-        stats.liveViewFresh =
-            stats.liveViewValid &&
-            stats.cameraViewAgeUs <= kLiveCameraFreshnessUs;
-        stats.liveLocalPosFresh =
-            stats.liveLocalPosValid &&
-            stats.cameraLocalPosAgeUs <= kLiveCameraFreshnessUs;
-        stats.engineMenu = s_engineMenu.load(std::memory_order_relaxed);
-        stats.dataWorkerTargetHz = s_dataWorkerTargetHz.load(std::memory_order_relaxed);
-        stats.cameraWorkerTargetHz = s_cameraWorkerTargetHz.load(std::memory_order_relaxed);
-        stats.cameraReadsEnabled = s_cameraReadsEnabled.load(std::memory_order_relaxed);
-        stats.engineInGame = s_engineInGame.load(std::memory_order_relaxed);
-        stats.engineResolved = s_engineStatusResolved.load(std::memory_order_relaxed);
-        if (!worker::ShouldReadLiveCamera(true, stats.engineResolved,
-                stats.engineInGame, stats.engineMenu, false)) {
-            stats.liveViewValid = stats.liveViewFresh = false;
-            stats.liveLocalPosValid = stats.liveLocalPosFresh = false;
-        }
         stats.engineBackgroundMap = s_engineBackgroundMap.load(std::memory_order_relaxed);
         stats.engineSignOnState = s_engineSignOnState.load(std::memory_order_relaxed);
-        stats.sceneEpoch = s_sceneResetSerial.load(std::memory_order_relaxed);
         stats.mapEpoch = s_mapEpoch.load(std::memory_order_relaxed);
         stats.bombEpoch = s_bombEpoch.load(std::memory_order_relaxed);
         stats.warmupState =
@@ -2362,43 +2452,12 @@ namespace esp {
             std::lock_guard<std::mutex> lock(s_runtimeResetMutex);
             strncpy_s(stats.lastResetReason, sizeof(stats.lastResetReason), s_lastRuntimeResetReason, _TRUNCATE);
         }
-        stats.playersCore = GetSubsystemHealthInfo(RuntimeSubsystem::PlayersCore, nowUs);
-        stats.cameraView = GetSubsystemHealthInfo(RuntimeSubsystem::CameraView, nowUs);
-        stats.gamerulesMap = GetSubsystemHealthInfo(RuntimeSubsystem::GameRulesMap, nowUs);
-        stats.bones = GetSubsystemHealthInfo(RuntimeSubsystem::Bones, nowUs);
-        stats.world = GetSubsystemHealthInfo(RuntimeSubsystem::World, nowUs);
-        const uint32_t bombFlags = s_bombDebugFlags.load(std::memory_order_relaxed);
-        stats.bombPlanted = (bombFlags & (1u << 0)) != 0u;
-        stats.bombTicking = (bombFlags & (1u << 1)) != 0u;
-        stats.bombBeingDefused = (bombFlags & (1u << 2)) != 0u;
-        stats.bombDropped = (bombFlags & (1u << 3)) != 0u;
-        stats.bombBoundsValid = (bombFlags & (1u << 4)) != 0u;
-        stats.bombPositionValid = (bombFlags & (1u << 5)) != 0u;
-        stats.bombDropPublicationDebug = s_bombDropPublicationDebug.load(std::memory_order_relaxed);
-        const uint64_t bombPositionSampleUs = s_bombDebugPositionSampleUs.load(std::memory_order_relaxed);
-        if (stats.bombPositionValid && bombPositionSampleUs > 0 && nowUs >= bombPositionSampleUs)
-            stats.bombPositionAgeUs = nowUs - bombPositionSampleUs;
-        stats.bombSourceFlags = s_bombDebugSourceFlags.load(std::memory_order_relaxed);
-        stats.bombRawFlags = s_bombDebugRawFlags.load(std::memory_order_relaxed);
-        stats.bombConfidence = s_bombDebugConfidence.load(std::memory_order_relaxed);
-        stats.bombDefuserSlot = s_bombDebugDefuserSlot.load(std::memory_order_relaxed);
-        stats.bombBlowLeftMs = s_bombDebugBlowLeftMs.load(std::memory_order_relaxed);
-        stats.bombDefuseLeftMs = s_bombDebugDefuseLeftMs.load(std::memory_order_relaxed);
-        stats.bombCarried =
-            !stats.bombPlanted &&
-            !stats.bombDropped &&
-            stats.bombConfidence > 0 &&
-            (stats.bombSourceFlags &
-             (BombResolveSourceCarrySignal |
-              BombResolveSourceCarrySticky |
-              BombResolveSourceAttachGrace |
-              BombResolveSourceSpatialVeto)) != 0u;
         constexpr uint64_t kRecentEspEventWindowUs = 30000000u;
         constexpr uint64_t kBoneRejectEventWindowUs = 5000000u;
         std::lock_guard<std::mutex> espEventLock(s_espEventMutex);
         const uint32_t espEventCount = std::min<uint32_t>(
             s_espEventCount.load(std::memory_order_relaxed),
-            static_cast<uint32_t>(esp::DebugStats::kMaxEspEvents));
+            static_cast<uint32_t>(std::size(s_espEventRing)));
         const uint32_t espEventWrite = s_espEventWriteIndex.load(std::memory_order_relaxed);
         uint32_t collectedEspEvents = 0;
         for (uint32_t i = 0; i < espEventCount && collectedEspEvents < esp::DebugStats::kMaxEspEvents; ++i) {
@@ -2409,8 +2468,7 @@ namespace esp {
             const uint64_t ageUs = nowUs >= source.timeUs ? (nowUs - source.timeUs) : 0;
             if (ageUs > kRecentEspEventWindowUs)
                 continue;
-            if ((static_cast<EspEventType>(source.type) == EspEventType::BoneRejected ||
-                 static_cast<EspEventType>(source.type) == EspEventType::CoreRejected) &&
+            if (static_cast<EspEventType>(source.type) == EspEventType::BoneRejected &&
                 ageUs > kBoneRejectEventWindowUs) {
                 continue;
             }
@@ -2446,18 +2504,8 @@ namespace esp {
         Vector3 snapshotViewOffset = {};
         bool snapshotViewOffsetValid = false;
         uint64_t snapshotViewOffsetUpdatedAtUs = 0;
-        for (;;) {
-            const int publishedIndex =
-                s_publishedSnapshotIdx.load(std::memory_order_acquire);
-            if (!state::IsSnapshotSlotIndexValid(publishedIndex))
-                return false;
-            SnapshotSlot& slot = s_snapshotSlots[publishedIndex];
-            std::shared_lock lock(slot.mutex);
-            if (s_publishedSnapshotIdx.load(std::memory_order_acquire) !=
-                publishedIndex) {
-                continue;
-            }
-            const EntitySnapshot& snap = slot.data;
+        const auto readResult = state::ReadPublishedAtomicSlot(s_snapshotSlots, s_publishedSnapshotIdx,
+            [&](const EntitySnapshot& snap) {
             std::copy(
                 std::begin(snap.players),
                 std::end(snap.players),
@@ -2548,8 +2596,9 @@ namespace esp {
             result.viewUpdatedAtUs = 0;
             result.sceneSerial = snap.sceneSerial;
             result.localIsDead = snap.localIsDead;
-            break;
-        }
+            });
+        if (readResult != state::FrameReadResult::Read)
+            return false;
         const ActiveMapStateSnapshot activeMapState = CopyActiveMapState();
         if (!activeMapState.key.empty()) {
             strncpy_s(

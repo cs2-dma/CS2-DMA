@@ -4,7 +4,9 @@ struct _EXCEPTION_POINTERS;
 
 namespace bootstrap {
 
+enum class CrashKind { StructuredException, Terminate, PureCall, InvalidParameter, Abort, Main, Startup };
+
 void InstallCrashHandler();
-void WriteCrashLog(const char* type, const char* message, struct _EXCEPTION_POINTERS* info);
+bool WriteCrashLog(CrashKind kind, struct _EXCEPTION_POINTERS* info = nullptr) noexcept;
 
 }

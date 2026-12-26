@@ -17,7 +17,6 @@ namespace app::updates::policy
     inline constexpr std::string_view kReleasesUrl = "https://github.com/cs2-dma/CS2-DMA/releases";
     inline constexpr std::size_t kMaximumResponseBytes = 256 * 1024;
     inline constexpr uint64_t kAutomaticIntervalMs = 30 * 60 * 1000;
-    inline constexpr uint64_t kManualCooldownMs = 60 * 1000;
 
     using Version = std::array<uint32_t, 4>;
 

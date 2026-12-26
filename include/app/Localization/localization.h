@@ -12,8 +12,17 @@ namespace app::localization
         SimplifiedChinese = 1
     };
 
+    enum class CatalogState { Ready, Fallback, Failed };
+
+    constexpr CatalogState ResolveCatalogState(bool requestedAvailable, bool fallbackAvailable) noexcept
+    {
+        return requestedAvailable ? CatalogState::Ready :
+            fallbackAvailable ? CatalogState::Fallback : CatalogState::Failed;
+    }
+
     void Initialize() noexcept;
     Language GetLanguage() noexcept;
+    CatalogState GetCatalogState(Language language) noexcept;
     void SetLanguage(Language language, bool persist = true) noexcept;
 
     [[nodiscard]] const char* Get(const char* englishKey) noexcept;

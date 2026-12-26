@@ -124,13 +124,18 @@ namespace esp::data
         return true;
     }
 
+    inline uint16_t PlayerCoreMissingFields(const PlayerCoreReadCompletion& read) noexcept
+    {
+        return (read.healthBytes != sizeof(int) ? 1u : 0u) |
+               (read.armorBytes != sizeof(int) ? 2u : 0u) |
+               (read.lifeStateBytes != sizeof(uint8_t) ? 4u : 0u) |
+               (read.positionBytes != sizeof(Vector3) ? 8u : 0u) |
+               (read.teamReadRequired && read.teamBytes != sizeof(PlayerTeamSample) ? 16u : 0u);
+    }
+
     inline bool IsPlayerCoreReadComplete(const PlayerCoreReadCompletion& read)
     {
-        return read.healthBytes == sizeof(int) &&
-               read.armorBytes == sizeof(int) &&
-               read.lifeStateBytes == sizeof(uint8_t) &&
-               read.positionBytes == sizeof(Vector3) &&
-               (!read.teamReadRequired || read.teamBytes == sizeof(PlayerTeamSample));
+        return PlayerCoreMissingFields(read) == 0u;
     }
 
     enum class CoreRejectionReason : uint16_t { None, Team, Health, Armor, LifeState, Position };

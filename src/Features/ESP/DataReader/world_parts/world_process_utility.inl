@@ -3,9 +3,6 @@
             bool heSubclassKnownNow = knownHeSubclass;
             bool infernoSubclassKnownNow = knownInfernoSubclass;
             
-            const bool unknownUtilityProbeCandidate = isUnknownUtilityProbe[idx];
-            if (unknownUtilityProbeCandidate)
-                ++unknownUtilityProbeCount;
             const bool relevantUtilityEntity =
                 wantsWorldUtilityData &&
                 exactClass != esp::data::WorldEntityClass::DroppedWeapon &&
@@ -14,8 +11,7 @@
                  knownDecoySubclass ||
                  knownHeSubclass ||
                  knownInfernoSubclass ||
-                 knownMolotovProjectileSubclass ||
-                 unknownUtilityProbeCandidate);
+                 knownMolotovProjectileSubclass);
             if (!relevantUtilityEntity)
                 continue;
             const bool firstHistory = !s_worldUtilityHasHistory[idx];
@@ -46,8 +42,11 @@
                     s_worldUtilityStationarySinceUs[idx],
                     s_worldUtilityStationarySamples[idx]);
 
+            const bool infernoSampleReadThisScan =
+                exactClass == esp::data::WorldEntityClass::Inferno &&
+                (worldInfernoBurningReadBytes[idx] != 0u || worldInfernoTickReadBytes[idx] != 0u);
             const auto utilityFieldFresh = [&](DWORD bytesRead, size_t expectedBytes) {
-                return !reuseCachedWorldUtilityDetails &&
+                return (!reuseCachedWorldUtilityDetails || infernoSampleReadThisScan) &&
                        esp::data::IsWorldFieldReadComplete(bytesRead, expectedBytes);
             };
             const bool smokeTickFresh =
@@ -66,6 +65,11 @@
                 utilityFieldFresh(worldInfernoFireCountReadBytes[idx], sizeof(int)) && esp::data::IsInfernoCountSample(worldInfernoFireCount[idx]);
             const bool infernoPostEffectFresh =
                 utilityFieldFresh(worldInfernoPostEffectReadBytes[idx], sizeof(uint8_t)) && esp::data::IsUtilityFlagSample(worldInfernoInPostEffect[idx]);
+            const bool infernoBurningKnown =
+                utilityFieldFresh(worldInfernoBurningReadBytes[idx], sizeof(uint8_t));
+            const bool infernoBurningActive =
+                infernoBurningKnown && worldInfernoBurningActive[idx] != 0u;
+            const bool exactInferno = exactClass == esp::data::WorldEntityClass::Inferno;
             const bool decoyTickFresh =
                 utilityFieldFresh(worldDecoyTickReadBytes[idx], sizeof(int)) && esp::data::IsUtilityTickSample(worldDecoyTick[idx]);
             const bool decoyClientTickFresh =
@@ -76,6 +80,10 @@
                 utilityFieldFresh(worldVelocityReadBytes[idx], sizeof(Vector3)) && IsFiniteVec(worldVelocities[idx]);
 
             using Field = esp::data::UtilityField;
+            auto& infernoBurningSeen = s_worldUtilityFieldTimes[idx][static_cast<size_t>(Field::InfernoBurningSeen)];
+            if (infernoBurningActive)
+                infernoBurningSeen = nowUs;
+            const bool infernoBurningHistory = infernoBurningSeen != 0u && nowUs >= infernoBurningSeen;
             auto fieldAvailable = [&](Field field, bool fresh) {
                 return esp::data::UpdateUtilityFieldFreshness(
                     s_worldUtilityFieldTimes[idx], field, fresh, nowUs);
@@ -153,9 +161,9 @@
             const bool infernoLifeValid = (infernoLife >= 0.5f && infernoLife <= 30.0f);
             const bool infernoStrongState =
                 (infernoLifeValid || infernoSubclassKnownNow) &&
-                infernoFireCountAvailable &&
-                infernoFireCountSane &&
-                (infernoFireCount > 0) &&
+                (!infernoBurningKnown || infernoBurningActive) &&
+                ((infernoFireCountAvailable && infernoFireCountSane && infernoFireCount > 0) ||
+                 infernoBurningActive) &&
                 (!infernoPostEffectSane || infernoInPostEffect == 0);
             const bool smokeEffectState = esp::data::HasSmokeActivation(
                 smokeActiveAvailable, smokeActive, smokeSpawnedAvailable, smokeEffectSpawned);
@@ -176,12 +184,12 @@
                 decoyClientTickValid = false;
             }
             if (smokeTickValid && !isSmokeGrenade)
-                smokeTickValid = smokeSubclassKnownNow || unknownUtilityProbeCandidate;
+                smokeTickValid = smokeSubclassKnownNow;
             if (decoyTickValid && !isDecoyGrenade)
-                decoyTickValid = decoySubclassKnownNow || unknownUtilityProbeCandidate;
+                decoyTickValid = decoySubclassKnownNow;
             if (explodeTickValid && !isHeGrenade)
-                explodeTickValid = heSubclassKnownNow || unknownUtilityProbeCandidate;
-            if (infernoTickValid && !isInfernoGrenade && !infernoSubclassKnownNow && !infernoStrongState && !unknownUtilityProbeCandidate)
+                explodeTickValid = heSubclassKnownNow;
+            if (infernoTickValid && !isInfernoGrenade && !infernoSubclassKnownNow && !infernoStrongState)
                 infernoTickValid = false;
 
             const float infernoDurationSec = esp::data::ResolveInfernoDuration(
@@ -196,7 +204,8 @@
                 smokeTickValid && esp::data::IsUtilityTickExpired(
                     smokeTick, kSmokeDurationSec, safeIntervalPerTick, utilityGameTime);
             const bool infernoTickExpired =
-                infernoTickValid && esp::data::IsUtilityTickExpired(
+                infernoTickValid && (!infernoBurningActive || infernoRemaining == 0.0f) &&
+                esp::data::IsUtilityTickExpired(
                     infernoTick, infernoDurationSec, safeIntervalPerTick, utilityGameTime);
             const bool decoyTickExpired =
                 decoyTimingValid && esp::data::IsUtilityTickExpired(
@@ -206,7 +215,7 @@
                     explodeTick, kExplosiveDurationSec, safeIntervalPerTick, utilityGameTime);
 
             const bool rawSmokeEvidence =
-                (isSmokeGrenade || smokeSubclassKnownNow || unknownUtilityProbeCandidate) &&
+                (isSmokeGrenade || smokeSubclassKnownNow) &&
                 smokeActiveSane &&
                 ((smokeTickValid && (smokeRemaining > 0.0f || smokeEffectState)) ||
                  (!smokeTickValid && smokeEffectState));
@@ -214,8 +223,7 @@
                 exactClass == esp::data::WorldEntityClass::Inferno ||
                 knownInfernoSubclass;
             const bool infernoIdentityEvidence =
-                (infernoTickValid || infernoStrongState) &&
-                (infernoEffectIdentity || unknownUtilityProbeCandidate);
+                (infernoTickValid || infernoStrongState) && infernoEffectIdentity;
             bumpEvidenceCounter(rawSmokeEvidence, s_worldSmokeEvidenceCount[idx]);
             bumpEvidenceCounter(infernoIdentityEvidence, s_worldInfernoEvidenceCount[idx]);
             const bool infernoTypeConfirmed =
@@ -226,11 +234,11 @@
                 (infernoTickValid || infernoStrongState) &&
                 (infernoRemaining > 0.0f || infernoStrongState);
             const bool rawDecoyEvidence =
-                (isDecoyGrenade || decoySubclassKnownNow || unknownUtilityProbeCandidate) &&
+                (isDecoyGrenade || decoySubclassKnownNow) &&
                 decoyTimingValid &&
                 (decoyRemaining > 0.0f || decoyTicksAligned || decoyClientTickValid);
             const bool rawExplosiveEvidence =
-                (isHeGrenade || heSubclassKnownNow || unknownUtilityProbeCandidate) &&
+                (isHeGrenade || heSubclassKnownNow) &&
                 explodeTickValid &&
                 (explodeRemaining > 0.0f);
             const bool rawEvidence =
@@ -270,6 +278,7 @@
                 (!esp::data::IsUtilityRemainingUnknown(smokeRemaining) || smokeTickExpired);
             const bool infernoTickKnown =
                 infernoTickValid &&
+                (exactInferno || !infernoBurningKnown || infernoBurningActive) &&
                 (!esp::data::IsUtilityRemainingUnknown(infernoRemaining) || infernoTickExpired);
             const bool decoyTickKnown =
                 decoyTimingValid &&
@@ -282,9 +291,10 @@
                 smokeTickKnown &&
                 smokeRemaining <= 0.0f;
             const bool infernoExplicitTerminal =
-                infernoPostEffectAvailable &&
-                infernoPostEffectSane &&
-                infernoInPostEffect != 0u;
+                (infernoPostEffectAvailable && infernoPostEffectSane && infernoInPostEffect != 0u) ||
+                (s_worldInfernoLatched[idx] && esp::data::ConfirmInfernoExtinguished(
+                    s_worldUtilityFieldTimes[idx][static_cast<size_t>(Field::InfernoEmptySince)],
+                    infernoBurningHistory && infernoBurningKnown, infernoBurningActive, nowUs));
             const bool smokeStationaryFallbackAllowed = false;
             const bool decoyStationaryFallbackAllowed =
                 exactClass == esp::data::WorldEntityClass::DecoyProjectile ||
@@ -384,9 +394,7 @@
             };
             const bool exactEntityClassKnown =
                 worldClassKinds[idx] != static_cast<uint8_t>(esp::data::WorldEntityClass::Unknown);
-            const bool deferPersistentUtility =
-                (firstHistory && !exactEntityClassKnown) ||
-                (warmupWorldScan && unknownUtilityProbeCandidate);
+            const bool deferPersistentUtility = firstHistory && !exactEntityClassKnown;
             if (deferPersistentUtility) {
                 pushProjectileMarker(rawSmokeEvidence, rawInfernoEvidence, rawDecoyEvidence);
                 storeUtilityHistory();

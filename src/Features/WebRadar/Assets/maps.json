@@ -58,6 +58,25 @@
       }
     },
     {
+      "name": "de_cbble",
+      "display_name": "Cobblestone",
+      "origin": {
+        "x": -3615.0,
+        "y": 2712.0
+      },
+      "scale": 4.724792,
+      "bounds": {
+        "min_x": -3615.0,
+        "max_x": 1223.187008,
+        "min_y": -2126.187008,
+        "max_y": 2712.0
+      },
+      "images": {
+        "radar": "/data/de_cbble/radar.webp",
+        "background": "/data/de_cbble/radar.webp"
+      }
+    },
+    {
       "name": "de_cache",
       "display_name": "Cache",
       "origin": {

@@ -1,23 +1,34 @@
 #pragma once
 
+#include "app/Config/profile_name_utils.h"
+#include "app/Input/input_device_policy.h"
+
 #include <string>
+#include <vector>
 
 namespace ui {
 struct MenuState {
-    char profileName[64] = "default";
-    char webMapOverride[96] = {};
-    char webRemoteHost[128] = {};
-    char webRemoteLogin[64] = {};
-    char webRemotePassword[128] = {};
-    char webRemotePath[256] = {};
+    enum class SettingsPage { General, Profiles, Device };
+    SettingsPage settingsPage = SettingsPage::General;
+    bool debugOpen = false;
+    char profileName[app::profile_name::kMaxProfileNameLength + 1] = "default";
 
-    bool profileInit = false;
-    bool webRemoteInit = false;
+    std::string profileSource;
+    bool editingProfileName = false;
+    std::vector<std::string> profileChoices;
     bool waitingForMenuKey = false;
     bool waitingForOverlayKey = false;
+    bool menuKeyCaptureArmed = false;
+    bool overlayKeyCaptureArmed = false;
 
-    unsigned char menuKeyCaptureSnapshot[256] = {};
-    unsigned char overlayKeyCaptureSnapshot[256] = {};
+    app::input::KeyCaptureState menuKeyCapture;
+    app::input::KeyCaptureState overlayKeyCapture;
+
+    void CancelControlCapture() noexcept
+    {
+        waitingForMenuKey = waitingForOverlayKey = false;
+        menuKeyCaptureArmed = overlayKeyCaptureArmed = false;
+    }
 
     std::string statusText;
     float statusShownAt = 0.0f;

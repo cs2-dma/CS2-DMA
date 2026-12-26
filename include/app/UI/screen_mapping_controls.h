@@ -23,7 +23,7 @@ inline void RenderScreenMappingControls()
     constexpr const char* scalingModes[] = {"Stretch", "Keep aspect (black bars)", "Custom image area"};
     ImGui::TextDisabled("%s", KEVQ_TR("Game image scaling"));
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-    if (ImGui::BeginCombo("##game_scaling", KEVQ_TR(scalingModes[std::clamp(mapping.scaling, 0, 2)]))) {
+    if (ui::widgets::BeginMenuList("##game_scaling", KEVQ_TR(scalingModes[std::clamp(mapping.scaling, 0, 2)]))) {
         for (int i = 0; i < 3; ++i)
             if (ImGui::Selectable(KEVQ_TR(scalingModes[i]), mapping.scaling == i)) mapping.scaling = i;
         ImGui::EndCombo();

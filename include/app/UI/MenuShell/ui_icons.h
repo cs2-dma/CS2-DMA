@@ -8,6 +8,71 @@ namespace ui::icons
 {
     // Bootstrap Icons v1.13.1 subset. See the bundled MIT license.
     inline constexpr wchar_t kFontResourceName[] = L"BOOTSTRAP_ICONS_TTF";
+    inline constexpr wchar_t kOutlineResourceName[] = L"LUCIDE_MENU_TTF";
+    enum class Outline : ImWchar {
+        ArrowsFullscreen = 0xE112,
+        BoundingBoxCircles = 0xE061,
+        Crosshair = 0xE0AC,
+        Display = 0xE11D,
+        Eye = 0xE0BA,
+        Flag = 0xE0D1,
+        Globe = 0xE0E8,
+        HeartPulse = 0xE36E,
+        People = 0xE1A4,
+        PersonArmsUp = 0xE21E,
+        Radar = 0xE497,
+        Rulers = 0xE14B,
+        Shield = 0xE158,
+        Sliders = 0xE29A,
+        Stopwatch = 0xE1E0,
+        EyeSlash = 0xE0BB,
+        Tools = 0xE1B1,
+        CashStack = 0xE052,
+        ArrowRepeat = 0xE145,
+        ShieldCheck = 0xE1FF,
+        BoxSeam = 0xE129,
+        HourglassSplit = 0xE296,
+        Settings = 0xE154,
+        Layers = 0xE529,
+        Activity = 0xE038,
+        Focus = 0xE257,
+        Info = 0xE0F9,
+    };
+    inline constexpr ImWchar kOutlineRanges[] = {
+        0xE038, 0xE038,
+        0xE052, 0xE052,
+        0xE061, 0xE061,
+        0xE0AC, 0xE0AC,
+        0xE0BA, 0xE0BA,
+        0xE0BB, 0xE0BB,
+        0xE0D1, 0xE0D1,
+        0xE0E8, 0xE0E8,
+        0xE0F9, 0xE0F9,
+        0xE112, 0xE112,
+        0xE11D, 0xE11D,
+        0xE129, 0xE129,
+        0xE145, 0xE145,
+        0xE14B, 0xE14B,
+        0xE154, 0xE154,
+        0xE158, 0xE158,
+        0xE1A4, 0xE1A4,
+        0xE1B1, 0xE1B1,
+        0xE1E0, 0xE1E0,
+        0xE1FF, 0xE1FF,
+        0xE21E, 0xE21E,
+        0xE257, 0xE257,
+        0xE296, 0xE296,
+        0xE29A, 0xE29A,
+        0xE36E, 0xE36E,
+        0xE497, 0xE497,
+        0xE529, 0xE529,
+        0
+    };
+
+    ImFont* LoadFont(ImGuiIO& io, const wchar_t* resourceName, const ImWchar* ranges);
+    int LoadBrand(ImGuiIO& io);
+    bool DrawOutline(ImDrawList* list, Outline icon, ImVec2 center, float size, ImU32 tint, float radians = 0.0f) noexcept;
+
 
     enum class Icon : ImWchar
     {

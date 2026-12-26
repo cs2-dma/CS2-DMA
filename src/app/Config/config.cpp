@@ -7,6 +7,7 @@
 #include "app/Config/user_state.h"
 #include "app/Input/input_device_policy.h"
 #include "app/Platform/file_replace.h"
+#include "app/Platform/user_secret.h"
 #include "Features/Target/target_policy.h"
 #include "Features/ESP/Render/presentation_policy.h"
 #include "Features/WebRadar/webradar.h"
@@ -21,9 +22,11 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cwchar>
 #include <filesystem>
-#include <fstream>
+#include <sstream>
 #include <mutex>
+#include <optional>
 #include <limits>
 #include <string_view>
 #include <system_error>
@@ -54,21 +57,39 @@ namespace {
         return true;
     }
 
-    bool ReadConfigDocument(const std::filesystem::path& path, json& root)
+    enum class ExistingConfigStatus : uint8_t {
+        Missing,
+        Valid,
+        UnsupportedSchema,
+        CorruptOrEmpty,
+    };
+
+    ExistingConfigStatus InspectConfigDocument(const std::filesystem::path& path, json& root)
     {
         std::error_code ec;
-        const auto size = std::filesystem::file_size(path, ec);
-        if (ec || size == 0 || size > kMaxConfigBytes)
-            return false;
         try {
-            std::ifstream file(path, std::ios::binary);
-            if (!file.is_open())
-                return false;
-            root = json::parse(file, nullptr, false);
-            return IsSupportedConfig(root);
+            std::string contents;
+            if (!app::platform::ReadFileBounded(path, kMaxConfigBytes, contents, ec))
+                return ec == std::errc::no_such_file_or_directory ?
+                    ExistingConfigStatus::Missing : ExistingConfigStatus::CorruptOrEmpty;
+            bool tooDeep = false;
+            root = json::parse(contents, [&](int depth, auto, auto&) {
+                tooDeep = tooDeep || depth > 64;
+                return !tooDeep;
+            }, false);
+            if (tooDeep || root.is_discarded() || !root.is_object())
+                return ExistingConfigStatus::CorruptOrEmpty;
+            return IsSupportedConfig(root)
+                ? ExistingConfigStatus::Valid
+                : ExistingConfigStatus::UnsupportedSchema;
         } catch (...) {
-            return false;
+            return ExistingConfigStatus::CorruptOrEmpty;
         }
+    }
+
+    bool ReadConfigDocument(const std::filesystem::path& path, json& root)
+    {
+        return InspectConfigDocument(path, root) == ExistingConfigStatus::Valid;
     }
 
     bool PreserveConfigBackup(const std::filesystem::path& path)
@@ -104,32 +125,28 @@ namespace {
     using app::config_parse::ParseIntString;
     using app::config_parse::ToLower;
     using app::config_parse::Trim;
-    using app::profile_name::IsReservedProfileName;
     using app::profile_name::IsUsableProfileName;
     using app::profile_name::SanitizeProfileName;
 
     using app::paths::GetConfigDirectory;
     using app::paths::GetLegacyProfilesDirectory;
-    using app::paths::GetSettingsDirectory;
 
-    std::filesystem::path BuildProfilePathObject(const std::string& profileName)
+    std::filesystem::path BuildProfilePath(const std::string& profileName)
     {
         const std::string safeName = SanitizeProfileName(profileName);
-        return GetConfigDirectory() / (safeName + ".json");
+        const auto directory = GetConfigDirectory();
+        return directory.empty() ? std::filesystem::path{} : directory / (safeName + ".json");
     }
 
     std::vector<std::filesystem::path> CollectLegacyProfilePathCandidates(const std::string& profileName)
     {
         const std::string safeName = SanitizeProfileName(profileName);
+        const auto configDirectory = GetConfigDirectory();
+        const auto legacyDirectory = GetLegacyProfilesDirectory();
         return {
-            GetConfigDirectory() / (safeName + ".ini"),
-            GetLegacyProfilesDirectory() / (safeName + ".ini"),
+            configDirectory.empty() ? std::filesystem::path{} : configDirectory / (safeName + ".ini"),
+            legacyDirectory.empty() ? std::filesystem::path{} : legacyDirectory / (safeName + ".ini"),
         };
-    }
-
-    std::string BuildProfilePath(const std::string& profileName)
-    {
-        return BuildProfilePathObject(profileName).string();
     }
 
     std::array<float, 4> CopyColor(const float src[4])
@@ -147,6 +164,8 @@ namespace {
         bool vsyncEnabled = true;
         int fpsLimit = 0;
         app::display::MappingSettings mapping;
+
+        bool operator==(const ScreenConfigSnapshot&) const = default;
     };
 
     struct ConfigSnapshot {
@@ -156,7 +175,15 @@ namespace {
         app::state::WebRadarSettings webRadar = {};
         app::state::UiSettings ui = {};
         ScreenConfigSnapshot screen = {};
+
+        bool operator==(const ConfigSnapshot&) const = default;
     };
+
+    bool s_hasLastCheckedDirtyState = false;
+    std::string s_lastCheckedProfile;
+    ConfigSnapshot s_lastCheckedSnapshot;
+    webradar::remote::Settings s_lastCheckedRemote;
+    uint64_t s_lastCheckedPasswordRevision = 0;
 
     ConfigSnapshot CaptureCurrentConfig()
     {
@@ -190,39 +217,25 @@ namespace {
 
     const ConfigSnapshot& GetDefaultConfig()
     {
-        static const ConfigSnapshot defaults = CaptureCurrentConfig();
+        static const ConfigSnapshot defaults = {};
         return defaults;
     }
 
-    bool SaveJsonConfig(const std::string& jsonPath);
-    bool LoadJsonConfig(const std::string& jsonPath);
-    bool LoadFromLegacyPath(const std::filesystem::path& path);
-
     void DeleteLegacyProfileFiles(const std::string& profileName)
     {
-        std::unordered_set<std::string> seen;
+        std::unordered_set<std::filesystem::path> seen;
         for (const auto& path : CollectLegacyProfilePathCandidates(profileName)) {
-            const std::string key = path.lexically_normal().generic_string();
-            if (!seen.insert(key).second)
+            if (path.empty() || !seen.insert(path.lexically_normal()).second)
                 continue;
             if (PreserveConfigBackup(path))
                 app::platform::RemoveFileIfExists(path);
         }
     }
 
-    bool SaveToPath(const std::string& iniPath)
-    {
-        return SaveJsonConfig(iniPath);
-    }
-
-    bool LoadFromPath(const std::string& iniPath)
-    {
-        return LoadJsonConfig(iniPath);
-    }
-
     void PersistActiveProfileName(const std::string& profileName)
     {
-        app::user_state::SaveActiveProfile(SanitizeProfileName(profileName));
+        if (!app::user_state::SaveActiveProfile(profileName))
+            app::diagnostics::WriteFallbackError("Active profile preference could not be saved.");
     }
 
     std::string LoadPersistedActiveProfileName()
@@ -231,8 +244,7 @@ namespace {
         if (!app::user_state::LoadActiveProfile(&profileName))
             return {};
 
-        const std::string name = SanitizeProfileName(profileName);
-        return name.empty() ? std::string{} : name;
+        return IsUsableProfileName(profileName) ? profileName : std::string{};
     }
 
     json& EnsureSection(json& root, std::string_view sectionName)
@@ -635,6 +647,9 @@ namespace {
             g::overlayMonitorIndex = defaults.ui.overlayMonitorIndex;
         if (!app::input::IsSelectableDeviceKind(g::inputDeviceKind))
             g::inputDeviceKind = defaults.ui.inputDeviceKind;
+        if (g::inputDeviceMakcuBaud != 0 &&
+            !app::input::IsMakcuBaudRate(static_cast<uint32_t>(g::inputDeviceMakcuBaud)))
+            g::inputDeviceMakcuBaud = defaults.ui.inputDeviceMakcuBaud;
         if (g::inputDeviceNetPort < 0 || g::inputDeviceNetPort > 65535)
             g::inputDeviceNetPort = defaults.ui.inputDeviceNetPort;
         if (g::inputDeviceNetHost.size() > 64)
@@ -881,6 +896,7 @@ namespace {
         LoadInt(ini, "UI", "MenuToggleKey", g::menuToggleKey);
         LoadInt(ini, "UI", "OverlayToggleKey", g::overlayToggleKey);
         LoadInt(ini, "UI", "InputDeviceKind", g::inputDeviceKind);
+        LoadInt(ini, "UI", "InputDeviceMakcuBaud", g::inputDeviceMakcuBaud);
         LoadString(ini, "UI", "InputDeviceNetHost", g::inputDeviceNetHost);
         LoadInt(ini, "UI", "InputDeviceNetPort", g::inputDeviceNetPort);
         LoadString(ini, "UI", "InputDeviceNetKey", g::inputDeviceNetKey);
@@ -889,9 +905,11 @@ namespace {
     IniDocument ParseIniFile(const std::filesystem::path& path)
     {
         IniDocument ini;
-        std::ifstream file(path, std::ios::binary);
-        if (!file.is_open())
+        std::string contents;
+        std::error_code ec;
+        if (!app::platform::ReadFileBounded(path, kMaxConfigBytes, contents, ec))
             return ini;
+        std::istringstream file(std::move(contents));
 
         std::string currentSection;
         std::string line;
@@ -927,52 +945,37 @@ namespace {
         return ini;
     }
 
-    bool WriteJsonConfig(const std::string& jsonPath, const json& finalRoot)
+    bool WriteJsonConfig(const std::filesystem::path& jsonPath, const json& finalRoot)
     {
         if (!IsSupportedConfig(finalRoot))
             return false;
-        std::filesystem::path path(jsonPath);
+        const auto& path = jsonPath;
         std::error_code ec;
-        json merged = finalRoot;
-        if (std::filesystem::exists(path, ec)) {
-            json previous;
-            if (!ReadConfigDocument(path, previous) || !PreserveConfigBackup(path))
-                return false;
-            previous.merge_patch(finalRoot);
-            merged = std::move(previous);
-        } else if (ec) {
+        app::platform::FileTransactionLock transaction(path);
+        if (!transaction)
             return false;
-        }
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec)
+        json merged;
+        const auto status = InspectConfigDocument(path, merged);
+        if (status == ExistingConfigStatus::Missing)
+            return app::platform::WriteFileAtomically(path, finalRoot.dump(4), ec);
+        if (status != ExistingConfigStatus::Valid || !PreserveConfigBackup(path))
             return false;
-
-        std::filesystem::path tmpPath = path;
-        tmpPath += ".tmp";
-        {
-            std::ofstream file(tmpPath, std::ios::binary | std::ios::trunc);
-            if (!file.is_open())
-                return false;
-            file << merged.dump(4);
-            file.flush();
-            if (!file.good())
-                return false;
-        }
-        if (!app::platform::ReplaceFileWithTemp(tmpPath, path, ec)) {
-            std::filesystem::remove(tmpPath, ec);
-            return false;
-        }
-        return true;
+        merged.merge_patch(finalRoot);
+        return app::platform::WriteFileAtomically(path, merged.dump(4), ec);
     }
 
-    bool SaveJsonConfig(const std::string& jsonPath)
+    bool SaveJsonConfig(const std::filesystem::path& jsonPath)
     {
-        std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
-        #include "config_parts/config_save_json_body.inl"
-        return WriteJsonConfig(jsonPath, root);
+        json snapshot;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
+            #include "config_parts/config_save_json_body.inl"
+            snapshot = std::move(root);
+        }
+        return WriteJsonConfig(jsonPath, snapshot);
     }
 
-    bool LoadJsonConfig(const std::string& jsonPath)
+    bool LoadJsonConfig(const std::filesystem::path& jsonPath)
     {
         json loadedRoot;
         if (!ReadConfigDocument(jsonPath, loadedRoot))
@@ -1014,22 +1017,23 @@ namespace {
 
     bool MigrateLegacyProfileToJson(const std::string& profileName)
     {
+        if (!IsUsableProfileName(profileName))
+            return false;
         const std::string cleanName = SanitizeProfileName(profileName);
-        const std::filesystem::path jsonPath = BuildProfilePathObject(cleanName);
+        const auto jsonPath = BuildProfilePath(cleanName);
+        if (jsonPath.empty()) return false;
 
         std::error_code ec;
         if (std::filesystem::exists(jsonPath, ec)) {
             json existing;
-            if (!ReadConfigDocument(jsonPath, existing))
-                return false;
-            return true;
+            return ReadConfigDocument(jsonPath, existing);
         }
+        if (ec) return false;
 
         std::filesystem::path legacySource;
-        std::unordered_set<std::string> seen;
+        std::unordered_set<std::filesystem::path> seen;
         for (const auto& candidate : CollectLegacyProfilePathCandidates(cleanName)) {
-            const std::string key = candidate.lexically_normal().generic_string();
-            if (!seen.insert(key).second)
+            if (candidate.empty() || !seen.insert(candidate.lexically_normal()).second)
                 continue;
 
             ec.clear();
@@ -1042,11 +1046,12 @@ namespace {
         if (legacySource.empty())
             return false;
 
+        std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
         const ConfigSnapshot savedSnapshot = CaptureCurrentConfig();
         const std::string savedActiveProfile = CopyActiveProfile();
         const bool savedJustLoaded = g::configJustLoaded;
 
-        const bool migrated = LoadFromLegacyPath(legacySource) && SaveToPath(jsonPath.string());
+        const bool migrated = LoadFromLegacyPath(legacySource) && SaveJsonConfig(jsonPath);
 
         ApplyConfig(savedSnapshot);
         SetActiveProfile(savedActiveProfile);
@@ -1058,37 +1063,40 @@ namespace {
         return migrated;
     }
 
-    void MigrateAllLegacyProfilesToJson()
+    std::vector<std::string> DiscoverProfiles()
     {
-        std::unordered_set<std::string> profileNames;
-        std::error_code ec;
-
-        const std::filesystem::path directories[] = {
-            GetConfigDirectory(),
-            GetLegacyProfilesDirectory(),
-        };
-
-        for (const auto& directory : directories) {
-            ec.clear();
-            if (directory.empty() || !std::filesystem::exists(directory, ec))
-                continue;
-
-            for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
-                if (ec || !entry.is_regular_file())
+        std::unordered_map<std::string,std::string> profiles, legacy;
+        const auto scan = [&](const std::filesystem::path& directory, bool includeJson) {
+            if (directory.empty()) return;
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto& path = it->path();
+                const auto extension = path.extension();
+                const bool ini = _wcsicmp(extension.c_str(), L".ini") == 0;
+                if (!ini && (!includeJson || _wcsicmp(extension.c_str(), L".json") != 0)) continue;
+                std::error_code statusError;
+                if (!it->is_regular_file(statusError)) continue;
+                if (ini) {
+                    const auto bytes = it->file_size(statusError);
+                    if (statusError || bytes == 0 || bytes > kMaxConfigBytes) continue;
+                }
+                const auto stem = path.stem();
+                if (std::any_of(stem.native().begin(), stem.native().end(), [](wchar_t c) { return c > 127; }))
                     continue;
-
-                const std::filesystem::path& path = entry.path();
-                if (ToLower(path.extension().string()) != ".ini")
-                    continue;
-
-                const std::string name = path.stem().string();
-                if (!name.empty() && !IsReservedProfileName(name))
-                    profileNames.insert(name);
+                const auto name = stem.string();
+                if (IsUsableProfileName(name)) (ini ? legacy : profiles).try_emplace(ToLower(name), name);
             }
-        }
-
-        for (const auto& name : profileNames)
-            MigrateLegacyProfileToJson(name);
+        };
+        const auto configDir = GetConfigDirectory();
+        const auto legacyDir = GetLegacyProfilesDirectory();
+        scan(configDir, true);
+        if (legacyDir != configDir) scan(legacyDir, false);
+        profiles.merge(legacy);
+        std::vector<std::string> result;
+        result.reserve(profiles.size());
+        for (auto& entry : profiles) result.push_back(std::move(entry.second));
+        std::sort(result.begin(), result.end());
+        return result;
     }
 }
 
@@ -1098,15 +1106,17 @@ namespace {
         json root;
         webradar::remote::Settings remote;
         uint64_t sequence = 0;
+        std::optional<std::string> protectedPassword;
+        std::chrono::steady_clock::time_point retryAt{};
     };
 
     std::mutex s_asyncSaveMutex;
     std::condition_variable_any s_asyncSaveCv;
     std::unordered_map<std::string, ProfileSaveJob> s_pendingSaves;
-    std::unordered_map<std::string, std::string> s_queuedSnapshots;
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point> s_saveRetryAt;
+    std::unordered_map<std::string, ProfileSaveJob> s_failedSaves;
     std::mutex s_profileWriteMutex;
     std::unordered_map<std::string, uint64_t> s_writtenSequences;
+    uint64_t s_remoteWrittenSequence = 0;
     uint64_t s_saveSequence = 0;
     bool s_asyncSaveActive = false;
     bool s_asyncSaveStarted = false;
@@ -1117,19 +1127,32 @@ namespace {
         std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
         #include "config_parts/config_save_json_body.inl"
         return {SanitizeProfileName(profileName), std::move(root),
-            webradar::remote::CaptureSettingsFromGlobals(), ++s_saveSequence};
+            webradar::remote::CaptureSettingsFromGlobals(false), ++s_saveSequence,
+            app::platform::ProtectUserSecret(g::webRadarRemotePassword)};
     }
 
     bool SaveProfileContents(const ProfileSaveJob& job)
     {
         std::lock_guard<std::mutex> writeLock(s_profileWriteMutex);
-        auto& written = s_writtenSequences[job.profile];
+        auto& written = s_writtenSequences[ToLower(job.profile)];
         if (job.sequence <= written)
             return true;
-        if (!WriteJsonConfig(BuildProfilePath(job.profile), job.root) ||
-            !webradar::remote::SaveSettings(job.profile, job.remote))
+        const bool updateRemote = job.sequence > s_remoteWrittenSequence;
+        if ((updateRemote && !job.protectedPassword) || !WriteJsonConfig(BuildProfilePath(job.profile), job.root))
             return false;
+        if (updateRemote) {
+            if (!webradar::remote::SaveProtectedSettings(job.profile, job.remote, *job.protectedPassword))
+                return false;
+            s_remoteWrittenSequence = job.sequence;
+        }
         written = job.sequence;
+        {
+            std::lock_guard<std::mutex> lock(s_asyncSaveMutex);
+            const auto key = ToLower(job.profile);
+            const auto failed = s_failedSaves.find(key);
+            if (failed != s_failedSaves.end() && failed->second.sequence <= written)
+                s_failedSaves.erase(failed);
+        }
         DeleteLegacyProfileFiles(job.profile);
         return true;
     }
@@ -1140,9 +1163,32 @@ namespace {
             ProfileSaveJob job;
             {
                 std::unique_lock<std::mutex> lock(s_asyncSaveMutex);
-                s_asyncSaveCv.wait(lock, stopToken, [&] {
-                    return !s_pendingSaves.empty() || stopToken.stop_requested();
-                });
+                for (;;) {
+                    if (!s_pendingSaves.empty() || stopToken.stop_requested())
+                        break;
+                    auto nextRetry = std::chrono::steady_clock::time_point::max();
+                    const auto now = std::chrono::steady_clock::now();
+                    for (auto it = s_failedSaves.begin(); it != s_failedSaves.end();) {
+                        if (!it->second.protectedPassword) {
+                            ++it;
+                            continue;
+                        }
+                        const auto when = it->second.retryAt;
+                        if (when <= now) {
+                            s_pendingSaves.insert_or_assign(it->first, std::move(it->second));
+                            it = s_failedSaves.erase(it);
+                        } else {
+                            nextRetry = (std::min)(nextRetry, when);
+                            ++it;
+                        }
+                    }
+                    if (!s_pendingSaves.empty())
+                        break;
+                    if (nextRetry == std::chrono::steady_clock::time_point::max())
+                        s_asyncSaveCv.wait(lock, stopToken, [&] { return !s_pendingSaves.empty(); });
+                    else
+                        s_asyncSaveCv.wait_until(lock, stopToken, nextRetry, [&] { return !s_pendingSaves.empty(); });
+                }
                 if (s_pendingSaves.empty())
                     break;
                 auto it = s_pendingSaves.begin();
@@ -1157,12 +1203,15 @@ namespace {
                 app::diagnostics::WriteFallbackError("Config snapshot save failed");
             }
             {
-                std::lock_guard<std::mutex> lock(s_asyncSaveMutex);
-                if (!saved) {
-                    s_queuedSnapshots.erase(job.profile);
-                    s_saveRetryAt[job.profile] = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                } else {
-                    s_saveRetryAt.erase(job.profile);
+                std::scoped_lock lock(s_profileWriteMutex, s_asyncSaveMutex);
+                const auto key = ToLower(job.profile);
+                if (!saved && s_writtenSequences[key] < job.sequence) {
+                    job.retryAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    const auto pending = s_pendingSaves.find(key);
+                    const auto failed = s_failedSaves.find(key);
+                    if ((pending == s_pendingSaves.end() || pending->second.sequence < job.sequence) &&
+                        (failed == s_failedSaves.end() || failed->second.sequence < job.sequence))
+                        s_failedSaves.insert_or_assign(key, std::move(job));
                 }
                 s_asyncSaveActive = false;
             }
@@ -1170,65 +1219,92 @@ namespace {
         }
     }
 
-    void QueueProfileSave(ProfileSaveJob job, bool onlyIfDirty)
+    void QueueProfileSave(ProfileSaveJob job)
     {
         std::lock_guard<std::mutex> lock(s_asyncSaveMutex);
-        const std::string serialized = job.root.dump() + json::array({job.remote.enabled,
-            job.remote.host, job.remote.webPort, job.remote.sshPort, job.remote.login,
-            job.remote.password, job.remote.remotePath}).dump();
-        if (onlyIfDirty) {
-            const auto retry = s_saveRetryAt.find(job.profile);
-            if (retry != s_saveRetryAt.end() && std::chrono::steady_clock::now() < retry->second)
-                return;
-        }
-        const auto previous = s_queuedSnapshots.find(job.profile);
-        if (onlyIfDirty && previous != s_queuedSnapshots.end() &&
-            previous->second == serialized)
-            return;
+        const auto key = ToLower(job.profile);
         if (!s_asyncSaveStarted) {
             s_asyncSaveThread = std::jthread(AsyncSaveLoop);
             s_asyncSaveStarted = true;
         }
-        s_queuedSnapshots[job.profile] = serialized;
-        s_pendingSaves.insert_or_assign(job.profile, std::move(job));
+        s_pendingSaves.insert_or_assign(key, std::move(job));
+        s_failedSaves.erase(key);
         s_asyncSaveCv.notify_one();
     }
 }
 
 void config::Save()
 {
-    std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
     SaveNamed(CopyActiveProfile());
+}
+
+config::AsyncSaveStatus config::GetAsyncSaveStatus()
+{
+    std::lock_guard<std::mutex> lock(s_asyncSaveMutex);
+    return {s_pendingSaves.size(), s_failedSaves.size(), s_asyncSaveActive};
 }
 
 void config::SaveAsync()
 {
     std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
-    QueueProfileSave(CaptureProfileSave(CopyActiveProfile()), false);
+    QueueProfileSave(CaptureProfileSave(CopyActiveProfile()));
 }
 
-void config::SaveIfDirty()
+void config::SaveIfDirty(bool checkNow)
 {
     constexpr int64_t kDirtyCheckIntervalMs = 200;
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     int64_t nextCheckMs = s_nextDirtyCheckMs.load(std::memory_order_relaxed);
-    if (nowMs < nextCheckMs || !s_nextDirtyCheckMs.compare_exchange_strong(
+    if (checkNow)
+        s_nextDirtyCheckMs.store(nowMs + kDirtyCheckIntervalMs, std::memory_order_relaxed);
+    else if (nowMs < nextCheckMs || !s_nextDirtyCheckMs.compare_exchange_strong(
             nextCheckMs, nowMs + kDirtyCheckIntervalMs, std::memory_order_relaxed))
         return;
     std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
-    QueueProfileSave(CaptureProfileSave(CopyActiveProfile()), true);
+    const std::string activeProfile = CopyActiveProfile();
+    const ConfigSnapshot currentSnapshot = CaptureCurrentConfig();
+    const webradar::remote::Settings currentRemote = webradar::remote::CaptureSettingsFromGlobals(false);
+    const uint64_t passwordRevision = g::webRadarRemotePasswordRevision;
+    if (s_hasLastCheckedDirtyState &&
+        s_lastCheckedProfile == activeProfile &&
+        s_lastCheckedSnapshot == currentSnapshot &&
+        s_lastCheckedRemote == currentRemote && s_lastCheckedPasswordRevision == passwordRevision) {
+        std::lock_guard<std::mutex> saveLock(s_asyncSaveMutex);
+        const auto failed = s_failedSaves.find(ToLower(activeProfile));
+        if (failed == s_failedSaves.end() || failed->second.protectedPassword ||
+            std::chrono::steady_clock::now() < failed->second.retryAt)
+            return;
+    }
+    s_lastCheckedProfile = activeProfile;
+    s_lastCheckedSnapshot = currentSnapshot;
+    s_lastCheckedRemote = currentRemote;
+    s_lastCheckedPasswordRevision = passwordRevision;
+    s_hasLastCheckedDirtyState = true;
+    QueueProfileSave(CaptureProfileSave(activeProfile));
 }
 
-void config::FlushAsyncSaves()
+bool config::FlushAsyncSaves()
 {
-    std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
     SaveAsync();
     {
         std::unique_lock<std::mutex> lock(s_asyncSaveMutex);
-        s_asyncSaveCv.wait(lock, [] {
+        for (auto it = s_failedSaves.begin(); it != s_failedSaves.end();) {
+            if (it->second.protectedPassword && !s_pendingSaves.contains(it->first)) {
+                s_pendingSaves.emplace(it->first, std::move(it->second));
+                it = s_failedSaves.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        s_asyncSaveCv.notify_one();
+        const auto idle = [] {
             return s_pendingSaves.empty() && !s_asyncSaveActive;
-        });
+        };
+        if (!s_asyncSaveCv.wait_for(lock, std::chrono::seconds(3), idle)) {
+            app::diagnostics::WriteFallbackError("Waiting for configuration storage to finish during shutdown.");
+            s_asyncSaveCv.wait(lock, idle);
+        }
         s_asyncSaveThread.request_stop();
         s_asyncSaveCv.notify_one();
     }
@@ -1236,24 +1312,22 @@ void config::FlushAsyncSaves()
         s_asyncSaveThread.join();
     std::lock_guard<std::mutex> lock(s_asyncSaveMutex);
     s_asyncSaveStarted = false;
+    const bool saved = s_failedSaves.empty();
+    if (!saved)
+        app::diagnostics::WriteFallbackError("Some configuration changes could not be saved.");
+    return saved;
 }
 
 void config::Load()
 {
-    MigrateAllLegacyProfilesToJson();
-
     const std::string persistedProfile = LoadPersistedActiveProfileName();
-    if (!persistedProfile.empty())
-        SetActiveProfile(persistedProfile);
-
-    const std::string activeProfile = CopyActiveProfile();
+    const auto activeProfile = persistedProfile.empty() ? CopyActiveProfile() : persistedProfile;
     if (!LoadNamed(activeProfile) && activeProfile != "KevqDefault")
         LoadNamed("KevqDefault");
 }
 
 bool config::SaveNamed(const std::string& profileName)
 {
-    std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
     if (!IsUsableProfileName(profileName))
         return false;
     const std::string cleanName = SanitizeProfileName(profileName);
@@ -1267,54 +1341,31 @@ bool config::SaveNamed(const std::string& profileName)
 
 bool config::LoadNamed(const std::string& profileName)
 {
-    std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
-    {
-        std::unique_lock<std::mutex> pendingLock(s_asyncSaveMutex);
-        s_asyncSaveCv.wait(pendingLock, [] { return s_pendingSaves.empty() && !s_asyncSaveActive; });
-    }
-    std::lock_guard<std::mutex> writeLock(s_profileWriteMutex);
     if (!IsUsableProfileName(profileName))
         return false;
-    const std::string cleanName = SanitizeProfileName(profileName);
-    MigrateLegacyProfileToJson(cleanName);
-    const std::string path = BuildProfilePath(cleanName);
-    if (!LoadFromPath(path))
+    {
+        std::unique_lock<std::mutex> pendingLock(s_asyncSaveMutex);
+        if (!s_asyncSaveCv.wait_for(pendingLock, std::chrono::seconds(3),
+                [] { return s_pendingSaves.empty() && !s_asyncSaveActive; }))
+            return false;
+    }
+    std::lock_guard<std::mutex> writeLock(s_profileWriteMutex);
+    const auto path = BuildProfilePath(profileName);
+    std::error_code ec;
+    if (path.empty() || (!std::filesystem::exists(path, ec) && (ec || !MigrateLegacyProfileToJson(profileName))))
+        return false;
+    if (!LoadJsonConfig(path))
         return false;
 
-    SetActiveProfile(cleanName);
-    webradar::remote::LoadSettings(cleanName);
-    PersistActiveProfileName(cleanName);
+    SetActiveProfile(profileName);
+    webradar::remote::LoadSettings(profileName);
+    PersistActiveProfileName(profileName);
     return true;
 }
 
 std::vector<std::string> config::ListProfiles()
 {
-    std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
-    std::lock_guard<std::mutex> writeLock(s_profileWriteMutex);
-    MigrateAllLegacyProfilesToJson();
-
-    std::vector<std::string> result;
-    std::error_code ec;
-
-    const std::filesystem::path configDir(GetConfigDirectory());
-    if (std::filesystem::exists(configDir, ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator(configDir, ec)) {
-            if (ec || !entry.is_regular_file())
-                continue;
-
-            const std::filesystem::path& path = entry.path();
-            if (ToLower(path.extension().string()) != ".json")
-                continue;
-
-            const std::string name = path.stem().string();
-            if (!name.empty() && !IsReservedProfileName(name))
-                result.push_back(name);
-        }
-    }
-
-    std::sort(result.begin(), result.end());
-    result.erase(std::unique(result.begin(), result.end()), result.end());
-    return result;
+    return DiscoverProfiles();
 }
 
 std::string config::GetActiveProfile()

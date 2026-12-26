@@ -5,28 +5,52 @@
 
 void esp::EspRenderer::Draw()
 {
+    using render::PlayerFrame;
+    using render::RecordPlayerFrame;
     static esp::render::BombPositionInterpolator bombInterpolator;
     static std::array<esp::render::HealthTrail,64> healthTrails;
     static std::array<esp::render::DistanceReadout,64> distanceReadouts;
+    static thread_local state::SnapshotLease<EntitySnapshot> s_heldLease;
+    static thread_local uint64_t s_lastDrawPublishCount =
+        (std::numeric_limits<uint64_t>::max)();
     // A background menu camera can still produce a valid projection matrix.
     // Do not project the last gameplay frame through that unrelated camera.
     if (!s_engineStatusResolved.load(std::memory_order_relaxed) ||
         !s_engineInGame.load(std::memory_order_relaxed) ||
         s_engineMenu.load(std::memory_order_relaxed)) {
+        s_heldLease.Reset();
+        s_lastDrawPublishCount = (std::numeric_limits<uint64_t>::max)();
         bombInterpolator.Reset();
-        return;
+        return RecordPlayerFrame(PlayerFrame::InactiveScene);
     }
 
     if (!esp::render::HasOverlayDrawDemand(g::espEnabled, g::espWorld, g::espItem,
-        g::radarEnabled, g::radarSpectatorList, g::espBombTime, g::grenadeHelperEnabled)) return;
+        g::radarEnabled, g::radarSpectatorList, g::espBombTime, g::grenadeHelperEnabled)) {
+        s_heldLease.Reset();
+        s_lastDrawPublishCount = (std::numeric_limits<uint64_t>::max)();
+        return RecordPlayerFrame(PlayerFrame::Disabled);
+    }
 
     const float screenW = g::gameViewport.width;
     const float screenH = g::gameViewport.height;
-    if (screenW <= 0 || screenH <= 0) return;
+    if (screenW <= 0 || screenH <= 0) return RecordPlayerFrame(PlayerFrame::NoViewport);
 
-    static thread_local EntitySnapshot snap;
-    if (!ReadCurrentSnapshot(snap))
-        return;
+    const uint64_t publishCount = s_publishCount.load(std::memory_order_acquire);
+    if (!s_heldLease || publishCount != s_lastDrawPublishCount) {
+        if (auto freshLease = AcquireCurrentSnapshotLease()) {
+            s_heldLease = std::move(freshLease);
+            s_lastDrawPublishCount = publishCount;
+        } else if (!s_heldLease || !state::IsSceneSnapshotFresh(
+                       s_heldLease->sceneSerial,
+                       s_sceneResetSerial.load(std::memory_order_relaxed),
+                       s_heldLease->captureTimeUs,
+                       TickNowUs(),
+                       state::kPresentationReadGapHoldUs)) {
+            s_heldLease.Reset();
+            return RecordPlayerFrame(PlayerFrame::NoSnapshot);
+        }
+    }
+    const EntitySnapshot& snap = *s_heldLease;
 
     PlayerVisibilityFrame visibilityFrame = {};
     const bool hasVisibilityFrame = ReadPlayerVisibilityFrame(visibilityFrame);
@@ -35,26 +59,20 @@ void esp::EspRenderer::Draw()
     // Sample time after acquiring every frame: a concurrent publication must
     // not make a freshly acquired frame appear to come from the future.
     const uint64_t nowUs = TickNowUs();
-    if (!state::IsSceneSnapshotFresh(snap.sceneSerial,
-        s_sceneResetSerial.load(std::memory_order_relaxed), snap.captureTimeUs, nowUs)) {
+    const auto currentScene = s_sceneResetSerial.load(std::memory_order_relaxed);
+    if (!state::IsSceneSnapshotFresh(snap.sceneSerial, currentScene, snap.captureTimeUs, nowUs)) {
         bombInterpolator.Reset();
-        return;
+        return RecordPlayerFrame(snap.sceneSerial == currentScene
+            ? PlayerFrame::StaleSnapshot : PlayerFrame::SceneChanged);
     }
-    if (hasVisibilityFrame &&
+#include "../Render/spectator_list_overlay.inl"
+    const bool applyVisibilityFrame = hasVisibilityFrame &&
         state::ShouldApplyPlayerVisibilityFrame(
             visibilityFrame.sceneSerial,
             snap.sceneSerial,
             visibilityFrame.captureTimeUs,
             snap.captureTimeUs,
-            nowUs)) {
-        for (int i = 0; i < 64; ++i) {
-            if (snap.players[i].pawn != 0 &&
-                snap.players[i].pawn == visibilityFrame.players[i].pawn) {
-                snap.players[i].visible = visibilityFrame.players[i].visible;
-                snap.players[i].visibilityUpdatedAtUs = visibilityFrame.players[i].updatedAtUs;
-            }
-        }
-    }
+            nowUs);
 
     const esp::PlayerData* players = snap.players;
     const esp::PlayerData* prevPlayers = snap.prevPlayers;
@@ -89,9 +107,6 @@ void esp::EspRenderer::Draw()
             : prevCaptureTimeUs;
 
     bool usingLiveLocalPos = false;
-    auto isLikelyViewMatrix = [](const view_matrix_t& matrix) -> bool {
-        return esp::IsLikelyViewMatrix(matrix);
-    };
     static view_matrix_t s_lastGoodDrawViewMatrix = {};
     static bool s_lastGoodDrawViewMatrixValid = false;
     static uint64_t s_lastGoodDrawViewMatrixUs = 0;
@@ -102,21 +117,25 @@ void esp::EspRenderer::Draw()
         s_lastGoodDrawViewMatrixValid = false;
         s_lastGoodDrawViewMatrixUs = 0;
     }
-    if (esp::render::ShouldUpdateCachedViewMatrix(
-            isLikelyViewMatrix(snap.viewMatrix), snap.viewMatrixUpdatedAtUs,
-            s_lastGoodDrawViewMatrixValid, s_lastGoodDrawViewMatrixUs, nowUs)) {
-        memcpy(&s_lastGoodDrawViewMatrix, &snap.viewMatrix, sizeof(view_matrix_t));
+    bool projectionRejected = false;
+    const auto considerView = [&](const view_matrix_t& matrix, uint64_t updatedUs) {
+        if (!render::ShouldUpdateCachedViewMatrix(IsLikelyViewMatrix(matrix), updatedUs,
+                s_lastGoodDrawViewMatrixValid, s_lastGoodDrawViewMatrixUs, nowUs))
+            return;
+        // A partial matrix can pass the nonzero-element count even when the
+        // entire X, Y or W row is missing. Never replace a good view with it.
+        for (const int row : {0, 1, 3}) {
+            if (matrix[row][0] == 0 && matrix[row][1] == 0 &&
+                matrix[row][2] == 0 && matrix[row][3] == 0) {
+                projectionRejected = true;
+                return;
+            }
+        }
+        memcpy(&s_lastGoodDrawViewMatrix, &matrix, sizeof(view_matrix_t));
         s_lastGoodDrawViewMatrixValid = true;
-        s_lastGoodDrawViewMatrixUs = snap.viewMatrixUpdatedAtUs;
-    }
-    if (esp::render::ShouldReuseCachedViewMatrix(
-                   s_lastGoodDrawViewMatrixValid,
-                   s_lastGoodDrawViewMatrixUs,
-                   nowUs)) {
-        memcpy(&viewMatrix, &s_lastGoodDrawViewMatrix, sizeof(view_matrix_t));
-    } else {
-        s_lastGoodDrawViewMatrixValid = false;
-    }
+        s_lastGoodDrawViewMatrixUs = updatedUs;
+    };
+    considerView(snap.viewMatrix, snap.viewMatrixUpdatedAtUs);
 
     {
         const bool cameraSceneMatches =
@@ -128,26 +147,11 @@ void esp::EspRenderer::Draw()
             cameraFrame.viewUpdatedUs > 0 &&
             nowUs >= cameraFrame.viewUpdatedUs &&
             (nowUs - cameraFrame.viewUpdatedUs) <= kLiveCameraFreshnessUs;
-        if (liveViewFresh && esp::render::ShouldUpdateCachedViewMatrix(
-                isLikelyViewMatrix(cameraFrame.viewMatrix), cameraFrame.viewUpdatedUs,
-                s_lastGoodDrawViewMatrixValid, s_lastGoodDrawViewMatrixUs, nowUs)) {
-            memcpy(&viewMatrix, &cameraFrame.viewMatrix, sizeof(view_matrix_t));
-            if (cameraFrame.viewAnglesValid &&
-                cameraFrame.viewAnglesUpdatedUs > 0 &&
-                nowUs >= cameraFrame.viewAnglesUpdatedUs &&
-                (nowUs - cameraFrame.viewAnglesUpdatedUs) <=
-                    kLiveCameraFreshnessUs) {
-                viewAngles = cameraFrame.viewAngles;
-            }
-            memcpy(&s_lastGoodDrawViewMatrix, &viewMatrix, sizeof(view_matrix_t));
-            s_lastGoodDrawViewMatrixValid = true;
-            s_lastGoodDrawViewMatrixUs = cameraFrame.viewUpdatedUs;
-        } else if (!isLikelyViewMatrix(viewMatrix) &&
-                   esp::render::ShouldReuseCachedViewMatrix(
-                       s_lastGoodDrawViewMatrixValid,
-                       s_lastGoodDrawViewMatrixUs,
-                       nowUs)) {
-            memcpy(&viewMatrix, &s_lastGoodDrawViewMatrix, sizeof(view_matrix_t));
+        if (liveViewFresh)
+            considerView(cameraFrame.viewMatrix, cameraFrame.viewUpdatedUs);
+        if (cameraSceneMatches && cameraFrame.viewAnglesValid && IsFiniteVec(cameraFrame.viewAngles) &&
+            esp::render::IsFreshTimestamp(cameraFrame.viewAnglesUpdatedUs, nowUs, kLiveCameraFreshnessUs)) {
+            viewAngles = cameraFrame.viewAngles;
         }
 
         const bool liveLocalPosFresh =
@@ -162,11 +166,17 @@ void esp::EspRenderer::Draw()
         }
     }
 
+    if (projectionRejected)
+        render::rejectedProjectionFrames.fetch_add(1, std::memory_order_relaxed);
+    s_lastGoodDrawViewMatrixValid = render::ShouldReuseCachedViewMatrix(
+        s_lastGoodDrawViewMatrixValid, s_lastGoodDrawViewMatrixUs, nowUs);
+    const bool usableViewMatrix = s_lastGoodDrawViewMatrixValid;
+    if (usableViewMatrix)
+        memcpy(&viewMatrix, &s_lastGoodDrawViewMatrix, sizeof(view_matrix_t));
+
     ImDrawList* drawList = ImGui::GetBackgroundDrawList();
     if (!drawList)
-        return;
-
-    const bool usableViewMatrix = isLikelyViewMatrix(viewMatrix);
+        return RecordPlayerFrame(PlayerFrame::NoDrawList);
 
     {
     app::display::ViewportDrawScope viewportScope(*drawList, g::gameViewport);
@@ -276,8 +286,8 @@ void esp::EspRenderer::Draw()
     }
 
     if (g::espEnabled && usableViewMatrix) {
-        static uint64_t s_lastDrawInvalidPosEventUs[64] = {};
-        static uint64_t s_lastDrawDeathHoldEventUs[64] = {};
+        const int firstPlayerVertex = drawList->VtxBuffer.Size;
+        auto outcome = PlayerFrame::NoLivePlayers;
         static uint64_t s_lastDrawValidHoldEventUs[64] = {};
         
         
@@ -288,8 +298,6 @@ void esp::EspRenderer::Draw()
         static uint64_t s_playerRenderCacheSceneSerial = 0;
         if (s_playerRenderCacheSceneSerial != snap.sceneSerial) {
             s_playerRenderCacheSceneSerial = snap.sceneSerial;
-            memset(s_lastDrawInvalidPosEventUs, 0, sizeof(s_lastDrawInvalidPosEventUs));
-            memset(s_lastDrawDeathHoldEventUs, 0, sizeof(s_lastDrawDeathHoldEventUs));
             memset(s_lastDrawValidHoldEventUs, 0, sizeof(s_lastDrawValidHoldEventUs));
             memset(s_lastValidAliveUs, 0, sizeof(s_lastValidAliveUs));
             memset(s_lastValidPawn, 0, sizeof(s_lastValidPawn));
@@ -298,6 +306,7 @@ void esp::EspRenderer::Draw()
         
         
         
+        const auto viewColumns = esp::render::ViewMatrixColumns::FromMatrix(viewMatrix);
         for (int i = 0; i < 64; i++) {
             const esp::PlayerData& current = players[i];
             const esp::PlayerData& prevP = prevPlayers[i];
@@ -316,7 +325,7 @@ void esp::EspRenderer::Draw()
                         .pawn = current.pawn
                     }),
                     current.team)) {
-                s_lastValidAliveUs[i] = nowUs;
+                s_lastValidAliveUs[i] = current.coreUpdatedAtUs;
                 s_lastValidPawn[i] = current.pawn;
             }
             const bool prevValidAlive =
@@ -392,31 +401,24 @@ void esp::EspRenderer::Draw()
                 continue;
             }
             const esp::PlayerData& p = *effective;
-            if (!esp::render::IsFreshTimestamp(p.coreUpdatedAtUs, nowUs, esp::render::kPlayerRenderMaxAgeUs))
+            // A fresh local slot must not mask expired data for every eligible player.
+            outcome = std::max(outcome, PlayerFrame::Filtered);
+            if (IsLocalSnapshotSlot(snap, {.slotIndex = i, .pawn = p.pawn}))
                 continue;
-            const bool prevSlotAlive =
-                prevP.valid && prevP.pawn != 0 && prevP.pawn == p.pawn && prevP.health > 0;
-
-            if (p.health <= 0 &&
-                prevSlotAlive &&
-                esp::render::ShouldRecordDrawEvent(nowUs, s_lastDrawDeathHoldEventUs[i])) {
-                s_lastDrawDeathHoldEventUs[i] = nowUs;
-                RecordEspEvent({
-                    .type = EspEventType::DeathHold,
-                    .slot = static_cast<uint8_t>(i)
-                });
-            }
-            const int effectiveHealth = (p.health > 0) ? p.health : (prevSlotAlive ? prevP.health : 0);
-            if (effectiveHealth <= 0)
-                continue;
-            if (IsLocalSnapshotSlot(snap, {
-                    .slotIndex = i,
-                    .pawn = p.pawn
-                })) {
-                continue;
-            }
             if (!g::espShowTeammates && (localTeam == 2 || localTeam == 3) && p.team == localTeam)
                 continue;
+            outcome = std::max(outcome, PlayerFrame::StalePlayers);
+            if (!esp::render::IsFreshTimestamp(p.coreUpdatedAtUs, nowUs, esp::render::kPlayerRenderMaxAgeUs))
+                continue;
+            outcome = std::max(outcome, PlayerFrame::NotProjected);
+            bool effectiveVisible = p.visible;
+            uint64_t effectiveVisibilityUpdatedAtUs = p.visibilityUpdatedAtUs;
+            if (applyVisibilityFrame &&
+                p.pawn != 0 &&
+                p.pawn == visibilityFrame.players[i].pawn) {
+                effectiveVisible = visibilityFrame.players[i].visible;
+                effectiveVisibilityUpdatedAtUs = visibilityFrame.players[i].updatedAtUs;
+            }
 
             const bool canBlendSnapshots =
                 prevP.valid &&
@@ -424,21 +426,7 @@ void esp::EspRenderer::Draw()
                     prevP.pawnHandle, prevP.health, p.position, prevP.position) &&
                 playerCaptureTimeUs > prevPlayerCaptureTimeUs;
 
-            Vector3 effectivePos = p.position;
-            if (!isValidWorldPos(effectivePos)) {
-                if (prevSlotAlive && isValidWorldPos(prevP.position)) {
-                    if (esp::render::ShouldRecordDrawEvent(nowUs, s_lastDrawInvalidPosEventUs[i])) {
-                        s_lastDrawInvalidPosEventUs[i] = nowUs;
-                        RecordEspEvent({
-                            .type = EspEventType::InvalidPositionFallback,
-                            .slot = static_cast<uint8_t>(i)
-                        });
-                    }
-                    effectivePos = prevP.position;
-                } else {
-                    continue;
-                }
-            }
+            const Vector3& effectivePos = p.position;
 
             const Vector3 smoothedPos =
                 canBlendSnapshots ? lerpVec3(prevP.position, effectivePos) : effectivePos;
@@ -447,7 +435,7 @@ void esp::EspRenderer::Draw()
                     effectivePos,
                     smoothedPos,
                     p.velocity,
-                    esp::validation::IsValidVelocity(p.velocity),
+                    p.velocityValid && esp::validation::IsValidVelocity(p.velocity),
                     extrapolationSec);
             const Vector3 renderPlayerPos = motion.renderPosition;
             if (!isValidWorldPos(renderPlayerPos))
@@ -460,10 +448,13 @@ void esp::EspRenderer::Draw()
             Vector3 feetPos;
             Vector3 headPos;
             ScreenPos boneScreen[esp::kSkeletonScreenBoneCapacity] = {};
+            esp::render::ClipSpacePoint boneClip[esp::kSkeletonScreenBoneCapacity] = {};
             Vector3 boneWorld[esp::kSkeletonScreenBoneCapacity] = {};
             bool boneWorldValid[esp::kSkeletonScreenBoneCapacity] = {};
             Vector3 poseRenderOffset = motion.interpolationOffset + motion.extrapolationOffset;
             bool boneScreenValid[esp::kSkeletonScreenBoneCapacity] = {};
+            std::array<std::pair<ScreenPos, ScreenPos>, 24> clippedSkeletonSegments = {};
+            int clippedSkeletonSegmentCount = 0;
             int validBoneSegmentCount = 0;
             bool renderHasReliableBones = false;
             int leftToeBoneId = -1;
@@ -584,15 +575,20 @@ void esp::EspRenderer::Draw()
                         bonePos = bonePos + poseRenderOffset;
                         boneWorld[b] = bonePos;
                         boneWorldValid[b] = true;
-                        boneScreen[b] = WorldToScreen(bonePos, viewMatrix, screenW, screenH);
+                        esp::render::ProjectBoneClipAndScreen(
+                            bonePos, viewColumns, screenW, screenH, boneClip[b], boneScreen[b]);
                         boneScreenValid[b] = boneScreen[b].onScreen;
                     }
                     for (int pairIdx = 0; pairIdx < skeletonPairCount; ++pairIdx) {
                         const BonePair& pair = skeletonPairs[pairIdx];
                         ScreenPos a{}, b{};
-                        if (boneWorldValid[pair.from] && boneWorldValid[pair.to] &&
-                            esp::render::ClipProjectedSegment(boneWorld[pair.from],boneWorld[pair.to],
-                                viewMatrix,screenW,screenH,a,b)) ++validBoneSegmentCount;
+                        if (boneClip[pair.from].valid && boneClip[pair.to].valid &&
+                            esp::render::ClipProjectedClipPoints(boneClip[pair.from], boneClip[pair.to],
+                                screenW, screenH, a, b)) {
+                            ++validBoneSegmentCount;
+                            if (clippedSkeletonSegmentCount < static_cast<int>(clippedSkeletonSegments.size()))
+                                clippedSkeletonSegments[clippedSkeletonSegmentCount++] = {a, b};
+                        }
                     }
                     if (boneScreenValid[esp::FOOT_HEEL_L] && hasLeftToeBone && boneScreenValid[leftToeBoneId])
                         ++validBoneSegmentCount;
@@ -610,13 +606,18 @@ void esp::EspRenderer::Draw()
             if (!IsFiniteVec(feetPos) || !IsFiniteVec(headPos))
                 continue;
 
-            ScreenPos screenFeet = WorldToScreen(feetPos, viewMatrix, screenW, screenH);
-            ScreenPos screenHead = WorldToScreen(headPos, viewMatrix, screenW, screenH);
-            const ScreenPos fallbackScreenFeet = WorldToScreen(fallbackFeetPos, viewMatrix, screenW, screenH);
-            const ScreenPos fallbackScreenHead = WorldToScreen(fallbackHeadPos, viewMatrix, screenW, screenH);
+            ScreenPos screenFeet{}, screenHead{}, fallbackScreenFeet{}, fallbackScreenHead{};
             bool usingFallbackBox = false;
-            bool onScreen = screenFeet.onScreen && screenHead.onScreen;
-            const bool fallbackOnScreen = fallbackScreenFeet.onScreen && fallbackScreenHead.onScreen;
+            bool onScreen = esp::render::ProjectPlayerExtent(headPos, feetPos,
+                viewMatrix, screenW, screenH, screenHead, screenFeet);
+            bool fallbackOnScreen = onScreen;
+            if (renderHasReliableBones) {
+                fallbackOnScreen = esp::render::ProjectPlayerExtent(fallbackHeadPos, fallbackFeetPos,
+                    viewMatrix, screenW, screenH, fallbackScreenHead, fallbackScreenFeet);
+            } else {
+                fallbackScreenHead = screenHead;
+                fallbackScreenFeet = screenFeet;
+            }
             if (esp::render::ShouldUseFallbackProjectionBox(
                     onScreen,
                     screenFeet.y,
@@ -629,7 +630,7 @@ void esp::EspRenderer::Draw()
                 onScreen = true;
                 usingFallbackBox = true;
             }
-            const int visibilityState = esp::render::VisibilityState(p.visible,p.visibilityUpdatedAtUs,nowUs);
+            const int visibilityState = esp::render::VisibilityState(effectiveVisible,effectiveVisibilityUpdatedAtUs,nowUs);
             const ImU32 visibilityCol = visibilityState==1 ? visibleCol : visibilityState==0 ? hiddenCol :
                 ColorToImU32(g::espSettings.presentation.unknownColor);
             const bool canRenderRealSkeleton = esp::render::ShouldDrawSkeleton(renderHasReliableBones, validBoneSegmentCount);
@@ -653,11 +654,12 @@ void esp::EspRenderer::Draw()
             }
             if (!esp::render::IsRenderableBoxHeight(boxHeight))
                 continue;
+            outcome = PlayerFrame::NoGeometry;
             float boxWidth = boxHeight * 0.5f;
             float boxLeft = screenHead.x - boxWidth * 0.5f;
             float boxTop = screenHead.y;
             const float boxCenterX = boxLeft + boxWidth * 0.5f;
-            bool isVisibleNow = p.visible;
+            bool isVisibleNow = effectiveVisible;
             const ImU32 entityCol = g::espVisibilityColoring && g::espSettings.presentation.visibilityBox ? visibilityCol : boxCol;
 
 
@@ -726,9 +728,14 @@ void esp::EspRenderer::Draw()
 #include "../Render/player_skeleton.inl"
 #include "../Render/player_snaplines.inl"
         }
+        RecordPlayerFrame(drawList->VtxBuffer.Size > firstPlayerVertex ? PlayerFrame::Submitted : outcome);
+    } else {
+        RecordPlayerFrame(g::espEnabled ? PlayerFrame::NoView : PlayerFrame::Disabled);
     }
 
     if (usableViewMatrix) {
+        bool bombWorldBoxDrawn = false;
+#include "../Render/bomb_esp.inl"
 #include "../Render/world_esp.inl"
 
         world::grenade_helper::DrawOverlay(
@@ -741,13 +748,11 @@ void esp::EspRenderer::Draw()
             screenW,
             screenH);
 
-#include "../Render/bomb_esp.inl"
     }
 
 #include "Features/Radar/Render/radar_overlay.inl"
     }
 #include "../Render/bomb_timer_overlay.inl"
-#include "../Render/spectator_list_overlay.inl"
 
     g::configJustLoaded = false;
 }

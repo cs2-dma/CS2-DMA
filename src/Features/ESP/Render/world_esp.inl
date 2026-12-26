@@ -1,9 +1,8 @@
 if (g::espWorld || g::espItem) {
     for (int i = 0; i < worldMarkerCount; ++i) {
         const WorldMarker& marker = worldMarkers[i];
-        if (!marker.valid)
-            continue;
-        if (marker.expiresUs > 0 && marker.expiresUs <= nowUs)
+        if (!esp::data::IsWorldMarkerLifetimeValid(
+                marker.valid, marker.sourceSampleUs, marker.expiresUs, nowUs))
             continue;
         if (!IsFiniteVec(marker.position))
             continue;
@@ -25,7 +24,10 @@ if (g::espWorld || g::espItem) {
         if (isDroppedWeapon) {
             if (marker.weaponId == 0 || marker.weaponId >= 1200)
                 continue;
-            if (marker.weaponId == 49) {
+            if (marker.weaponId == kWeaponC4Id) {
+                if (!g::espEnabled || !g::espBombInfo || !bombState.dropped || bombState.planted ||
+                    bombWorldBoxDrawn || (bombState.positionEntity != 0 && marker.sourceEntity != bombState.positionEntity))
+                    continue;
                 bool bombCarriedByAnyPlayer = localHasBomb;
                 if (!bombCarriedByAnyPlayer) {
                     for (int pi = 0; pi < 64; ++pi) {
@@ -37,21 +39,13 @@ if (g::espWorld || g::espItem) {
                 }
                 if (bombCarriedByAnyPlayer)
                     continue;
-                const bool bombEspAlreadyVisible =
-                    g::espBombInfo &&
-                    (bombState.planted || bombState.dropped) &&
-                    IsFiniteVec(bombState.position);
-                if (bombEspAlreadyVisible)
-                    continue;
-                if (!g::espBombInfo)
-                    continue;
             } else {
                 if (!g::espItem)
                     continue;
             }
             if (IsKnifeItemId(marker.weaponId))
                 continue;
-            if (marker.weaponId != 49 && !g::espItemEnabledMask.test(marker.weaponId))
+            if (marker.weaponId != kWeaponC4Id && !g::espItemEnabledMask.test(marker.weaponId))
                 continue;
         } else if (isUtilityEffect) {
             if (!g::espWorld)
@@ -81,9 +75,9 @@ if (g::espWorld || g::espItem) {
             : worldCol;
         
         if (marker.type == WorldMarkerType::Smoke)
-            markerColor = IM_COL32(180, 180, 220, 255);
+            markerColor = ColorToImU32(g::espWorldSmokeTimerColor);
         else if (marker.type == WorldMarkerType::Inferno)
-            markerColor = IM_COL32(255, 120, 40, 255);
+            markerColor = ColorToImU32(g::espWorldInfernoTimerColor);
         else if (marker.type == WorldMarkerType::Decoy)
             markerColor = IM_COL32(200, 200, 80, 255);
         else if (marker.type == WorldMarkerType::Explosive)
@@ -102,9 +96,12 @@ if (g::espWorld || g::espItem) {
             (marker.type == WorldMarkerType::Smoke && g::espWorldSmokeTimer) ||
             (marker.type == WorldMarkerType::Inferno && g::espWorldInfernoTimer) ||
             (marker.type == WorldMarkerType::Decoy && g::espWorldDecoyTimer);
-        char timerText[24] = {};
-        if (showTimer && lifeLeft > 0.0f)
-            std::snprintf(timerText, sizeof(timerText), " %.1fs", static_cast<double>(lifeLeft));
+        char timerLabel[128];
+        if (showTimer && lifeLeft > 0.0f) {
+            const int written = std::snprintf(timerLabel, sizeof(timerLabel), "%s %.1fs", markerName, static_cast<double>(lifeLeft));
+            if (written > 0 && static_cast<size_t>(written) < sizeof(timerLabel))
+                markerName = timerLabel;
+        }
 
         ImVec2 itemBoxMin = {};
         ImVec2 itemBoxMax = {};
@@ -169,9 +166,7 @@ if (g::espWorld || g::espItem) {
         }
 
         if (!isDroppedWeapon || g::espItemText) {
-            const ImVec2 nameSize = ImGui::CalcTextSize(markerName);
-            const ImVec2 timerSize = ImGui::CalcTextSize(timerText);
-            const ImVec2 textSize(nameSize.x + timerSize.x, nameSize.y);
+            const ImVec2 textSize = ImGui::CalcTextSize(markerName);
             const float textY = isDroppedWeapon && g::espItemHighlight
                 ? itemBoxMax.y + 3.0f
                 : markerScreen.y - textSize.y * 0.5f;
@@ -182,14 +177,6 @@ if (g::espWorld || g::espItem) {
                 ImVec2(markerScreen.x - textSize.x * 0.5f, textY),
                 markerColor,
                 markerName);
-            if (timerText[0]) {
-                const ImU32 timerColor = marker.type == WorldMarkerType::Smoke
-                    ? ColorToImU32(g::espWorldSmokeTimerColor)
-                    : marker.type == WorldMarkerType::Inferno
-                        ? ColorToImU32(g::espWorldInfernoTimerColor) : markerColor;
-                DrawTextShadow(drawList, nullptr, 0.0f,
-                    ImVec2(markerScreen.x - textSize.x * 0.5f + nameSize.x, textY), timerColor, timerText);
-            }
         }
     }
 }

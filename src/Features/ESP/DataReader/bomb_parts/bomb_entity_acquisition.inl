@@ -1,10 +1,19 @@
     if (bombPlantedByRules) {
         uintptr_t plantedRootCandidate = sanitizePointer(plantedC4Entity);
+        bool rootObservedThisTick = plantedRootCandidate != 0 && !plantedFromRecentEntity;
+        if (!plantedRootCandidate &&
+            s_cachedPlantedRootCandidate == s_cachedPlantedMetaEntity &&
+            esp::data::ShouldHoldPlantedC4Entity(
+                true, 0, s_cachedPlantedRootCandidate, s_cachedPlantedMetaEntity,
+                s_cachedPlantedHasExploded != 0 || s_cachedPlantedBombDefused != 0,
+                s_cachedPlantedRootSeenUs, nowUs)) {
+            plantedRootCandidate = s_cachedPlantedRootCandidate;
+        }
         uintptr_t resolvedPlantedC4 = 0;
-        if (plantedRootCandidate &&
-            plantedRootCandidate == s_cachedPlantedRootCandidate &&
-            s_cachedPlantedMetaEntity &&
-            s_cachedPlantedMetaEntity != s_explodedEntityTaintPtr) {
+        const bool reusePlantedResolution = esp::data::ShouldReusePlantedC4Resolution(
+            plantedRootCandidate, s_cachedPlantedRootCandidate, s_cachedPlantedMetaEntity,
+            s_explodedEntityTaintPtr, s_cachedPlantedRootSeenUs, s_cachedPlantedMetaUs, nowUs);
+        if (reusePlantedResolution) {
             resolvedPlantedC4 = s_cachedPlantedMetaEntity;
         } else {
             resolvedPlantedC4 = resolvePlantedC4Entity(plantedRootCandidate);
@@ -13,12 +22,24 @@
             uintptr_t plantedRoot = 0;
             if (readPointer(g::clientBase + ofs.dwPlantedC4, &plantedRoot)) {
                 plantedRootCandidate = plantedRoot;
+                rootObservedThisTick = true;
                 resolvedPlantedC4 = resolvePlantedC4Entity(plantedRoot);
             }
         }
+        if (!resolvedPlantedC4 && worldScanPlantedC4Entity &&
+            looksLikePlantedC4Entity(worldScanPlantedC4Entity)) {
+            resolvedPlantedC4 = worldScanPlantedC4Entity;
+            plantedRootCandidate = worldScanPlantedC4Entity;
+            rootObservedThisTick = true;
+        }
         if (resolvedPlantedC4) {
+            if ((s_cachedPlantedMetaEntity != 0 && s_cachedPlantedMetaEntity != resolvedPlantedC4) ||
+                (s_cachedPlantedPosEntity != 0 && s_cachedPlantedPosEntity != resolvedPlantedC4)) {
+                clearCachedPlantedRuntimeData();
+            }
             s_cachedPlantedRootCandidate = plantedRootCandidate;
-            s_cachedPlantedRootSeenUs = nowUs;
+            if (rootObservedThisTick)
+                s_cachedPlantedRootSeenUs = nowUs;
         } else if (esp::data::ShouldHoldPlantedC4Entity(
                        bombPlantedByRules, plantedRootCandidate,
                        s_cachedPlantedRootCandidate, s_cachedPlantedMetaEntity,
@@ -61,7 +82,12 @@
             cachedCarryEvidence,
             s_bombState.planted,
             s_bombState.dropped);
+    const bool weaponC4ProbeCanYieldToWorld =
+        !bombPlantedByRules && !bombDroppedByRules && !s_bombState.dropped &&
+        (inventoryC4CarrierEvidence || cachedCarryEvidence) &&
+        (worldScanCommitted || _playerHierarchyActiveTick);
     const bool weaponC4ProbeDue =
+        !weaponC4ProbeCanYieldToWorld &&
         esp::data::IsWeaponC4ProbeDue(canDeferWeaponC4Probe, s_lastWeaponC4ProbeUs, nowUs);
 
     bool weaponEntityFromHold = false;
@@ -78,7 +104,8 @@
                 nowUs);
         if (weaponC4ProbeDue) {
             s_lastWeaponC4ProbeUs = nowUs;
-            if (ofs.dwWeaponC4 > 0) {
+            if (ofs.dwWeaponC4 > 0 && esp::data::NeedsWeaponC4RootReread(
+                    weaponC4ProbeDue, weaponC4RootFresh, bombDroppedRulesRoseThisTick, weaponRootCandidate)) {
                 uintptr_t probedWeaponRoot = 0;
                 if (readPointer(g::clientBase + ofs.dwWeaponC4, &probedWeaponRoot)) {
                     weaponRootCandidate = sanitizePointer(probedWeaponRoot);
@@ -97,13 +124,19 @@
             nowUs >= s_mergedWeaponEntityUs &&
             (nowUs - s_mergedWeaponEntityUs) <=
                 esp::data::kWeaponC4EntityHoldUs;
+        const bool skipUnscheduledCarryProbe =
+            !bombDroppedByRules &&
+            !bombDroppedRulesRoseThisTick &&
+            !s_bombState.dropped &&
+            !weaponC4ProbeDue &&
+            (inventoryC4CarrierEvidence || cachedCarryEvidence);
         if (carriedEntityCacheFresh ||
             (droppedEntityCacheFresh && !weaponC4ProbeDue)) {
             resolvedWeaponC4 = s_mergedWeaponEntity;
             weaponC4ListOrdinal = s_mergedWeaponListOrdinal;
             weaponEntityFromHold = true;
             weaponC4ResolutionMode = 5;
-        } else {
+        } else if (!skipUnscheduledCarryProbe) {
             resolvedWeaponC4 = resolveWeaponC4Entity(weaponRootCandidate);
         }
 
@@ -117,6 +150,11 @@
         if (resolvedWeaponC4) {
             weaponC4Entity = resolvedWeaponC4;
             s_cachedWeaponRootCandidate = weaponRootCandidate;
+            if (bombDroppedByRules &&
+                worldScanFoundC4 &&
+                resolvedWeaponC4 == worldScanC4Entity) {
+                s_lastWeaponC4ProbeUs = nowUs;
+            }
         } else if (heldWeaponEntityFresh) {
             weaponC4Entity = s_mergedWeaponEntity;
             weaponC4ListOrdinal = s_mergedWeaponListOrdinal;
@@ -332,7 +370,6 @@
         uintptr_t rawBombSceneNode = plantedNodeCached ? s_mergedBombSceneNode : 0;
         uintptr_t rawWeaponC4SceneNode = weaponNodeCached ? s_mergedWeaponC4SceneNode : 0;
         bool queuedBatch1 = false;
-        bool batch1Ok = true;
 
         bombCollisionMins = {};
         bombCollisionMaxs = {};
@@ -510,7 +547,7 @@
         }
 
         if (queuedBatch1)
-            batch1Ok = executeOptionalScatterRead();
+            executeOptionalScatterRead();
         if (plantedMetaDue) {
             const bool hasAuthoritativeMetadataRequest =
                 requestBombTicking ||
@@ -598,7 +635,6 @@
                     sizeof(weaponC4DropTick));
             weaponDynamicReadSucceeded =
                 queuedBatch1 &&
-                batch1Ok &&
                 weaponCoreReadsComplete;
             if (!esp::data::IsBombFieldReadComplete(
                     requestWeaponVelocity,
@@ -609,12 +645,10 @@
         }
         if (plantedPositionReadAttempted) {
             plantedPositionReadComplete =
-                batch1Ok &&
                 bombWorldPositionBytesRead == sizeof(bombWorldPos);
         }
         if (weaponPositionReadAttempted) {
             weaponPositionReadComplete =
-                batch1Ok &&
                 weaponWorldPositionBytesRead == sizeof(weaponC4WorldPos);
         }
 
@@ -663,15 +697,13 @@
             queuedBatch2 = true;
         }
         if (queuedBatch2) {
-            const bool batch2Ok = executeOptionalScatterRead();
+            executeOptionalScatterRead();
             if (plantedPositionQueuedBatch2) {
                 plantedPositionReadComplete =
-                    batch2Ok &&
                     bombWorldPositionBytesRead == sizeof(bombWorldPos);
             }
             if (weaponPositionQueuedBatch2) {
                 weaponPositionReadComplete =
-                    batch2Ok &&
                     weaponWorldPositionBytesRead == sizeof(weaponC4WorldPos);
             }
         }
@@ -699,6 +731,15 @@
                 bombSceneNode + ofs.CGameSceneNode_m_vecAbsOrigin,
                 &bombWorldPos,
                 sizeof(bombWorldPos))) {
+            plantedPositionReadAttempted = true;
+            plantedPositionReadComplete = true;
+        }
+    }
+    if (bombPlantedByRules && plantedC4Entity && bombSceneNode && !isValidWorldPos(bombWorldPos)) {
+        Vector3 transformPosition = { NAN, NAN, NAN };
+        if (readValue(bombSceneNode + 0x10u, &transformPosition, sizeof(transformPosition)) &&
+            isValidWorldPos(transformPosition)) {
+            bombWorldPos = transformPosition;
             plantedPositionReadAttempted = true;
             plantedPositionReadComplete = true;
         }
@@ -840,8 +881,10 @@
         s_mergedWeaponEntityUs = 0;
         s_mergedWeaponListOrdinal = 0;
     }
-    s_mergedBombSceneNode = bombSceneNode;
-    s_mergedWeaponC4SceneNode = weaponC4SceneNode;
+    s_mergedBombSceneNode = plantedPositionReadAttempted &&
+        (!plantedPositionReadComplete || !isValidWorldPos(bombWorldPos)) ? 0 : bombSceneNode;
+    s_mergedWeaponC4SceneNode = weaponPositionReadAttempted &&
+        (!weaponPositionReadComplete || !weaponC4PosValid) ? 0 : weaponC4SceneNode;
     if (weaponC4Entity) {
         if (weaponDynamicReadDue && weaponDynamicReadSucceeded) {
             const bool weaponEntityChanged =
@@ -901,6 +944,9 @@
         weaponC4Entity != 0 &&
         s_recentOwnerAttachEntity == weaponC4Entity &&
         s_recentOwnerAttachUntilUs >= nowUs;
+    const bool weaponC4MetadataFresh = esp::data::IsBombMetadataFresh(
+        weaponC4Entity != 0, weaponC4Entity == s_cachedWeaponDynamicEntity,
+        s_cachedWeaponDynamicUs, nowUs);
     const bool weaponC4PositionFresh =
         esp::data::IsWeaponC4PositionSampleCurrent(
             weaponC4Entity != 0 &&

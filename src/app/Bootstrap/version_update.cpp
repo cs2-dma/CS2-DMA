@@ -311,15 +311,13 @@ namespace
         app::updates::Status Snapshot() const
         {
             std::lock_guard lock(mutex_);
-            auto result = status_;
-            result.canCheck = !stopping_ && !requested_ && !status_.checking && GetTickCount64() >= manualAtMs_;
-            return result;
+            return SnapshotLocked();
         }
 
         bool Request()
         {
             std::lock_guard lock(mutex_);
-            if (stopping_ || requested_ || status_.checking || GetTickCount64() < manualAtMs_) return false;
+            if (!CanRequestLocked()) return false;
             requested_ = true;
             condition_.notify_one();
             return true;
@@ -330,7 +328,7 @@ namespace
             std::unique_lock lock(mutex_);
             const bool completed = condition_.wait_for(lock, std::chrono::milliseconds(std::min(timeoutMs, 10000u)),
                 [&] { return status_.checkedAtMs != 0 || stopping_; });
-            auto result = status_;
+            auto result = SnapshotLocked();
             if (!completed) {
                 result.checking = false;
                 result.state = app::updates::State::Unavailable;
@@ -340,6 +338,21 @@ namespace
         }
 
     private:
+        bool CanRequestLocked() const noexcept
+        {
+            // Only server rate limits apply to manual checks, never the periodic schedule.
+            return !stopping_ && !requested_ && !status_.checking &&
+                (status_.state != app::updates::State::RateLimited || GetTickCount64() >= automaticAtMs_);
+        }
+
+        app::updates::Status SnapshotLocked() const
+        {
+            auto result = status_;
+            result.checking = status_.checking || (requested_ && !stopping_);
+            result.canCheck = CanRequestLocked();
+            return result;
+        }
+
         void Run(std::stop_token stop) noexcept
         {
             try {
@@ -374,7 +387,6 @@ namespace
                     status_.elapsedMs = now - started;
                     status_.httpStatus = response.status;
                     status_.systemError = response.error;
-                    manualAtMs_ = now + app::updates::policy::kManualCooldownMs;
                     automaticAtMs_ = now + app::updates::policy::kAutomaticIntervalMs;
                     using State = app::updates::State;
                     if (response.error != 0) status_.state = State::Unavailable;
@@ -399,8 +411,7 @@ namespace
                     } else if (response.status == 403 || response.status == 429) {
                         status_.state = State::RateLimited;
                         const auto unixNow = static_cast<uint64_t>(std::time(nullptr));
-                        manualAtMs_ = now + app::updates::policy::RateLimitDelayMs(response.retryAfter, response.resetAt, unixNow);
-                        automaticAtMs_ = manualAtMs_;
+                        automaticAtMs_ = now + app::updates::policy::RateLimitDelayMs(response.retryAfter, response.resetAt, unixNow);
                     } else status_.state = response.status == 200 ? State::InvalidRelease : State::Unavailable;
                     if (response.status != 304 && !release && response.status != 403 && response.status != 429)
                         etag_.clear();
@@ -424,7 +435,6 @@ namespace
         std::string etag_;
         bool stopping_ = true;
         bool requested_ = false;
-        uint64_t manualAtMs_ = 0;
         uint64_t automaticAtMs_ = 0;
         std::jthread worker_;
     };

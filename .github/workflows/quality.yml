@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   checks:
-    runs-on: windows-2025
+    runs-on: windows-2025-vs2026
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -19,7 +19,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: microsoft/setup-msbuild@v2
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
       - name: Prepare CJK test font
         shell: pwsh
         run: |
@@ -32,9 +32,17 @@ jobs:
           ./tools/quality/audit_project.ps1
           node --check src/Features/WebRadar/Assets/viewer.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --check src/Features/WebRadar/Assets/webmenu.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tools/tests/web/webmenu_sync_test.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tools/tests/web/diagnostics_lifecycle_test.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node --check src/Features/WebRadar/Assets/remote/server.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tools/quality/audit_localization.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/tests/assets/font_converter_test.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tools/tests/assets/map_assets_test.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -46,29 +54,31 @@ jobs:
         shell: pwsh
         run: |
           $fixture = Join-Path $env:RUNNER_TEMP 'kevqdma-remote-runtime'
-          $source = Get-Content src/Features/WebRadar/Runtime/web_remote.cpp -Raw
-          $dependencies = [regex]::Match($source, '"dependencies":(\{[^}]+\})')
-          if (-not $dependencies.Success) { throw 'Remote dependency manifest is missing' }
-          $packages = ($dependencies.Groups[1].Value | ConvertFrom-Json).PSObject.Properties | ForEach-Object { "$($_.Name)@$($_.Value)" }
-          npm install --prefix $fixture --ignore-scripts --no-audit --no-fund --package-lock=false --save=false @packages
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          Copy-Item src/Features/WebRadar/Assets/remote/package.json,src/Features/WebRadar/Assets/remote/package-lock.json -Destination $fixture
+          npm ci --prefix $fixture --omit=dev --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm audit --prefix $fixture --omit=dev --audit-level=high
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:NODE_PATH = Join-Path $fixture 'node_modules'
           $env:KEVQ_REMOTE_HEARTBEAT_SOAK = '1'
           node tools/tests/web/remote_server_integration_test.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build Release with private symbols
-        run: msbuild KevqDMA.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /v:minimal
+        run: msbuild KevqDMA.vcxproj /m /p:Configuration=Release /p:Platform=x64 /v:minimal
       - name: Build and run C++ regressions
         shell: pwsh
         run: |
           ./tools/quality/verify_resources.ps1
-          ./tools/tests/run.ps1 -PlatformToolset v143
+          python tools/quality/verify_release_archive.py --smoke
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/tests/run.ps1
   asan:
-    runs-on: windows-2025
+    runs-on: windows-2025-vs2026
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: microsoft/setup-msbuild@v2
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
       - name: AddressSanitizer regressions
         shell: pwsh
-        run: ./tools/tests/run.ps1 -PlatformToolset v143 -Sanitizer
+        run: ./tools/tests/run.ps1 -Sanitizer

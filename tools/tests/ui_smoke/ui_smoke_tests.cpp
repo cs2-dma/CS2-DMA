@@ -4,6 +4,22 @@
 #include <imgui_internal.h>
 #include "app/UI/viewport_draw_scope.h"
 #include "app/UI/screen_mapping_controls.h"
+#include "app/UI/MenuShell/ui_widgets.h"
+#include "app/Platform/overlay.h"
+#include "app/Platform/window_wait.h"
+#include "app/Platform/font_files.h"
+#include <psapi.h>
+#include "app/Platform/win_handle.h"
+#include "Features/Settings/UI/settings_sections.h"
+#include "Features/Settings/UI/settings_tab.h"
+#include "Features/WebRadar/UI/webradar_tab.h"
+#include "Features/Radar/UI/radar_tab.h"
+#include "Features/WebRadar/web_menu.h"
+#include "Features/WebRadar/webradar.h"
+#include "Features/WebRadar/UI/webradar_sections.h"
+#include "app/Config/profile_name_utils.h"
+#include "Features/WebRadar/web_remote.h"
+#include "Game/Offsets/runtime_offsets.h"
 
 #include "app/Localization/localization.h"
 #include "app/UI/MenuShell/ui_icons.h"
@@ -25,6 +41,8 @@
 #include "Features/World/UI/world_tab.h"
 #include "Features/World/grenade_helper.h"
 #include "app/Core/globals.h"
+#include "app/Config/config.h"
+#include "../../../src/Features/ESP/Render/style.h"
 #include "app/Input/input_device.h"
 #include "app/Input/primary_keyboard.h"
 #include "app/UI/MenuShell/menu_state.h"
@@ -38,6 +56,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -51,9 +70,51 @@
 #include "../../../src/Features/ESP/Helpers/draw_corner_box.inl"
 #include "../../../src/app/UI/MenuShell/ui_style.cpp"
 
-ui::MenuController::MenuController() = default;
-void ui::MenuController::Render() {}
-void ui::MenuController::SetStatus(const std::string&) {}
+esp::DmaHealthStats esp::GetDmaHealthStats() { return {}; }
+namespace webradar::menu {
+    AccessStatus Access() { return {}; }
+    bool SetAccess(AccessMode) { return false; }
+    bool Decide(std::string_view, bool) { return false; }
+}
+void webradar::ApplySettingsFromGlobals() {}
+webradar::RuntimeStats webradar::GetRuntimeStats() { return {}; }
+namespace webradar::remote {
+    Stats GetStats() { return {}; }
+    Settings CaptureSettingsFromGlobals(bool) { return {}; }
+    void Configure(const Settings&) {}
+    bool TestPing(const Settings&, int*, std::string*) { return false; }
+    bool CheckServerReady(const Settings&, std::string*) { return false; }
+    bool TestSshConnection(const Settings&, std::string*) { return false; }
+    bool DeployToServer(const Settings&, std::filesystem::path*, std::string*, const DeployProgressCallback&) { return false; }
+}
+const radar::MapDefinition* radar::FindMapByName(std::string_view) { return nullptr; }
+const std::vector<radar::MapDefinition>& radar::GetMapDefinitions()
+{
+    static const std::vector<radar::MapDefinition> maps;
+    return maps;
+}
+void config::SaveAsync() {}
+static int profileReads = 0;
+static int debugReads = 0;
+static int fullReports = 0;
+static esp::DebugStats panelStats{};
+static std::string activeProfileFixture = "Default";
+std::string config::GetActiveProfile() { return activeProfileFixture; }
+std::vector<std::string> config::ListProfiles() { ++profileReads; return {"Default", "Other"}; }
+bool config::SaveNamed(const std::string&) { return false; }
+bool config::LoadNamed(const std::string&) { return false; }
+void esp::RequestCacheRefresh() {}
+uint64_t esp::GetSnapshotTimeUs() { return 0; }
+esp::DebugStats esp::GetDebugPanelStats() { ++debugReads; return panelStats; }
+esp::DebugStats esp::GetDebugStats() { ++fullReports; return panelStats; }
+overlay::PerfStats overlay::GetPerfStats() { return {}; }
+std::vector<std::string> overlay::GetMonitorNames() { return {"Test display"}; }
+void app::input::SetSelectedDevice(DeviceKind) {}
+void app::input::SetKmBoxNetConfig(KmBoxNetConfig) {}
+bool app::input::RequestConnectAndTest(uint32_t) { return false; }
+bool app::input::RequestDisconnect() { return false; }
+bool app::input::RequestMovementTest() { return false; }
+runtime_offsets::Values runtime_offsets::Get() { return {}; }
 
 namespace ui::tabs::testing { void OpenTargetSettings(const char* id); }
 namespace ui::tabs::testing { void OpenTargetDiagnostics(bool open); }
@@ -151,6 +212,159 @@ namespace
     }
 
 #define CHECK(expression) Check((expression), #expression, __LINE__)
+
+    void TestFontMemory(bool shared)
+    {
+        auto usage = [] {
+            PROCESS_MEMORY_COUNTERS_EX counters{};
+            counters.cb = sizeof(counters);
+            CHECK(GetProcessMemoryInfo(GetCurrentProcess(),
+                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != FALSE);
+            return counters;
+        };
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+        io.DisplaySize = ImVec2(1920, 1080);
+        app::platform::FontFiles files(*io.Fonts);
+        const auto before = usage();
+        const auto load = [&](auto& loader) {
+            wchar_t windows[MAX_PATH]{};
+            const UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+            CHECK(length > 0 && length < MAX_PATH);
+            if (!length || length >= MAX_PATH) return;
+            const auto path = [&](const char* name) { return (std::filesystem::path(windows) / "Fonts" / name).string(); };
+            const auto regular = path("segoeui.ttf");
+            const auto semi = path("seguisb.ttf");
+            const auto bold = path("segoeuib.ttf");
+            const auto zh = path("msyh.ttc");
+            const auto zhBold = path("msyhbd.ttc");
+            static constexpr ImWchar text[] = {32,255,0x400,0x52f,0};
+            static constexpr ImWchar symbols[] = {0x4e2d,0x4e2d,0x6587,0x6587,0};
+            ImFontConfig overlay{};
+            overlay.OversampleH = overlay.OversampleV = 2;
+            const std::array<ImFont*,5> faces{
+                loader.AddFontFromFileTTF(regular.c_str(),16,nullptr,text),
+                loader.AddFontFromFileTTF(semi.c_str(),16,nullptr,text),
+                loader.AddFontFromFileTTF(semi.c_str(),21,nullptr,text),
+                loader.AddFontFromFileTTF(bold.c_str(),14,nullptr,text),
+                loader.AddFontFromFileTTF(regular.c_str(),18,&overlay,text)
+            };
+            ImFont* numbers = esp::render::LoadBarValueFont(loader,bold.c_str());
+            CHECK(numbers != nullptr);
+            if (!numbers || std::find(faces.begin(),faces.end(),nullptr) != faces.end()) {
+                CHECK(false);
+                return;
+            }
+            for (size_t i=0;i<faces.size();++i) {
+                auto* font = faces[i];
+                const auto& file = i == 0 || i == 4 ? zh : zhBold;
+                if (!std::filesystem::exists(file)) continue;
+                ImFontConfig config{};
+                config.MergeMode = true;
+                config.DstFont = font;
+                config.OversampleH = config.OversampleV = 1;
+                config.PixelSnapH = true;
+                CHECK(loader.AddFontFromFileTTF(file.c_str(),font->LegacySize,&config,symbols) == font);
+            }
+            if (shared) {
+                CHECK(faces[0]->Sources[0]->FontData == faces[4]->Sources[0]->FontData);
+                CHECK(faces[1]->Sources[0]->FontData == faces[2]->Sources[0]->FontData);
+                CHECK(faces[3]->Sources[0]->FontData == numbers->Sources[0]->FontData);
+                CHECK(!files.AddFontFromFileTTF("",16,nullptr,text));
+                CHECK(!files.AddFontFromFileTTF("missing-test-font.ttf",16,nullptr,text));
+            }
+            ImGui::NewFrame();
+            for (auto* font : faces) {
+                auto* baked = font->GetFontBaked(font->LegacySize);
+                CHECK(baked->FindGlyphNoFallback('A') != nullptr);
+                CHECK(baked->FindGlyphNoFallback(0x42f) != nullptr);
+                if (font->Sources.Size > 1) {
+                    CHECK(baked->FindGlyphNoFallback(0x4e2d) != nullptr);
+                    CHECK(baked->FindGlyphNoFallback(0x6587) != nullptr);
+                }
+            }
+            CHECK(numbers->GetFontBaked(12)->FindGlyphNoFallback('9') != nullptr);
+            ImGui::Render();
+        };
+        if (shared) load(files);
+        else load(*io.Fonts);
+
+        const auto after = usage();
+        const auto* tex = io.Fonts->TexData;
+        if (!tex || !tex->Pixels) {
+            CHECK(false);
+            ImGui::DestroyContext();
+            return;
+        }
+        uint64_t signature = 14695981039346656037ull;
+        for (int i=0; i<tex->GetSizeInBytes(); ++i)
+            signature = (signature ^ tex->Pixels[i]) * 1099511628211ull;
+        std::cout << "mode=" << (shared ? "mapped" : "copy")
+            << " private_delta=" << static_cast<int64_t>(after.PrivateUsage) - static_cast<int64_t>(before.PrivateUsage)
+            << " working_delta=" << static_cast<int64_t>(after.WorkingSetSize) - static_cast<int64_t>(before.WorkingSetSize)
+            << " atlas=" << signature << " sources=" << io.Fonts->Sources.Size << '\n';
+        ImGui::DestroyContext();
+    }
+
+    void TestWindowWait()
+    {
+        using namespace app::platform;
+        using namespace std::chrono_literals;
+        using Clock = std::chrono::steady_clock;
+        constexpr auto scheduled = Clock::time_point{} + 1s;
+        CHECK(NextFrameDeadline(scheduled, scheduled, 4ms) == scheduled + 4ms);
+        CHECK(NextFrameDeadline(scheduled, scheduled + 100us, 4ms) == scheduled + 4ms);
+        CHECK(NextFrameDeadline(scheduled, scheduled + 3900us, 4ms) == scheduled + 7900us);
+        CHECK(NextFrameDeadline(scheduled, scheduled + 4ms, 4ms) == scheduled + 8ms);
+        CHECK(NextFrameDeadline(scheduled, scheduled + 75ms, 4ms) == scheduled + 79ms);
+        for (const int hz : {30, 60, 120, 144, 165, 240, 250, 360, 500}) {
+            const auto interval = std::chrono::duration_cast<Clock::duration>(1s) / hz;
+            for (int i = 0; i < 300; ++i) {
+                const auto started = scheduled + interval * i / 100;
+                const auto delay = NextFrameDeadline(scheduled, started, interval) - started;
+                CHECK(delay >= interval - interval / 20 && delay <= interval);
+            }
+        }
+        UniqueWinHandle ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        CHECK(static_cast<bool>(ready));
+        if (!ready) return;
+        MSG msg{};
+        constexpr UINT signal = WM_APP + 13;
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+        auto post = [&] { CHECK(PostThreadMessageW(GetCurrentThreadId(), signal, 0, 0)); };
+        int consumed = 0;
+        auto pump = [&] {
+            if (PeekMessageW(&msg, nullptr, signal, signal, PM_REMOVE)) {
+                ++consumed;
+                SetEvent(ready.Get());
+            }
+            return true;
+        };
+        post();
+        CHECK(PeekMessageW(&msg, nullptr, signal, signal, PM_NOREMOVE));
+        CHECK(WaitWithMessages(ready.Get(), Clock::now() + 100ms, pump) == WindowWait::Ready);
+        CHECK(consumed == 1);
+        CHECK(WaitForSingleObject(ready.Get(), 0) == WAIT_TIMEOUT);
+        CHECK(WaitWithMessages(ready.Get(), Clock::now() + 2ms, pump) == WindowWait::Timeout);
+        post();
+        CHECK(WaitWithMessages(nullptr, Clock::now() + 100ms, [&] {
+            PeekMessageW(&msg, nullptr, signal, signal, PM_REMOVE);
+            return false;
+        }) == WindowWait::Stopped);
+        CHECK(WaitWithMessages(nullptr, Clock::now() + 2ms, pump) == WindowWait::Timeout);
+        CHECK(WaitWithMessages(INVALID_HANDLE_VALUE, Clock::now() + 2ms, pump) == WindowWait::Failed);
+        post();
+        const auto deadline = Clock::now() + 5ms;
+        CHECK(WaitWithMessages(ready.Get(), deadline, [&] {
+            PeekMessageW(&msg, nullptr, signal, signal, PM_REMOVE);
+            post();
+            return true;
+        }) == WindowWait::Timeout);
+        CHECK(Clock::now() >= deadline);
+        PeekMessageW(&msg, nullptr, signal, signal, PM_REMOVE);
+    }
 
     #include "world_timer_render.inl"
 
@@ -385,7 +599,7 @@ void TestHeadContour()
         CHECK(drawList->VtxBuffer.Size>verticesBeforeBox);
     }
 
-    bool SaveBarPreview(const std::filesystem::path& path, const std::function<void()>& renderFrame = {})
+    bool SaveBarPreview(const std::filesystem::path& path, const std::function<void()>& renderFrame = {}, int frames = 2)
     {
         using Microsoft::WRL::ComPtr;
         ComPtr<ID3D11Device> device;
@@ -416,7 +630,7 @@ void TestHeadContour()
         if (objectsReady) {
             const float black[4] = {0, 0, 0, 1};
             if (renderFrame) {
-                for (int frame=0;frame<2;++frame) {
+                for (int frame=0;frame<frames;++frame) {
                     ImGui_ImplDX11_NewFrame();
                     ImGui::NewFrame();
                     renderFrame();
@@ -478,6 +692,7 @@ void TestHeadContour()
         g::espFlags = true;
         ui::tabs::esp_sections::testing::OpenSettings("flags");
         CHECK(SaveBarPreview(path, [] {
+            const ui::theme::Scope appearance(false);
             ImGui::SetNextWindowPos(ImVec2(40, 540));
             ImGui::SetNextWindowSize(ImVec2(1200, 150));
             ImGui::Begin("ESP", nullptr, ImGuiWindowFlags_NoSavedSettings);
@@ -528,29 +743,12 @@ void TestHeadContour()
 
     ImFont* LoadUiIconFont(ImGuiIO& io)
     {
-        const HMODULE module = GetModuleHandleW(nullptr);
-        const HRSRC resource =
-            module ? FindResourceW(module, ui::icons::kFontResourceName, RT_RCDATA) : nullptr;
-        const DWORD resourceSize = resource ? SizeofResource(module, resource) : 0;
-        const HGLOBAL loaded = resource ? LoadResource(module, resource) : nullptr;
-        void* const data = loaded ? LockResource(loaded) : nullptr;
-        if (!data ||
-            resourceSize == 0 ||
-            resourceSize > static_cast<DWORD>(std::numeric_limits<int>::max())) {
-            return nullptr;
-        }
-
-        ImFontConfig config = {};
-        config.FontDataOwnedByAtlas = false;
-        config.OversampleH = 2;
-        config.OversampleV = 2;
-        config.PixelSnapH = true;
-        return io.Fonts->AddFontFromMemoryTTF(
-            data,
-            static_cast<int>(resourceSize),
-            20.0f,
-            &config,
-            ui::icons::kGlyphRanges);
+        auto* overlayIcons = ui::icons::LoadFont(io, ui::icons::kFontResourceName, ui::icons::kGlyphRanges);
+        g::fontState.fontMenuOutline = ui::icons::LoadFont(io, ui::icons::kOutlineResourceName, ui::icons::kOutlineRanges);
+        g::fontState.menuLogoRect = ui::icons::LoadBrand(io);
+        CHECK(g::fontState.menuLogoRect >= 0);
+        CHECK(g::fontState.fontMenuOutline != nullptr);
+        return overlayIcons;
     }
 
     void RunTargetPreview(const std::filesystem::path& path, int page, bool trigger)
@@ -578,12 +776,13 @@ void TestHeadContour()
         ui::tabs::testing::OpenTargetDiagnostics(false);
         for (int frame = 0; frame < 3; ++frame) {
             ImGui::NewFrame();
+            const ui::theme::Scope appearance(false);
             ImGui::SetNextWindowPos(ImVec2(90, 120));
             ImGui::SetNextWindowSize(ImVec2(844, 480));
             ImGui::Begin("Target", nullptr, ImGuiWindowFlags_NoSavedSettings);
             StatusSink status;
             ui::MenuState state;
-            ui::tabs::TargetTab{}.Render(state, status);
+            ui::tabs::TargetTab::Render(state, status);
             ImGui::End();
             ImGui::Render();
         }
@@ -647,7 +846,7 @@ void TestHeadContour()
             ImGui::Begin("Target interaction regression");
             ui::MenuState state;
             StatusSink sink;
-            ui::tabs::TargetTab{}.Render(state, sink);
+            ui::tabs::TargetTab::Render(state, sink);
             ImGui::End();
             ImGui::Render();
             ++g_framesTested;
@@ -760,6 +959,539 @@ void TestHeadContour()
         app::localization::SetLanguage(savedLanguage, false);
     }
 
+    ImVec2 MenuPoint(int page)
+    {
+        const auto* window = ImGui::FindWindowByName("###main_menu");
+        CHECK(window != nullptr);
+        if (!window) return {};
+        const bool rail = window->Size.x < 855 || window->Size.y < 568;
+        const bool shortWindow = window->Size.y < 510;
+        const float top = shortWindow ? 60.f : 100.f;
+        const float stride = (std::min)(40.f,(window->Size.y-(shortWindow ? 118.f : 194.f))/(rail ? 8.f : 10.f));
+        constexpr int normal[] = {3,8,4,7,5,0,1,9};
+        constexpr int compact[] = {2,6,3,5,4,0,1,7};
+        return {window->Pos.x+(rail?40.f:100.f),window->Pos.y+top+stride*((rail?compact[page]:normal[page])+0.5f)-2};
+    }
+
+    void RunMenuPreview(const std::filesystem::path& path, int page, int width, int frames = 20)
+    {
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = {static_cast<float>(width),744};
+        io.FontDefault = g::fontDefault = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf",16.0f);
+        g::fontUiSemibold = g::fontUiTitle = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf",16.0f);
+        g::fontUiIcons = LoadUiIconFont(io);
+        g::uiSettings.menuMotion = true;
+        g::menuOpen = true;
+        ui::ApplyStyle();
+        ui::MenuController controller;
+        const int example = page;
+        const char* options[] = {"box","skeleton","health","teammates","armor","flags",
+            "vis","weapon","bomb","snap","arrows"};
+        if (example >= 8 && example <= 19) {
+            page = 0;
+            g::espEnabled = g::espFlags = g::espBox = g::espSkeleton = true;
+            g::espPreviewOpen = example == 8;
+            g::espVisibilityColoring = true;
+            g::espSettings.flagBlind = g::espSettings.flagScoped = true;
+            g::espSettings.flagDefusing = g::espSettings.flagKit = true;
+            if (example > 8)
+                ui::tabs::esp_sections::testing::OpenSettings(options[example-9]);
+        } else if (example >= 20 && example <= 22) {
+            page = 1;
+            g::targetEnabled = true;
+            ui::tabs::testing::OpenTargetSettings(example == 20 ? "target_fov" :
+                example == 21 ? "target_aimbot" : "target_triggerbot");
+        } else if (example >= 23 && example <= 25) {
+            page = 4;
+        }
+        int index = 0;
+        CHECK(SaveBarPreview(path, [&] {
+            controller.Render();
+            if (example == 8 && index == 7) {
+                if (auto* preview = ImGui::FindWindowByName("ESP Preview")) {
+                    ImGui::SetWindowSize(preview,{480,320});
+                    ImGui::SetWindowPos(preview,{io.DisplaySize.x-492,32});
+                    ImGui::SetWindowPos(ImGui::FindWindowByName("###main_menu"),{12,22});
+                } else CHECK(false);
+            }
+            if (example >= 23 && example <= 25) {
+                if (index == 10) {
+                    for (auto* child : ImGui::GetCurrentContext()->Windows) {
+                        if (!child->Active || !std::strstr(child->Name,"##worldchild")) continue;
+                        const auto& area = child->WorkRect;
+                        const bool wide = area.GetWidth() >= 540;
+                        const float column = wide && example != 24 ? 0.5f : 1.f;
+                        const int row = wide ? (example==25 ? 1 : 0) : example-23;
+                        io.AddMousePosEvent(area.Min.x+area.GetWidth()*column-(column<1 ? 32 : 26),
+                            area.Min.y+25+row*58.f);
+                    }
+                }
+                if (index == 11 || index == 12) io.AddMouseButtonEvent(0,index == 11);
+            }
+            if (index == 4 || index == 13) io.AddMousePosEvent(-100,-100);
+            if (index == 19 && example >= 9 && example <= 25) {
+                constexpr const char* other[] = {"target_fov","target_aimbot","target_triggerbot",
+                    "world_esp","dropped_items","grenade_helper"};
+                const std::string windowId = std::string("###") +
+                    (example < 20 ? options[example-9] : other[example-20]) +
+                    (example < 23 ? "_settings_win" : "_settings_window");
+                const auto* dialog = ImGui::FindWindowByName(windowId.c_str());
+                CHECK(dialog && dialog->Active);
+                if (dialog) {
+                    CHECK(dialog->Pos.x >= 0 && dialog->Pos.y >= 0);
+                    CHECK(dialog->Pos.x + dialog->Size.x <= io.DisplaySize.x);
+                    CHECK(dialog->Pos.y + dialog->Size.y <= io.DisplaySize.y);
+                }
+            }
+            if (page >= 0 && page < 8 && index==0) {
+                const auto p = MenuPoint(page);
+                io.AddMousePosEvent(p.x,p.y);
+            }
+            if (index==1 || index==2) io.AddMouseButtonEvent(0,index==1);
+            ++index;
+        }, frames));
+        ImGui::DestroyContext();
+        g::fontState = {};
+    }
+
+    void RunMenuNavigationRegression(bool profile = false, bool motion = true)
+    {
+        const auto previousMotion = g::uiSettings.menuMotion;
+        g::uiSettings.menuMotion = motion;
+        using app::localization::Language;
+        const auto language = app::localization::GetLanguage();
+        const bool menuOpen = g::menuOpen.load();
+        app::localization::SetLanguage(Language::English, false);
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(1920, 1080);
+        io.DeltaTime = 1.0f / 240.0f;
+        app::platform::FontFiles fontFiles(*io.Fonts);
+        g::fontDefault = fontFiles.AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f, nullptr, nullptr);
+        g::fontUiSemibold = g::fontUiTitle = g::fontDefault;
+        g::fontUiIcons = LoadUiIconFont(io);
+        io.FontDefault = g::fontDefault;
+        io.Fonts->Build();
+        io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+        ui::ApplyStyle();
+        ImGui::GetCurrentContext()->ErrorCallback = [](ImGuiContext*, void*, const char* error) {
+            std::cerr << "Menu: " << error << '\n';
+            CHECK(false);
+        };
+        ui::MenuController controller;
+        g::menuOpen = true;
+        ui::metrics::MenuHistory timing;
+        const auto background = ImGui::GetColorU32(ImGuiCol_WindowBg);
+        std::string_view selected;
+        const auto frame = [&] {
+            ImGui::NewFrame();
+            const auto start = std::chrono::steady_clock::now();
+            selected = controller.Render();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            timing.Record(selected, static_cast<uint64_t>(elapsed));
+            CHECK(!ui::theme::InMenu() && ui::theme::Motion());
+            CHECK(ImGui::GetColorU32(ImGuiCol_WindowBg) == background);
+            ImGui::Render();
+            ++g_framesTested;
+            CHECK(ImGui::GetCurrentContext()->CurrentWindowStack.empty());
+        };
+        frame();
+        frame();
+        CHECK(selected == "Settings");
+        const auto originalMap = g::webRadarMapOverride;
+        g::webRadarMapOverride = "profile_b_map";
+        const auto switchTo = [&](int page) {
+            const auto point = MenuPoint(page);
+            io.AddMousePosEvent(point.x,point.y);
+            frame();
+            io.AddMouseButtonEvent(0, true);
+            frame();
+            io.AddMouseButtonEvent(0, false);
+            frame();
+            CHECK(selected == ui::metrics::kTabs[page]);
+        };
+        for (int visit = 0; visit < (profile ? 10 : 1); ++visit) {
+            for (const int page : {1, 2, 3, 4, 0, 6, 7, 5}) {
+                switchTo(page);
+                for (int i = 0; i < (profile ? 250 : 2); ++i)
+                    frame();
+            }
+        }
+        const auto timings = timing.Read();
+        for (size_t i = 0; i < timings.tabs.size(); ++i) {
+            const auto& t = timings.tabs[i];
+            CHECK(t.visits == (profile ? 10u : 1u) + (i == 5 ? 1u : 0u) && t.samples >= 2);
+            CHECK(t.p50Us <= t.p95Us && t.p95Us <= t.p99Us && t.p99Us <= t.maxUs);
+            if (profile)
+                std::cout << ui::metrics::kTabs[i] << " visits=" << t.visits
+                    << " open_max_us=" << t.maxOpenUs << " steady=" << t.samples
+                    << " p50_us=" << t.p50Us << " p95_us=" << t.p95Us
+                    << " p99_us=" << t.p99Us << " max_us=" << t.maxUs << '\n';
+        }
+        CHECK(g::webRadarMapOverride == "profile_b_map");
+        g::webRadarMapOverride = originalMap;
+        if (!profile) {
+            const auto clickAt = [&](ImVec2 point) {
+                io.AddMousePosEvent(point.x,point.y);
+                frame();
+                io.AddMouseButtonEvent(0,true);
+                frame();
+                io.AddMouseButtonEvent(0,false);
+                frame();
+                frame();
+            };
+            const auto* mainWindow = ImGui::FindWindowByName("###main_menu");
+            CHECK(mainWindow != nullptr);
+            if (mainWindow) {
+                const auto pos = mainWindow->Pos;
+                const auto width = mainWindow->Size.x;
+                const auto activePage = [](const char* suffix) {
+                    for (auto* child : ImGui::GetCurrentContext()->Windows)
+                        if (child->Active && std::strstr(child->Name,suffix))
+                            return child;
+                    return static_cast<ImGuiWindow*>(nullptr);
+                };
+                const auto settle = [&] {
+                    if (motion) for (int i=0;i<68;++i) frame();
+                };
+                const ImVec2 visualsHeader(pos.x+100,pos.y+198);
+                const ImVec2 featuresHeader(pos.x+100,pos.y+358);
+                for (const auto header : {visualsHeader,featuresHeader}) {
+                    clickAt(header);
+                    settle();
+                    CHECK(selected == "Settings");
+                    clickAt(header);
+                    settle();
+                    CHECK(selected == "Settings");
+                }
+                const auto branchEnd = [&](bool straight = false) {
+                    const auto* list = mainWindow->DrawList;
+                    int branches = 0;
+                    float end = -1.f;
+                    for (const auto& cmd : list->CmdBuffer) {
+                        if (!cmd.ElemCount || std::abs(cmd.ClipRect.x-pos.x-37.5f) > 1.f ||
+                            std::abs(cmd.ClipRect.z-pos.x-55.5f) > 1.f) continue;
+                        ++branches;
+                        float right = 0.f;
+                        for (unsigned i=0; i<cmd.ElemCount; ++i) {
+                            const auto& v = list->VtxBuffer[cmd.VtxOffset+list->IdxBuffer[cmd.IdxOffset+i]];
+                            if (v.pos.x > right || (v.pos.x == right && v.pos.y > end)) {
+                                right = v.pos.x;
+                                end = v.pos.y;
+                            }
+                        }
+                        if (straight) CHECK(right < pos.x + 43.f);
+                    }
+                    CHECK(branches <= 1);
+                    return end;
+                };
+                CHECK(branchEnd() < 0);
+                switchTo(4);
+                if (motion) {
+                    for (int i=0; i<7; ++i) frame();
+                    CHECK(branchEnd(true) > visualsHeader.y+12.f);
+                }
+                settle();
+                CHECK(std::abs(branchEnd()-MenuPoint(4).y) < 3.f);
+                switchTo(0);
+                settle();
+                CHECK(std::abs(branchEnd()-MenuPoint(0).y) < 3.f);
+                switchTo(4);
+                float last = branchEnd();
+                if (motion) {
+                    for (int step=0; step<52; ++step) {
+                        frame();
+                        const float tip = branchEnd();
+                        CHECK(tip >= last-0.5f && tip <= MenuPoint(4).y+3.f);
+                        last = tip;
+                    }
+                }
+                CHECK(std::abs(branchEnd()-MenuPoint(4).y) < 3.f);
+                switchTo(0);
+                switchTo(2);
+                settle();
+                CHECK(std::abs(branchEnd()-MenuPoint(2).y) < 3.f);
+                for (int page : {3,1}) {
+                    switchTo(page);
+                    settle();
+                    CHECK(std::abs(branchEnd()-MenuPoint(page).y) < 3.f);
+                }
+                clickAt(featuresHeader);
+                settle();
+                CHECK(branchEnd() < 0);
+                clickAt(featuresHeader);
+                settle();
+                CHECK(std::abs(branchEnd()-MenuPoint(1).y) < 3.f);
+                switchTo(5);
+                CHECK(branchEnd() < 0);
+                settle();
+                CHECK(activePage("##interface"));
+                if (auto* section = activePage("##interface")) {
+                    const auto area = section->WorkRect;
+                    const ImVec2 togglePoint{area.Max.x - 24, area.Max.y - 21};
+                    clickAt(togglePoint);
+                    CHECK(g::uiSettings.menuMotion != motion);
+                    clickAt(togglePoint);
+                    CHECK(g::uiSettings.menuMotion == motion);
+                }
+                clickAt({pos.x + width-84,pos.y+41});
+                CHECK(ImGui::GetCurrentContext()->OpenPopupStack.Size == 1);
+                io.AddInputCharactersUTF8("world");
+                frame();
+                io.AddKeyEvent(ImGuiKey_Enter,true);
+                frame();
+                io.AddKeyEvent(ImGuiKey_Enter,false);
+                frame();
+                CHECK(selected == "World");
+                clickAt({pos.x+208,pos.y+44});
+                CHECK(selected == "World");
+                CHECK(branchEnd() < 0);
+                clickAt({pos.x+40,pos.y+118});
+                CHECK(selected == "Settings");
+                clickAt({pos.x+40,pos.y+44});
+                switchTo(6);
+                CHECK(activePage("##profiles"));
+                switchTo(7);
+                CHECK(activePage("##devices"));
+                switchTo(5);
+            }
+        }
+        {
+            const auto oldVisits = timing.Read().tabs[5].visits;
+            g::menuOpen = false;
+            frame();
+            CHECK(selected.empty() && timing.Read().current == ui::metrics::kTabs.size());
+            g::menuOpen = true;
+            frame();
+            frame();
+            CHECK(selected == "Settings");
+            CHECK(timing.Read().tabs[5].visits == oldVisits + 1);
+            app::localization::SetLanguage(Language::SimplifiedChinese, false);
+            frame();
+            frame();
+            CHECK(selected == "Settings");
+            for (const auto size : {ImVec2(620, 460), ImVec2(512, 384), ImVec2(1280, 720)}) {
+                io.DisplaySize = size;
+                frame();
+                frame();
+                const auto* window = ImGui::FindWindowByName("###main_menu");
+                CHECK(window && window->Size.x <= size.x && window->Size.y <= size.y);
+                CHECK(window && window->Pos.x >= 0 && window->Pos.y >= 0 &&
+                    window->Pos.x + window->Size.x <= size.x && window->Pos.y + window->Size.y <= size.y);
+                for (int page : {0, 1, 2, 3, 4, 5})
+                    switchTo(page);
+            }
+        }
+        g::uiSettings.menuMotion = previousMotion;
+        ImGui::DestroyContext();
+        g::fontState = {};
+        app::localization::SetLanguage(language, false);
+        g::menuOpen = menuOpen;
+    }
+
+    void RunProfileIsolationRegression()
+    {
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(1280, 960);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+        CHECK(sizeof(ui::MenuState::profileName) == app::profile_name::kMaxProfileNameLength + 1);
+        StatusSink sink;
+        const auto settings = g::webRadarRemoteSettings;
+        const auto revision = g::webRadarRemotePasswordRevision;
+        const bool wasOpen = g::webRadarRemoteSettingsOpen;
+        g::webRadarRemoteSettingsOpen = true;
+        const auto frame = [&](bool focusHost = false) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10, 10));
+            ImGui::SetNextWindowSize(ImVec2(720, 860));
+            ImGui::Begin("Profile isolation");
+            if (focusHost)
+                ImGui::SetKeyboardFocusHere();
+            ui::tabs::webradar_sections::RenderRemoteSection(sink);
+            ImGui::End();
+            ImGui::Render();
+            ++g_framesTested;
+        };
+        g::webRadarRemoteHost = "first";
+        g::webRadarRemoteLogin = "old";
+        g::SetWebRadarRemotePassword("previous");
+        g::webRadarRemotePath = "a";
+        frame();
+        g::webRadarRemoteHost = "second";
+        g::webRadarRemoteLogin = "new";
+        g::SetWebRadarRemotePassword(std::string(170, 'x'));
+        g::webRadarRemotePath = std::string(300, 'b');
+        const auto secondRevision = g::webRadarRemotePasswordRevision;
+        frame(true);
+        frame();
+        io.AddInputCharactersUTF8("z");
+        frame();
+        CHECK(g::webRadarRemoteHost.find('z') != std::string::npos);
+        CHECK(g::webRadarRemoteLogin == "new");
+        CHECK(g::webRadarRemotePassword == std::string(170, 'x'));
+        CHECK(g::webRadarRemotePath == std::string(300, 'b'));
+        CHECK(g::webRadarRemotePasswordRevision == secondRevision);
+        const bool wasQrOpen = g::webRadarQrOpen;
+        g::webRadarQrOpen = true;
+        for (const float width : {700.0f, 400.0f, 300.0f, 700.0f}) {
+            for (int pass = 0; pass < 3; ++pass) {
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(ImVec2(4, 4));
+                ImGui::SetNextWindowSize(ImVec2(width, 900));
+                ImGui::Begin("Profile layout");
+                ui::tabs::webradar_sections::RenderConnectionSection("", "", sink);
+                ui::tabs::webradar_sections::RenderQrSection("example.invalid/one", "example.invalid/two");
+                ImGui::End();
+                ImGui::Render();
+                ++g_framesTested;
+                if (pass != 2)
+                    continue;
+                const auto* parent = ImGui::FindWindowByName("Profile layout");
+                CHECK(parent && parent->ScrollMax.x < 1.0f);
+                bool found = false;
+                for (const auto* child : ImGui::GetCurrentContext()->Windows) {
+                    if (!child->Active || child->ParentWindow != parent ||
+                        !std::strstr(child->Name, "webradar_qr_panel"))
+                        continue;
+                    CHECK(child->ScrollMax.x < 1.0f && child->ScrollMax.y < 1.0f);
+                    found = true;
+                }
+                CHECK(found);
+            }
+        }
+        g::webRadarQrOpen = wasQrOpen;
+        g::webRadarRemoteSettings = settings;
+        g::webRadarRemotePasswordRevision = revision;
+        g::webRadarRemoteSettingsOpen = wasOpen;
+        ImGui::DestroyContext();
+    }
+
+    void RunSettingsRegression()
+    {
+        const auto language = app::localization::GetLanguage();
+        app::localization::SetLanguage(app::localization::Language::English, false);
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(1920, 1080);
+        io.DeltaTime = 1.0f / 240.0f;
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+        ImGui::GetCurrentContext()->ErrorCallback = [](ImGuiContext*, void*, const char* error) {
+            std::cerr << "Settings: " << error << '\n';
+            CHECK(false);
+        };
+        ui::MenuState state;
+        StatusSink sink;
+        bool enabled = false;
+        int clicks = 0;
+        int slider = 0;
+        float panelWidth = 220.0f;
+        bool debugOpen = true;
+        ImVec2 toggle{};
+        const auto frame = [&](bool openProfiles = false) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10, 10));
+            ImGui::SetNextWindowSize(ImVec2(panelWidth, 880));
+            ImGui::Begin("Settings regression");
+            const ImVec2 cursor = ImGui::GetCursorScreenPos();
+            toggle = ImVec2(cursor.x + ImGui::GetContentRegionAvail().x - 35, cursor.y + 21);
+            clicks += ui::widgets::ToggleRow("vsync", "VSync", &enabled) ? 1 : 0;
+            ui::widgets::SliderIntRow("fps", "FPS Limit", &slider, 0, 500, "%d");
+            if (openProfiles)
+                ImGui::OpenPopupEx(ImHashStr("##ComboPopup", 0, ImGui::GetID("##saved_profiles")));
+            ui::tabs::settings_sections::RenderProfilesSection(state, sink);
+            ui::tabs::settings_sections::RenderControlsSection(state, sink);
+            ImGui::End();
+            ImGui::SetNextWindowPos(ImVec2(700, 30));
+            ui::tabs::settings_sections::RenderDebugWindow(&debugOpen);
+            ImGui::Render();
+            CHECK(ImGui::GetCurrentContext()->CurrentWindowStack.empty());
+            CHECK(debugOpen);
+            ++g_framesTested;
+        };
+        panelStats.engineResolved = panelStats.engineInGame = true;
+        panelStats.uptimeUs = panelStats.stageWindow.sampledAtUs = 100000;
+        panelStats.stageWindow.display.live = true;
+        panelStats.stageWindow.display.Record(1600, {50, 300, 500, 100, 0, 100, 0, 200, 150, 30});
+        frame();
+        CHECK(std::string_view(state.profileName) == "Default");
+        activeProfileFixture = "Other";
+        frame();
+        CHECK(std::string_view(state.profileName) == "Other");
+        strcpy_s(state.profileName, "Unsaved");
+        activeProfileFixture = "Default";
+        frame();
+        CHECK(std::string_view(state.profileName) == "Unsaved");
+        for (const float width : {180.0f, 220.0f, 340.0f, 560.0f}) {
+            panelWidth = width;
+            frame();
+            io.AddMousePosEvent(toggle.x, toggle.y);
+            frame();
+            for (int i = 0; i < 6; ++i) {
+                const bool before = enabled;
+                const int startClicks = clicks;
+                io.AddMouseButtonEvent(0, true);
+                frame();
+                CHECK(enabled != before);
+                frame();
+                io.AddMouseButtonEvent(0, false);
+                frame();
+                CHECK(clicks == startClicks + 1 && enabled != before);
+            }
+        }
+        CHECK(clicks == 24);
+        frame(true);
+        for (int i = 0; i < 120; ++i)
+            frame();
+        CHECK(profileReads == 1 && state.profileChoices.size() == 2);
+        io.AddKeyEvent(ImGuiKey_Escape, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_Escape, false);
+        frame();
+        frame(true);
+        CHECK(profileReads == 2);
+        CHECK(debugReads >= 15 && debugReads <= 19);
+        CHECK(fullReports == 0);
+        static std::string captured;
+        ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+            captured = text;
+        };
+        const auto capturePanel = [&] {
+            io.DeltaTime = 0.060f;
+            ImGui::NewFrame();
+            ImGui::LogToClipboard();
+            ui::tabs::settings_sections::RenderDebugWindow(&debugOpen);
+            ImGui::LogFinish();
+            ImGui::Render();
+            ++g_framesTested;
+        };
+        capturePanel();
+        CHECK(captured.find("Pipeline: 1.60 /") != std::string::npos);
+        CHECK(captured.find("Snap -- | Cam -- | World --") != std::string::npos);
+        panelStats.uptimeUs += 1000000;
+        capturePanel();
+        CHECK(captured.find("Pipeline: -- /") != std::string::npos);
+        panelStats.stageWindow.sampledAtUs = panelStats.uptimeUs;
+        panelStats.stageWindow.display.totalUs = 3200;
+        capturePanel();
+        CHECK(captured.find("Pipeline: 3.20 /") != std::string::npos);
+        state.waitingForMenuKey = state.overlayKeyCaptureArmed = true;
+        state.CancelControlCapture();
+        CHECK(!state.waitingForMenuKey && !state.overlayKeyCaptureArmed);
+        ImGui::DestroyContext();
+        app::localization::SetLanguage(language, false);
+    }
+
     void RunSmallMenuRegression()
     {
         const auto savedEsp = g::espSettings;
@@ -785,7 +1517,7 @@ void TestHeadContour()
             ImGui::GetStyle().WindowMinSize = ImVec2(1, 1);
             for (const ImVec2 size : {ImVec2(900, 700), ImVec2(320, 120), ImVec2(140, 70),
                     ImVec2(40, 25), ImVec2(8, 8), ImVec2(560, 620), ImVec2(1040, 760)}) {
-                for (int page = 0; page < 4; ++page) {
+                for (int page = 0; page < 8; ++page) {
                     for (int frame = 0; frame < 3; ++frame) {
                         ImGui::NewFrame();
                         ImGui::SetNextWindowSize(size, ImGuiCond_Always);
@@ -793,18 +1525,24 @@ void TestHeadContour()
                         ui::MenuState state;
                         StatusSink sink;
                         if (page == 0) {
-                            ui::tabs::EspTab tab;
-                            tab.Render(state, sink);
+                            ui::tabs::EspTab::Render(state, sink);
                         } else if (page == 2) {
                             g::displaySettings.mapping.scaling = frame;
                             ui::RenderScreenMappingControls();
                         } else if (page == 3) {
                             g::radarSettings.hud.manual = frame != 0;
                             ui::tabs::radar_sections::RenderHudSection();
+                        } else if (page == 4) {
+                            ui::tabs::WorldTab::Render(state, sink);
+                        } else if (page == 5) {
+                            ui::tabs::SettingsTab::Render(state, sink);
+                        } else if (page == 6) {
+                            ui::tabs::WebRadarTab::Render(state, sink);
+                        } else if (page == 7) {
+                            ui::tabs::RadarTab::Render(state, sink);
                         } else {
                             ui::tabs::testing::OpenTargetDiagnostics(frame != 0);
-                            ui::tabs::TargetTab tab;
-                            tab.Render(state, sink);
+                            ui::tabs::TargetTab::Render(state, sink);
                         }
                         ImGui::End();
                         ImGui::Render();
@@ -955,6 +1693,94 @@ void TestHeadContour()
         g::radarSettings = savedRadar; g::espSettings = savedEsp; g::gameViewport = savedViewport;
     }
 
+    void RenderBombTimerFixture(const esp::BombState& bombState, uint64_t sceneSerial)
+    {
+        struct { uint64_t sceneSerial; } snap{sceneSerial};
+        const auto Clamp01 = [](float value) { return std::clamp(value, 0.0f, 1.0f); };
+        #include "../../../src/Features/ESP/Render/bomb_timer_overlay.inl"
+    }
+
+    void RunBombTimerRegression()
+    {
+        const auto savedEsp = g::espSettings;
+        const auto savedFonts = g::fontState;
+        const auto savedWidth = g::screenWidth, savedHeight = g::screenHeight;
+        const bool savedMenu = g::menuOpen, savedLoaded = g::configJustLoaded;
+        g::espBombInfo = g::espBombTime = true;
+        g::espBombTimerShowWithMenu = false;
+        g::espBombTimerX = g::espBombTimerY = 20;
+        g::fontOverlayText = nullptr;
+        g::screenWidth = 1920;
+        g::screenHeight = 1080;
+        g::menuOpen = g::configJustLoaded = false;
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(1920, 1080);
+        io.DeltaTime = 1.0f / 120.0f;
+        io.Fonts->AddFontDefault();
+        unsigned char* pixels = nullptr;
+        int width = 0, height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        CHECK(pixels != nullptr && width > 0 && height > 0);
+        io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+        esp::BombState bomb;
+        bomb.planted = bomb.ticking = true;
+        bomb.currentGameTime = 2400;
+        bomb.blowTime = 2440;
+        bomb.timerLength = 40;
+        uint64_t scene = 990000;
+        const auto frame = [&] {
+            ImGui::NewFrame();
+            RenderBombTimerFixture(bomb, scene);
+            ImGui::Render();
+            ++g_framesTested;
+            const ImGuiWindow* window = ImGui::FindWindowByName("##kevqdma_bomb_timer");
+            if (!window || !window->Active || window->LastFrameActive != ImGui::GetFrameCount())
+                return 0.0f;
+            float minX = FLT_MAX, maxX = -FLT_MAX;
+            for (const auto& vertex : window->DrawList->VtxBuffer) {
+                CHECK(std::isfinite(vertex.pos.x) && std::isfinite(vertex.pos.y));
+                if (vertex.col == IM_COL32(255, 194, 72, 245)) {
+                    minX = (std::min)(minX, vertex.pos.x);
+                    maxX = (std::max)(maxX, vertex.pos.x);
+                }
+            }
+            return minX <= maxX ? maxX - minX : 0.0f;
+        };
+        float beforeGap = 0;
+        for (int index = 0; index < 120; ++index) {
+            bomb.currentGameTime = 2400 + static_cast<float>(index) * io.DeltaTime;
+            beforeGap = frame();
+        }
+        CHECK(beforeGap > 190 && beforeGap < 204);
+        float afterGap = beforeGap;
+        for (int index = 0; index < 36; ++index)
+            afterGap = frame();
+        CHECK(beforeGap - afterGap > 1.0f && beforeGap - afterGap < 2.0f);
+        CHECK(bomb.currentGameTime == 2400 + 119.0f * io.DeltaTime);
+        g::menuOpen = true;
+        CHECK(frame() == 0);
+        g::espBombTimerShowWithMenu = true;
+        CHECK(frame() > 0);
+        g::menuOpen = false;
+        bomb.planted = bomb.ticking = false;
+        CHECK(frame() == 0);
+        bomb.planted = bomb.ticking = true;
+        bomb.currentGameTime = 2500;
+        bomb.blowTime = 2540;
+        ++scene;
+        const float newSceneWidth = frame();
+        CHECK(std::fabs(newSceneWidth - 203.0f) < 0.01f);
+        ImGui::DestroyContext();
+        g::espSettings = savedEsp;
+        g::fontState = savedFonts;
+        g::screenWidth = savedWidth;
+        g::screenHeight = savedHeight;
+        g::menuOpen = savedMenu;
+        g::configJustLoaded = savedLoaded;
+    }
+
     void RunLayout(float dpiScale, float width, float height)
     {
         ImGui::CreateContext();
@@ -1061,6 +1887,11 @@ void TestHeadContour()
             } else if (page == 5) {
                 ui::RenderVersionNotice(releaseStatus, false);
                 ui::RenderVersionNotice(releaseStatus, true);
+                // With no release link the last item is the manual check button.
+                if (!releaseStatus.updateAvailable) {
+                    const auto flags = ImGui::GetCurrentContext()->LastItemData.ItemFlags;
+                    CHECK(((flags & ImGuiItemFlags_Disabled) != 0) == !releaseStatus.canCheck);
+                }
             } else if (page == 3) {
                 ui::RenderEspPreview();
             } else if (page == 4) {
@@ -1074,14 +1905,12 @@ void TestHeadContour()
                 TestWorldTimerRendering();
             } else if (page == 1) {
                 ui::MenuState menuState;
-                ui::tabs::WorldTab worldTab;
-                worldTab.Render(menuState, status);
+                ui::tabs::WorldTab::Render(menuState, status);
             } else if (page == 2) {
                 ui::tabs::testing::OpenTargetDiagnostics(true);
                 ui::MenuState menuState;
-                ui::tabs::TargetTab targetTab;
                 g::targetEnabled = true;
-                targetTab.Render(menuState, status);
+                ui::tabs::TargetTab::Render(menuState, status);
             } else {
                 ui::tabs::esp_sections::RenderCoreSection();
                 ui::tabs::esp_sections::RenderOptionsGrid();
@@ -1201,9 +2030,10 @@ void TestHeadContour()
             releaseStatus.latestTag = "v1.10.123";
             releaseStatus.releaseUrl = "https://github.com/cs2-dma/CS2-DMA/releases/tag/v1.10.123";
             releaseStatus.httpStatus = 200;
-            releaseStatus.canCheck = false;
+            releaseStatus.canCheck = releaseStatus.state != app::updates::State::RateLimited;
             releaseStatus.checking = false;
             renderAndValidateFrame(5);
+            releaseStatus.canCheck = false;
             releaseStatus.checking = true;
             renderAndValidateFrame(5);
         }
@@ -1291,8 +2121,33 @@ void TestHeadContour()
     }
 }
 
+#include "player_draw_replay.inl"
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--player-draw") == 0) {
+        RunPlayerDrawReplay();
+        return g_failedChecks == 0 ? 0 : 1;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--font-memory") == 0) {
+        TestFontMemory(std::strcmp(argv[2], "mapped") == 0);
+        return g_failedChecks == 0 ? 0 : 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--window-wait") == 0) {
+        TestWindowWait();
+        std::cout << "Window message wait failures=" << g_failedChecks << '\n';
+        return g_failedChecks == 0 ? 0 : 1;
+    }
+    if ((argc == 5 || argc == 6) && std::strcmp(argv[1], "--menu-preview") == 0) {
+        RunMenuPreview(argv[2], std::stoi(argv[3]), std::stoi(argv[4]),
+            argc == 6 ? std::clamp(std::stoi(argv[5]),1,240) : 20);
+        return g_failedChecks == 0 ? 0 : 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--menu-audit") == 0) {
+        RunMenuNavigationRegression(true);
+        std::cout << "ImGui UI-only: " << g_framesTested << " frames, failures=" << g_failedChecks << '\n';
+        return g_failedChecks == 0 ? 0 : 1;
+    }
     if (argc == 3 && std::strcmp(argv[1], "--flags-preview") == 0) {
         RunFlagSettingsPreview(argv[2]);
         return g_failedChecks == 0 ? 0 : 1;
@@ -1306,9 +2161,16 @@ int main(int argc, char** argv)
         return g_failedChecks == 0 ? 0 : 1;
     }
     using app::localization::Language;
+    TestWindowWait();
+    RunPlayerDrawReplay();
+    RunSettingsRegression();
+    RunMenuNavigationRegression();
+    RunMenuNavigationRegression(false, false);
+    RunProfileIsolationRegression();
     RunTargetControlRegression();
     RunViewportRegression();
     RunRadarRosterRegression();
+    RunBombTimerRegression();
     RunSmallMenuRegression();
     TestHeldGrenadeFilter();
     const Language originalLanguage = app::localization::GetLanguage();

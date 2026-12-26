@@ -1,6 +1,7 @@
 #pragma once
 #include "Game/Schema/structs.h"
 #include "Features/ESP/Worker/worker_policy.h"
+#include "app/UI/MenuShell/menu_metrics.h"
 #include <array>
 #include <algorithm>
 #include <cstdint>
@@ -13,6 +14,11 @@ namespace esp {
     // interval, not a freshness guarantee: DMA and optional lanes can overrun.
     inline constexpr int kDataWorkerLiveHz = 250;
     inline constexpr int kCameraWorkerLiveHz = 300;
+
+    inline constexpr uint64_t DataCycleBudgetUs(int rateHz) noexcept
+    {
+        return 1000000u / static_cast<uint64_t>(rateHz > 0 ? rateHz : kDataWorkerLiveHz);
+    }
 
     enum BoneIndex : int {
         ORIGIN = 0,
@@ -193,6 +199,7 @@ namespace esp {
         uint64_t dataWorkerInFlightAgeMs = 0;
         GameStatus gameStatus = GameStatus::WaitCs2;
         Event events[kMaxEvents] = {};
+        Event lastEngineReadFailure = {};
         int eventCount = 0;
     };
 
@@ -237,12 +244,15 @@ namespace esp {
 
     struct CameraTiming {
         uint64_t cycleUs = 0;
+        uint64_t displayAvgUs = 0;
         uint64_t maxCycleUs = 0;
         uint64_t recentMaxCycleUs = 0;
         uint64_t recentWindowAgeUs = 0;
+        uint64_t avgUs = 0;
         uint64_t p50Us = 0;
         uint64_t p95Us = 0;
         uint64_t p99Us = 0;
+        uint64_t p999Us = 0;
         uint64_t deadlineMissCount = 0;
         uint64_t sampleCount10s = 0;
         uint64_t overBudgetCount10s = 0;
@@ -251,12 +261,34 @@ namespace esp {
     };
 
     struct OverlayTiming {
+        ui::metrics::Summary menu;
+        bool visible = false;
+        uint64_t framesRecorded = 0;
+        int64_t lastFrameAgeUs = -1;
         uint64_t frameUs = 0;
         uint64_t maxFrameUs = 0;
         uint64_t syncUs = 0;
         uint64_t drawUs = 0;
         uint64_t presentUs = 0;
         uint64_t pacingWaitUs = 0;
+        uint64_t avgFrameUs = 0;
+        uint64_t p50FrameUs = 0;
+        uint64_t p95FrameUs = 0;
+        uint64_t p99FrameUs = 0;
+        uint64_t p95DrawUs = 0;
+        uint64_t frameSamples10s = 0;
+        uint64_t slowFrames = 0;
+        uint64_t pacingTimeouts = 0;
+        uint64_t worstFrameUs = 0;
+        bool menuOpen = false;
+        uint64_t menuUs = 0;
+        uint64_t menuFirstFrameUs = 0;
+        uint64_t lastSlowUs = 0;
+        uint64_t lastSlowMenuUs = 0;
+        uint64_t lastSlowDrawUs = 0;
+        uint64_t lastSlowPacingUs = 0;
+        uint64_t lastSlowPresentUs = 0;
+        uint64_t lastSlowMessagesUs = 0;
         uint64_t graphicsRecoveries = 0;
         int32_t graphicsLastError = 0;
     };
@@ -266,6 +298,11 @@ namespace esp {
         uint64_t executeScatterPeakUs = 0;
         uint64_t executeScatterRecentPeakUs = 0;
         uint64_t executeScatterRecentWindowAgeUs = 0;
+        uint64_t executeScatterAvgUs = 0;
+        uint64_t executeScatterP50Us = 0;
+        uint64_t executeScatterP95Us = 0;
+        uint64_t executeScatterP99Us = 0;
+        uint64_t executeScatterP999Us = 0;
         uint64_t executeScatterCount = 0;
         uint64_t executeScatterRecentCount = 0;
         uint64_t executeScatterOver1msRecentCount = 0;
@@ -279,6 +316,16 @@ namespace esp {
         uint64_t scatterIncompleteRequests = 0;
         uint64_t scatterPartialBatches = 0;
         uint64_t scatterSetupFailures = 0;
+        uint64_t directReadCount = 0;
+        uint64_t totalBytesRead = 0;
+        uint64_t backgroundReadCount = 0;
+        uint64_t backgroundDeferredCount = 0;
+        uint64_t backgroundBytes = 0;
+        uint32_t foregroundCount = 0;
+        bool foregroundPressure = false;
+        uint64_t scatterCoalescedMerges = 0;
+        uint64_t scatterPhysicalRanges = 0;
+        uint64_t scatterCachedBatches = 0;
         // Requests, incomplete requests, partial batches, setup failures.
         worker::CounterIntervalSample<4> readQualityInterval = {};
         uint64_t readQualityIntervalAgeUs = 0;
@@ -335,6 +382,13 @@ namespace esp {
     struct DebugStats {
         PlayerFlagDiagnostics playerFlags;
         static constexpr int kMaxEspEvents = 8;
+        uint64_t spectatorPollUs = 0;
+        uint64_t spectatorPollAgeUs = UINT64_MAX;
+        uint32_t spectatorsShown = 0;
+        uint32_t spectatorCandidates = 0;
+        uint32_t spectatorResolved = 0;
+        uint32_t spectatorHeld = 0;
+        bool spectatorListActive = false;
 
         uint64_t publishCount = 0;
         uint64_t publishDropCount = 0;
@@ -346,14 +400,19 @@ namespace esp {
         uint64_t maxCycleUs = 0;
         uint64_t recentMaxCycleUs = 0;
         uint64_t cycleWindowAgeUs = 0;
+        double cycleObservedHz = 0.0;
+        uint64_t cycleAvgUs = 0;
         uint64_t cycleP50Us = 0;
         uint64_t cycleP95Us = 0;
         uint64_t cycleP99Us = 0;
+        uint64_t cycleP999Us = 0;
         uint64_t deadlineMissCount = 0;
         uint64_t cycleSampleCount10s = 0;
         uint64_t cycleOverBudgetCount10s = 0;
         uint64_t cycleOver5msCount10s = 0;
         uint64_t cycleOver16msCount10s = 0;
+        worker::SlowCycleWindow slowCycles;
+        worker::StageWindow stageWindow;
         uint64_t playerCoreAnomalyCount10s = 0;
         uint64_t playerCoreRecoveredCount10s = 0;
         uint64_t playerCoreGlobalRefreshAvoidedCount10s = 0;
@@ -385,6 +444,9 @@ namespace esp {
         int32_t  worldClassifiedCandidateCount = 0;
         int32_t  worldIdentityPendingCount = 0;
         uint64_t worldReadCounts = 0;
+        uint64_t worldInfernoReads = 0;
+        std::array<uint64_t, 6> worldReadSchedule{};
+        uint32_t worldInfernoProbes = 0;
         uint32_t worldReadDemand = 0;
         uint64_t worldMarkerCapacityDrops = 0;
         uint64_t worldMarkerReadGapHolds = 0;
@@ -447,6 +509,7 @@ namespace esp {
         OverlayTiming overlay = {};
         StageTiming stages = {};
         DmaTiming dma = {};
+        DmaHealthStats dmaHealth = {};
         EspDebugEvent espEvents[kMaxEspEvents] = {};
         int espEventCount = 0;
     };
@@ -557,6 +620,41 @@ namespace esp {
         int      grenadeCount = 0;
     };
 
+    struct WebRadarPlayerData {
+        bool valid = false;
+        uintptr_t pawn = 0;
+        uint32_t pawnHandle = 0;
+        int health = 0, armor = 0, team = 0, money = 0, ping = 0;
+        Vector3 position = {}, velocity = {};
+        char name[128] = {};
+        bool scoped = false, defusing = false, hasDefuser = false, flashed = false;
+        bool hasBomb = false;
+        uint16_t weaponId = 0;
+        int ammoClip = -1;
+        float eyeYaw = 0.0f;
+        int staleFrames = 0;
+        uint64_t coreUpdatedAtUs = 0;
+        uint16_t grenadeIds[PlayerData::kMaxGrenades] = {};
+        int grenadeCount = 0;
+
+        WebRadarPlayerData() = default;
+        WebRadarPlayerData(const PlayerData& source) noexcept
+            : valid(source.valid), pawn(source.pawn), pawnHandle(source.pawnHandle),
+            health(source.health), armor(source.armor), team(source.team),
+            money(source.money), ping(source.ping), position(source.position),
+            velocity(source.velocity), scoped(source.scoped), defusing(source.defusing),
+            hasDefuser(source.hasDefuser), flashed(source.flashed), hasBomb(source.hasBomb),
+            weaponId(source.weaponId), ammoClip(source.ammoClip), eyeYaw(source.eyeYaw),
+            staleFrames(source.staleFrames), coreUpdatedAtUs(source.coreUpdatedAtUs),
+            grenadeCount(std::clamp(source.grenadeCount, 0, PlayerData::kMaxGrenades))
+        {
+            std::copy_n(source.name, std::size(name), name);
+            name[std::size(name) - 1] = '\0';
+            std::copy_n(source.grenadeIds, grenadeCount, grenadeIds);
+        }
+    };
+    static_assert(sizeof(WebRadarPlayerData) < sizeof(PlayerData) / 2);
+
     struct BombSnapshot {
         bool     planted = false;
         bool     ticking = false;
@@ -577,8 +675,10 @@ namespace esp {
         float    lifeRemainingSec = 0.0f;
     };
 
+    enum class WebRadarSceneState : uint8_t { Idle, Active, Stale };
+
     struct WebRadarSnapshot {
-        std::array<PlayerData, 64> players = {};
+        std::array<WebRadarPlayerData, 64> players = {};
         char localName[128] = {};
         char mapKey[64] = {};
         Vector3 localPos = {};
@@ -599,6 +699,8 @@ namespace esp {
         int localTeam = 0;
         bool hasMinimapBounds = false;
         uint64_t captureTickMs = 0;
+        uint64_t sceneSerial = 0;
+        WebRadarSceneState sceneState = WebRadarSceneState::Idle;
         uint64_t localPosUpdatedAtUs = 0;
         static constexpr int kMaxWorldMarkers = 64;
         WebRadarWorldMarker worldMarkers[kMaxWorldMarkers] = {};
@@ -726,6 +828,7 @@ namespace esp {
     void SetAttachedCs2ProcessId(uint32_t processId);
     uint32_t GetAttachedCs2ProcessId();
     DmaHealthStats GetDmaHealthStats();
+    DebugStats     GetDebugPanelStats();
     DebugStats     GetDebugStats();
 
     void PublishDataSettingsSnapshot();

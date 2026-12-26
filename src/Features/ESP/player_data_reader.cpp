@@ -24,6 +24,7 @@
 #include "Features/ESP/DataReader/world_marker_policy.h"
 #include "Features/ESP/DataReader/zero_population_policy.h"
 #include "Features/ESP/Diagnostics/narrow_debug.h"
+#include "Features/ESP/Diagnostics/world_timing.h"
 #include "Features/ESP/Recovery/dma_recovery_policy.h"
 #include "Features/ESP/Recovery/process_identity_policy.h"
 #include "Features/ESP/Recovery/reset_policy.h"
@@ -63,6 +64,9 @@ static std::chrono::steady_clock::time_point s_lastMapPersistTime;
 namespace {
     VMMDLL_SCATTER_HANDLE s_dataScatterHandle = nullptr;
     VMMDLL_SCATTER_HANDLE s_engineScatterHandle = nullptr;
+    VMMDLL_SCATTER_HANDLE s_cachedMetadataScatterHandle = nullptr;
+    thread_local esp::worker::DataCycleStages s_measuredDataCycleStages{};
+    thread_local uint32_t s_measuredDataCycleActiveMask = 0u;
 
     void UpdatePeak(std::atomic<uint64_t>& peak, uint64_t value)
     {
@@ -76,10 +80,10 @@ namespace {
         }
     }
 
-    VMMDLL_SCATTER_HANDLE CreateTrackedScatterHandle(Memory& memory)
+    VMMDLL_SCATTER_HANDLE CreateTrackedScatterHandle(Memory& memory, bool cached = false)
     {
         const auto startedAt = std::chrono::steady_clock::now();
-        VMMDLL_SCATTER_HANDLE handle = memory.CreateScatterHandle();
+        VMMDLL_SCATTER_HANDLE handle = memory.CreateScatterHandle(cached);
         const uint64_t elapsedUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - startedAt)
@@ -115,6 +119,10 @@ namespace {
         if (s_engineScatterHandle) {
             CloseTrackedScatterHandle(memory, s_engineScatterHandle);
             s_engineScatterHandle = nullptr;
+        }
+        if (s_cachedMetadataScatterHandle) {
+            CloseTrackedScatterHandle(memory, s_cachedMetadataScatterHandle);
+            s_cachedMetadataScatterHandle = nullptr;
         }
     }
 

@@ -43,6 +43,8 @@ namespace app::platform
 
         void Reset(HINTERNET value = nullptr) noexcept
         {
+            if (value_ == value)
+                return;
             if (value_)
                 WinHttpCloseHandle(value_);
             value_ = value;
@@ -91,8 +93,15 @@ namespace app::platform
             return value_;
         }
 
+        HANDLE Release() noexcept
+        {
+            return std::exchange(value_, INVALID_HANDLE_VALUE);
+        }
+
         void Reset(HANDLE value = INVALID_HANDLE_VALUE) noexcept
         {
+            if (value_ == value)
+                return;
             if (IsValid(value_))
                 CloseHandle(value_);
             value_ = value;
@@ -154,6 +163,8 @@ namespace app::platform
 
         void Reset(HKEY value = nullptr) noexcept
         {
+            if (value_ == value)
+                return;
             if (value_)
                 RegCloseKey(value_);
             value_ = value;

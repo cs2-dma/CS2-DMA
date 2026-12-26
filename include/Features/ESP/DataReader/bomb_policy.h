@@ -24,6 +24,40 @@ namespace esp::data
     inline constexpr uint64_t kBombOwnerAttachGraceUs = 200000u;
     inline constexpr uint64_t kWeaponC4ProbeUrgentCooldownUs = 30000u;
     inline constexpr uint64_t kWeaponC4ProbeCooldownUs = 150000u;
+    // Must exceed the slowest steady-state world scan cadence (120 ms) so a
+    // confirmed dropped C4 entity is not evicted between scheduled world scans.
+    inline constexpr uint64_t kDroppedC4EntityCacheHoldUs = kWeaponC4ProbeCooldownUs;
+    inline constexpr int32_t kMaxWeaponC4UtlVectorSize = 32;
+    inline constexpr int32_t kMaxWeaponC4UtlVectorAlloc = 1024;
+    // In 64-bit Source 2, dwWeaponC4 resolves to CUtlVector<C_C4*>::m_pMemory
+    // (+0x08). m_Size sits immediately before it (-0x08) and m_nAllocationCount
+    // immediately after it (+0x08).
+    inline constexpr std::ptrdiff_t kWeaponC4UtlVectorSizeOffset = -8;
+    inline constexpr std::ptrdiff_t kWeaponC4UtlVectorAllocOffset = 8;
+
+    inline bool IsValidWeaponC4UtlVectorHeader(
+        int32_t size,
+        int32_t allocationCount) noexcept
+    {
+        return size > 0 &&
+               size <= kMaxWeaponC4UtlVectorSize &&
+               allocationCount >= size &&
+               allocationCount <= kMaxWeaponC4UtlVectorAlloc;
+    }
+
+    inline bool ShouldSuppressBombCarrierFromResolve(
+        bool bombPlantedNow,
+        bool bombResolvePlanted,
+        bool bombResolveDropped,
+        bool bombDroppedByRules,
+        bool bombResolveCarried) noexcept
+    {
+        if (bombPlantedNow || bombResolvePlanted)
+            return true;
+        if (bombResolveCarried)
+            return false;
+        return bombResolveDropped || bombDroppedByRules;
+    }
     inline constexpr uint64_t kWeakDroppedC4StickyUs = 220000u;
     inline constexpr uint64_t kRulesWorldC4StickyUs = 1200000u;
     inline constexpr uint64_t kRulesConfirmedDroppedStickyUs = 1200000u;
@@ -51,6 +85,22 @@ namespace esp::data
     inline constexpr uint64_t kBombInventoryDropEdgeSettleUs = 75000u;
     inline constexpr uint64_t kPlantedC4RootGapHoldUs = 250000u;
 
+    struct BombCarrySample
+    {
+        uintptr_t pawn = 0;
+        uint32_t pawnHandle = 0;
+        uintptr_t weapon = 0;
+        uint64_t readUs = 0;
+
+        bool IsCurrent(uintptr_t currentPawn, uint32_t currentHandle, uint64_t nowUs) const noexcept
+        {
+            return pawn != 0 && pawn == currentPawn &&
+                pawnHandle != 0 && pawnHandle != 0xFFFFFFFFu && pawnHandle == currentHandle &&
+                weapon != 0 && readUs != 0 && nowUs >= readUs &&
+                nowUs - readUs <= kFreshInventoryC4CarrierUs;
+        }
+    };
+
     inline bool ShouldHoldPlantedC4Entity(
         bool rulesPlanted, uintptr_t currentRoot, uintptr_t cachedRoot,
         uintptr_t cachedEntity, bool terminal,
@@ -68,6 +118,31 @@ namespace esp::data
         size_t expectedBytes)
     {
         return !requested || bytesRead == expectedBytes;
+    }
+
+    inline bool ShouldReusePlantedC4Resolution(
+        uintptr_t currentRoot, uintptr_t cachedRoot, uintptr_t cachedEntity,
+        uintptr_t taintedEntity, uint64_t rootSeenUs, uint64_t metadataUs,
+        uint64_t nowUs) noexcept
+    {
+        return currentRoot != 0 && currentRoot == cachedRoot &&
+            cachedEntity != taintedEntity &&
+            ShouldHoldPlantedC4Entity(true, currentRoot, cachedRoot,
+                cachedEntity, false, rootSeenUs, nowUs) &&
+            metadataUs != 0 && nowUs >= metadataUs &&
+            nowUs - metadataUs <= kPlantedC4MetaFreshUs;
+    }
+
+    inline bool CanContinueKnownPlantedC4(bool rulesGapAccepted, bool previouslyTicking, bool terminal,
+        uintptr_t lastPublishedEntity, uintptr_t metadataEntity,
+        uint64_t metadataUs, uint64_t nowUs, float blowTime, float currentGameTime) noexcept
+    {
+        return rulesGapAccepted && previouslyTicking && !terminal &&
+            lastPublishedEntity != 0 && lastPublishedEntity == metadataEntity &&
+            metadataUs != 0 && nowUs >= metadataUs &&
+            nowUs - metadataUs <= kPlantedC4MetaFreshUs &&
+            std::isfinite(currentGameTime) && std::isfinite(blowTime) &&
+            blowTime > currentGameTime && blowTime <= currentGameTime + 120.0f;
     }
 
     inline bool IsValidWeaponPickableSample(
@@ -94,13 +169,31 @@ namespace esp::data
                    currentDropTick - previousDropTick) > 0;
     }
 
+    inline constexpr uint32_t kMaxNetworkedEntityIndex = 0x4000u;
+
+    inline bool IsNetworkedEntityHandle(uint32_t entityHandle) noexcept
+    {
+        if (entityHandle == 0u || entityHandle == 0xFFFFFFFFu)
+            return false;
+        const uint32_t index = entityHandle & 0x7FFFu;
+        return index > 0u && index < kMaxNetworkedEntityIndex;
+    }
+
+    inline bool HasNonNetworkedOwnerHandle(uint32_t ownerHandle) noexcept
+    {
+        return ownerHandle != 0u &&
+               ownerHandle != 0xFFFFFFFFu &&
+               !IsNetworkedEntityHandle(ownerHandle);
+    }
+
     inline bool IsAuthoritativeDetachedWeaponC4(
         bool positionFresh,
         bool pickableKnown,
         bool canBePickedUp,
-        bool recentDropTickEdge)
+        bool recentDropTickEdge,
+        bool hasSceneParent = false)
     {
-        if (!positionFresh)
+        if (!positionFresh || hasSceneParent)
             return false;
         if (recentDropTickEdge)
             return true;
@@ -168,6 +261,8 @@ namespace esp::data
         return entityMatches &&
                positionValid &&
                metadataUs > 0 &&
+               nowUs >= metadataUs &&
+               (nowUs - metadataUs) <= kWeaponC4PositionFreshUs &&
                positionUs >= metadataUs &&
                nowUs >= positionUs &&
                (nowUs - positionUs) <= kWeaponC4PositionFreshUs;
@@ -527,6 +622,15 @@ namespace esp::data
         return planted == cachedPlanted && dropped == cachedDropped;
     }
 
+    inline bool IsBombPositionIdentityCompatible(
+        uintptr_t entity, uintptr_t cachedEntity,
+        uint64_t generation, uint64_t cachedGeneration) noexcept
+    {
+        return cachedEntity != 0 &&
+            (entity == 0 || entity == cachedEntity) &&
+            generation == cachedGeneration;
+    }
+
     inline bool ShouldInvalidateChangedDropCandidateCache(
         bool candidateKeyChanged,
         bool previousStateDropped)
@@ -663,6 +767,12 @@ namespace esp::data
         return IsBombCooldownElapsed(lastProbeUs, nowUs, cooldownUs);
     }
 
+    inline constexpr bool NeedsWeaponC4RootReread(bool probeDue, bool rootFresh,
+        bool dropSignalRose, uintptr_t root) noexcept
+    {
+        return probeDue && (!rootFresh || (dropSignalRose && root == 0));
+    }
+
     inline bool IsDroppedC4EntityCacheFresh(
         bool bombDroppedByRules,
         bool dropEdge,
@@ -677,7 +787,7 @@ namespace esp::data
                cachedEntity != 0 &&
                cachedUs > 0 &&
                nowUs >= cachedUs &&
-               (nowUs - cachedUs) < kWeaponC4ProbeUrgentCooldownUs;
+               (nowUs - cachedUs) < kDroppedC4EntityCacheHoldUs;
     }
 
     inline uint64_t SelectWeaponC4DynamicRefreshUs(
@@ -843,7 +953,8 @@ namespace esp::data
     inline int SelectNewestC4DropCandidateIndex(
         const uint32_t* dropTicks,
         const bool* eligible,
-        int count)
+        int count,
+        const bool* unowned = nullptr)
     {
         if (!dropTicks || !eligible || count <= 0 || count > 32)
             return -1;
@@ -854,13 +965,23 @@ namespace esp::data
             if (!eligible[i] || dropTicks[i] == 0)
                 continue;
             if (newestTickIndex < 0 ||
-                static_cast<int32_t>(dropTicks[i] - newestTick) > 0) {
+                static_cast<int32_t>(dropTicks[i] - newestTick) > 0 ||
+                (dropTicks[i] == newestTick &&
+                 unowned && unowned[i] && !unowned[newestTickIndex])) {
                 newestTickIndex = i;
                 newestTick = dropTicks[i];
             }
         }
         if (newestTickIndex >= 0)
             return newestTickIndex;
+
+        if (unowned) {
+            for (int probe = 0; probe < count; ++probe) {
+                const int index = NewestFirstC4ListIndex(count, probe);
+                if (index >= 0 && eligible[index] && unowned[index])
+                    return index;
+            }
+        }
 
         for (int probe = 0; probe < count; ++probe) {
             const int index = NewestFirstC4ListIndex(count, probe);

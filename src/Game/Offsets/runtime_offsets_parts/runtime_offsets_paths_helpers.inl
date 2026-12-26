@@ -45,7 +45,7 @@
         for (const auto& legacyPath : CollectLegacyOffsetsCandidates(fileName))
         {
             ec.clear();
-            if (std::filesystem::exists(legacyPath, ec))
+            if (legacyPath.is_absolute() && std::filesystem::exists(legacyPath, ec))
                 return legacyPath;
         }
 
@@ -56,6 +56,8 @@
     {
         for (const auto& legacyPath : CollectLegacyOffsetsCandidates("offsets.json"))
         {
+            if (!legacyPath.is_absolute())
+                continue;
             if (!targetPath.empty() && legacyPath == targetPath)
                 continue;
             if (CopyFileToTargetIfPresent(legacyPath, targetPath))

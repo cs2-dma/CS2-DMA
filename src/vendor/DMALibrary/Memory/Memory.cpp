@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "Memory.h"
 #include "ScatterReadTracker.h"
+#include "ScatterCoalescer.h"
 #include "ProcessProbePolicy.h"
+#include "Features/ESP/Worker/hdr_histogram.h"
 
 Memory::LibModules Memory::modules{};
 Memory::CurrentProcessInformation Memory::current_process{};
@@ -17,7 +19,8 @@ Memory::DmaInitStats Memory::LAST_DMA_INIT_STATS{};
 namespace {
 	std::mutex g_runtimeLibraryMutex;
 	std::mutex g_fixCr3Mutex;
-	constexpr uint64_t kRecentScatterWindowUs = 10000000u;
+	std::mutex g_scatterLatencyMutex;
+	esp::telemetry::RollingLatencyWindow<5u, 16u> g_scatterLatencyWindow;
 	constexpr size_t kMaxScatterHandlesPerThread = 32u;
 
 	struct ScatterBatchState
@@ -27,7 +30,8 @@ namespace {
 		uint32_t prepareFailureCount = 0;
 		bool poisoned = false;
 		DWORD pid = 0;
-		dma::ScatterReadTracker<DWORD> reads;
+		DWORD flags = VMMDLL_FLAG_NOCACHE;
+		dma::ScatterCoalescer<DWORD> coalescer;
 	};
 
 	thread_local std::array<
@@ -65,7 +69,7 @@ namespace {
 			else {
 				state->pendingCount = 0;
 				state->prepareFailureCount = 0;
-				state->reads.Reset();
+				state->coalescer.Reset();
 			}
 		}
 	}
@@ -99,41 +103,9 @@ namespace {
 	{
 		const uint64_t kDataWorkerBudgetUs =
 			Memory::DMA_SCATTER_BUDGET_US.load(std::memory_order_relaxed);
-		constexpr uint64_t kFiveMillisecondsUs = 5000u;
-		constexpr uint64_t kFrameAt60HzUs = 16667u;
 		const uint64_t nowUs = SteadyNowUs();
-		uint64_t windowStart =
-			Memory::DMA_EXECUTE_SCATTER_RECENT_WINDOW_START_US.load(
-				std::memory_order_relaxed);
-		if (windowStart == 0 ||
-			nowUs < windowStart ||
-			(nowUs - windowStart) >= kRecentScatterWindowUs) {
-			if (Memory::DMA_EXECUTE_SCATTER_RECENT_WINDOW_START_US.compare_exchange_strong(
-					windowStart,
-					nowUs,
-					std::memory_order_relaxed,
-					std::memory_order_relaxed)) {
-				Memory::DMA_EXECUTE_SCATTER_RECENT_PEAK_US.store(
-					elapsedUs,
-					std::memory_order_relaxed);
-				Memory::DMA_EXECUTE_SCATTER_RECENT_COUNT.store(0, std::memory_order_relaxed);
-				Memory::DMA_EXECUTE_SCATTER_OVER_1MS_RECENT_COUNT.store(0, std::memory_order_relaxed);
-				Memory::DMA_EXECUTE_SCATTER_OVER_BUDGET_RECENT_COUNT.store(0, std::memory_order_relaxed);
-				Memory::DMA_EXECUTE_SCATTER_OVER_5MS_RECENT_COUNT.store(0, std::memory_order_relaxed);
-				Memory::DMA_EXECUTE_SCATTER_OVER_16MS_RECENT_COUNT.store(0, std::memory_order_relaxed);
-			}
-		}
-
-		UpdateAtomicPeak(Memory::DMA_EXECUTE_SCATTER_RECENT_PEAK_US, elapsedUs);
-		Memory::DMA_EXECUTE_SCATTER_RECENT_COUNT.fetch_add(1, std::memory_order_relaxed);
-		if (elapsedUs > 1000u)
-			Memory::DMA_EXECUTE_SCATTER_OVER_1MS_RECENT_COUNT.fetch_add(1, std::memory_order_relaxed);
-		if (elapsedUs > kDataWorkerBudgetUs)
-			Memory::DMA_EXECUTE_SCATTER_OVER_BUDGET_RECENT_COUNT.fetch_add(1, std::memory_order_relaxed);
-		if (elapsedUs > kFiveMillisecondsUs)
-			Memory::DMA_EXECUTE_SCATTER_OVER_5MS_RECENT_COUNT.fetch_add(1, std::memory_order_relaxed);
-		if (elapsedUs > kFrameAt60HzUs)
-			Memory::DMA_EXECUTE_SCATTER_OVER_16MS_RECENT_COUNT.fetch_add(1, std::memory_order_relaxed);
+		std::lock_guard<std::mutex> lock(g_scatterLatencyMutex);
+		g_scatterLatencyWindow.Record(nowUs, elapsedUs, kDataWorkerBudgetUs);
 	}
 
 	uint64_t SteadyNowMs()
@@ -652,8 +624,10 @@ void Memory::CloseDma()
 	s_fixCr3PluginsInitialized = false;
 }
 
-DWORD Memory::GetPidFromName(const std::string& process_name)
+DWORD Memory::GetPidFromName(const std::string& process_name, bool exhaustive, bool* observationValid)
 {
+	if (observationValid)
+		*observationValid = false;
 	std::string base_name = process_name;
 	if (base_name.size() > 4)
 	{
@@ -678,17 +652,23 @@ DWORD Memory::GetPidFromName(const std::string& process_name)
 		target_a == "cs2.exe" ||
 		target_a == "cs2" ||
 		target_b == "cs2";
-	if (isCs2Target && directPid == 0)
+	if (isCs2Target && directPid == 0 && !exhaustive)
 		return 0;
 	if (directPid != 0 && !isCs2Target)
+	{
+		if (observationValid) *observationValid = true;
 		return directPid;
+	}
 	if (directPid != 0 && this->vHandle)
 	{
 		const bool hasLiveModules =
 			VMMDLL_ProcessGetModuleBaseU(this->vHandle, directPid, "client.dll") != 0 ||
 			VMMDLL_ProcessGetModuleBaseU(this->vHandle, directPid, "engine2.dll") != 0;
 		if (hasLiveModules)
+		{
+			if (observationValid) *observationValid = true;
 			return directPid;
+		}
 	}
 
 	PVMMDLL_PROCESS_INFORMATION process_info = NULL;
@@ -702,12 +682,14 @@ DWORD Memory::GetPidFromName(const std::string& process_name)
 	};
 
 	Candidate best = {};
+	bool catalogEnumerated = false;
 	if (this->vHandle &&
 		VMMDLL_ProcessGetInformationAll(
 			this->vHandle,
 			&process_info,
-			&total_processes))
+			&total_processes) && process_info)
 	{
+		catalogEnumerated = process_info != nullptr && total_processes > 0;
 		for (DWORD i = 0; i < total_processes; i++)
 		{
 			if (!dma::IsActiveProcessCandidate(process_info[i].dwPID, process_info[i].dwState))
@@ -727,7 +709,7 @@ DWORD Memory::GetPidFromName(const std::string& process_name)
 			         short_name.find(target_c) != std::string::npos || long_name.find(target_c) != std::string::npos)
 				score = 1;
 
-			if (score == 0 || process_info[i].dwPID == 0)
+			if (score == 0 || (isCs2Target && score < 3) || process_info[i].dwPID == 0)
 				continue;
 
 			const DWORD candidatePid = process_info[i].dwPID;
@@ -757,7 +739,12 @@ DWORD Memory::GetPidFromName(const std::string& process_name)
 
 	if (best.pid &&
 		(!isCs2Target || best.hasProcessModule || best.hasClientModule))
+	{
+		if (observationValid) *observationValid = true;
 		return best.pid;
+	}
+	if (observationValid)
+		*observationValid = catalogEnumerated && best.pid == 0 && directPid == 0;
 
 	// A DMA session observes the target machine's process catalog. Falling back
 	// to Toolhelp would inspect the operator PC and could attach the target VMM
@@ -799,7 +786,7 @@ size_t Memory::GetModuleBase(const std::string& moduleName)
 	return 0;
 }
 
-size_t Memory::GetModuleSize(const std::string& moduleName)
+size_t Memory::GetModuleSize(const std::string& moduleName) const
 {
 	PVMMDLL_MAP_MODULEENTRY moduleInfo = nullptr;
 	if (!VMMDLL_Map_GetModuleFromNameU(
@@ -818,6 +805,45 @@ size_t Memory::GetModuleSize(const std::string& moduleName)
 		moduleName.c_str(),
 		static_cast<unsigned long long>(imageSize));
 	return imageSize;
+}
+
+bool Memory::IsModuleReadable(const std::string& moduleName, uintptr_t base, bool* peHeaderVerified) const
+{
+	if (peHeaderVerified)
+		*peHeaderVerified = false;
+	if (!base || !vHandle || current_process.PID == 0)
+		return false;
+
+	uint16_t mz = 0;
+	if (Read(base, &mz, sizeof(mz)) && mz == 0x5A4D) {
+		if (peHeaderVerified)
+			*peHeaderVerified = true;
+		return true;
+	}
+
+	// Windows frequently trims unused PE header pages (page 0) of large DLLs
+	// such as client.dll while code and data pages remain resident in RAM.
+	const size_t imageSize = GetModuleSize(moduleName);
+	if (imageSize < 0x10000u)
+		return false;
+
+	constexpr size_t kProbeSteps = 16u;
+	const size_t usableSpan = imageSize - 0x2000u;
+	const size_t stride = (std::max)(
+		size_t{0x1000u},
+		(usableSpan / kProbeSteps) & ~size_t{0xFFFu});
+	int residentHits = 0;
+	for (size_t step = 0; step < kProbeSteps; ++step) {
+		const size_t offset = 0x1000u + step * stride;
+		if (offset + sizeof(uint32_t) > imageSize)
+			break;
+		uint32_t sample = 0;
+		if (Read(base + offset, &sample, sizeof(sample)) && sample != 0u) {
+			if (++residentHits >= 2)
+				return true;
+		}
+	}
+	return false;
 }
 
 std::atomic<uint64_t> cbSize = 0x80000;
@@ -894,7 +920,8 @@ bool Memory::FixCr3()
 	
 	const auto progressDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 	bool progressReady = false;
-	while (std::chrono::steady_clock::now() < progressDeadline)
+	while (std::chrono::steady_clock::now() < progressDeadline &&
+		   !CANCEL_CR3_FIX.load(std::memory_order_acquire))
 	{
 		if (canAccessProbeModules(current_process.PID))
 			return true;
@@ -906,7 +933,8 @@ bool Memory::FixCr3()
 			break;
 		}
 
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		for (int slice = 0; slice < 4 && !CANCEL_CR3_FIX.load(std::memory_order_acquire); ++slice)
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
 	}
 
 	if (!progressReady)
@@ -1073,12 +1101,13 @@ bool Memory::TryReadBackground(uintptr_t address, void* buffer, size_t size, boo
     return ok && completed == size;
 }
 
-VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle() const
+VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle(bool cached) const
 {
 	if (!vHandle || current_process.PID == 0)
 		return nullptr;
 
-	const VMMDLL_SCATTER_HANDLE ScatterHandle = VMMDLL_Scatter_Initialize(this->vHandle, current_process.PID, VMMDLL_FLAG_NOCACHE);
+	const DWORD flags = cached ? 0u : VMMDLL_FLAG_NOCACHE;
+	const VMMDLL_SCATTER_HANDLE ScatterHandle = VMMDLL_Scatter_Initialize(this->vHandle, current_process.PID, flags);
 	if (!ScatterHandle) {
 		LOG("[!] Failed to create scatter handle\n");
 		return nullptr;
@@ -1090,6 +1119,7 @@ VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle() const
 		return nullptr;
 	}
 	state->pid = current_process.PID;
+	state->flags = flags;
 	return ScatterHandle;
 }
 
@@ -1119,23 +1149,17 @@ void Memory::AddScatterReadRequest(
 		DMA_SCATTER_SETUP_FAILURES.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	if (!address || !buffer || !size || size > MAXDWORD) {
+	if (!state->coalescer.Add(address, buffer, size, bytesRead)) {
 		++state->prepareFailureCount;
 		return;
 	}
-	auto* request = state->reads.Add(static_cast<DWORD>(size), bytesRead);
-	if (!request || !VMMDLL_Scatter_PrepareEx(
-			handle, address, static_cast<DWORD>(size),
-			static_cast<PBYTE>(buffer), &request->completed)) {
-		++state->prepareFailureCount;
-		return;
-	}
-	request->prepared = true;
 	++state->pendingCount;
 }
 
-bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle)
+bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle, uint64_t* libraryElapsedUs)
 {
+	if (libraryElapsedUs)
+		*libraryElapsedUs = 0;
 	if (!handle)
 		return false;
 
@@ -1150,7 +1174,8 @@ bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle)
 		return false;
 	}
 	const uint32_t pending = state->pendingCount;
-	const uint32_t prepareFails = state->prepareFailureCount;
+	const DWORD clearFlags = state->flags;
+	uint32_t prepareFails = state->prepareFailureCount;
 
 	
 	
@@ -1158,7 +1183,7 @@ bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle)
 	if (pending == 0)
 	{
 		const bool cleared =
-			VMMDLL_Scatter_Clear(handle, pid, VMMDLL_FLAG_NOCACHE) != FALSE;
+			VMMDLL_Scatter_Clear(handle, pid, clearFlags) != FALSE;
 		if (cleared)
 			ResetScatterBatchState(handle, false);
 		else
@@ -1168,12 +1193,20 @@ bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle)
 	}
 
 	const auto startTime = std::chrono::steady_clock::now();
+	prepareFails += state->coalescer.PrepareRanges(
+		[&](uint64_t address, uint8_t* dst, DWORD size, DWORD* completed) noexcept {
+			return VMMDLL_Scatter_PrepareEx(handle, address, size, static_cast<PBYTE>(dst), completed) != FALSE;
+		});
     dma::ReadPriority::Foreground foreground(READ_PRIORITY);
 	// FALSE is a setup/handle failure, not the normal partial-page case.
 	// Do not sleep and replay the entire batch on the latency-critical lane.
+	const uint64_t libraryStartUs = libraryElapsedUs ? SteadyNowUs() : 0;
 	const bool executed = VMMDLL_Scatter_ExecuteRead(handle) != FALSE;
-	const dma::ReadBatchQuality quality = state->reads.Complete(executed);
-	const bool cleared = VMMDLL_Scatter_Clear(handle, pid, VMMDLL_FLAG_NOCACHE) != FALSE;
+	if (libraryElapsedUs)
+		*libraryElapsedUs = SteadyNowUs() - libraryStartUs;
+	const dma::CoalescedBatchStats batchStats = state->coalescer.Complete(executed);
+	const dma::ReadBatchQuality& quality = batchStats.quality;
+	const bool cleared = VMMDLL_Scatter_Clear(handle, pid, clearFlags) != FALSE;
 	if (cleared)
 		ResetScatterBatchState(handle, false);
 	else
@@ -1186,6 +1219,13 @@ bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle)
 
 	DMA_EXECUTE_SCATTER_TOTAL_US.fetch_add(elapsedUs, std::memory_order_relaxed);
 	DMA_EXECUTE_SCATTER_COUNT.fetch_add(1, std::memory_order_relaxed);
+
+	if (clearFlags == 0u)
+		DMA_SCATTER_CACHED_BATCHES.fetch_add(1, std::memory_order_relaxed);
+	if (batchStats.coalescedMerges > 0u)
+		DMA_SCATTER_COALESCED_MERGES.fetch_add(batchStats.coalescedMerges, std::memory_order_relaxed);
+	if (batchStats.physicalRanges > 0u)
+		DMA_SCATTER_PHYSICAL_RANGES.fetch_add(batchStats.physicalRanges, std::memory_order_relaxed);
 
 	UpdateAtomicPeak(DMA_EXECUTE_SCATTER_PEAK_US, elapsedUs);
 	UpdateRecentScatterPeak(elapsedUs);
@@ -1226,4 +1266,51 @@ void Memory::SetDirectReadWarningSuppressed(bool suppressed)
 bool Memory::IsDirectReadWarningSuppressed() const noexcept
 {
 	return DIRECT_WARN_SUPPRESSED.load(std::memory_order_relaxed);
+}
+
+Memory::ScatterLatencySummary Memory::GetScatterLatencySummary()
+{
+	const uint64_t nowUs = SteadyNowUs();
+	esp::telemetry::RollingLatencyWindow<5u, 16u>::Summary s{};
+	{
+		std::lock_guard<std::mutex> lock(g_scatterLatencyMutex);
+		s = g_scatterLatencyWindow.Summarize(nowUs);
+	}
+	ScatterLatencySummary out{};
+	out.windowAgeUs = (s.windowStartUs > 0 && nowUs >= s.windowStartUs) ? (nowUs - s.windowStartUs) : 0u;
+	out.samples = s.samples;
+	out.avgUs = s.avgUs;
+	out.p50Us = s.p50Us;
+	out.p95Us = s.p95Us;
+	out.p99Us = s.p99Us;
+	out.p999Us = s.p999Us;
+	out.peakUs = s.peakUs;
+	out.over1ms = s.over1ms;
+	out.overBudget = s.overBudget;
+	out.over5ms = s.over5ms;
+	out.over16ms = s.over16ms;
+	DMA_EXECUTE_SCATTER_RECENT_PEAK_US.store(s.peakUs, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_RECENT_WINDOW_START_US.store(s.windowStartUs, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_RECENT_COUNT.store(s.samples, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_1MS_RECENT_COUNT.store(s.over1ms, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_BUDGET_RECENT_COUNT.store(s.overBudget, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_5MS_RECENT_COUNT.store(s.over5ms, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_16MS_RECENT_COUNT.store(s.over16ms, std::memory_order_relaxed);
+	return out;
+}
+
+void Memory::ResetScatterLatencyWindow()
+{
+	const uint64_t nowUs = SteadyNowUs();
+	{
+		std::lock_guard<std::mutex> lock(g_scatterLatencyMutex);
+		g_scatterLatencyWindow.Reset(nowUs);
+	}
+	DMA_EXECUTE_SCATTER_RECENT_PEAK_US.store(0, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_RECENT_WINDOW_START_US.store(nowUs, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_RECENT_COUNT.store(0, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_1MS_RECENT_COUNT.store(0, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_BUDGET_RECENT_COUNT.store(0, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_5MS_RECENT_COUNT.store(0, std::memory_order_relaxed);
+	DMA_EXECUTE_SCATTER_OVER_16MS_RECENT_COUNT.store(0, std::memory_order_relaxed);
 }

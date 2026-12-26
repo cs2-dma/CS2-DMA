@@ -10,7 +10,7 @@ static std::filesystem::path FindLegacyRadarProfilesPath()
     };
 
     for (const auto& candidate : candidates) {
-        if (candidate.empty())
+        if (candidate.empty() || !candidate.is_absolute())
             continue;
         if (std::filesystem::exists(candidate, ec))
             return candidate;
@@ -85,20 +85,25 @@ static void MigrateLegacyRadarProfilesToUserStateIfNeeded()
         return;
 
     bool migratedAny = false;
+    bool migrationComplete = true;
     for (const char* section = sectionNames.data(); *section != '\0'; section += std::strlen(section) + 1) {
         app::user_state::RadarCalibrationRecord existing = {};
         if (app::user_state::LoadRadarCalibration(section, &existing))
             continue;
 
         app::user_state::RadarCalibrationRecord legacyRecord = {};
-        if (!LoadLegacyRadarCalibrationFromIniPath(legacyPath, section, &legacyRecord))
+        if (!LoadLegacyRadarCalibrationFromIniPath(legacyPath, section, &legacyRecord)) {
+            migrationComplete = false;
             continue;
+        }
 
         if (app::user_state::SaveRadarCalibration(section, legacyRecord))
             migratedAny = true;
+        else
+            migrationComplete = false;
     }
 
-    if (!migratedAny)
+    if (!migratedAny || !migrationComplete)
         return;
 
     std::error_code ec;

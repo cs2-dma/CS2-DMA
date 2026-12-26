@@ -93,8 +93,7 @@
         if (!forceRemote &&
             DownloadOutputInfoFile(remoteInfoDir, networkRetryBudget, &error))
         {
-            remoteTimestamp = ReadOutputDirectoryTimestamp(remoteInfoDir);
-            remoteBuildNumber = ReadOutputDirectoryBuildNumber(remoteInfoDir);
+            ReadOutputDirectoryMetadata(remoteInfoDir, remoteTimestamp, remoteBuildNumber);
         }
         error.clear();
 
@@ -145,8 +144,7 @@
                 return false;
 
             outSourceDescription = "a2x/cs2-dumper GitHub output";
-            outSelectedTimestamp = ReadOutputDirectoryTimestamp(remoteOutputDir);
-            outSelectedBuildNumber = ReadOutputDirectoryBuildNumber(remoteOutputDir);
+            ReadOutputDirectoryMetadata(remoteOutputDir, outSelectedTimestamp, outSelectedBuildNumber);
             outError.clear();
             return true;
         };

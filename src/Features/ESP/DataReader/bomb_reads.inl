@@ -3,6 +3,18 @@
 
     #include "bomb_parts/bomb_cache_reset.inl"
 
+    const bool plantedFromRecentEntity = esp::data::CanContinueKnownPlantedC4(
+        liveBombContext && !bombPlantedByRules && !bombDroppedByRules && !bombEpochJustWiped &&
+            !s_bombTerminalAwaitingRulesClear && s_bombRulesPlantFalseSinceUs != 0,
+        s_bombState.planted && s_bombState.ticking,
+        s_cachedPlantedHasExploded != 0 || s_cachedPlantedBombDefused != 0,
+        s_bombState.positionEntity, s_cachedPlantedMetaEntity,
+        s_cachedPlantedMetaUs, nowUs, s_cachedPlantedBlowTime, currentGameTime);
+    if (plantedFromRecentEntity) {
+        plantedC4Entity = s_cachedPlantedMetaEntity;
+        bombPlantedByRules = true;
+    }
+
     auto isValidBombBounds = [](const Vector3& mins, const Vector3& maxs) -> bool {
         if (!std::isfinite(mins.x) || !std::isfinite(mins.y) || !std::isfinite(mins.z) ||
             !std::isfinite(maxs.x) || !std::isfinite(maxs.y) || !std::isfinite(maxs.z))
@@ -101,47 +113,54 @@
     };
 
     auto looksLikePlantedC4Entity = [&](uintptr_t ent) -> bool {
-        if (!ent)
+        if (!ent || ofs.C_PlantedC4_m_bBombTicking <= 0 ||
+            ofs.C_PlantedC4_m_flC4Blow <= 0 ||
+            ofs.C_PlantedC4_m_flTimerLength <= 0)
             return false;
-        if (ofs.C_PlantedC4_m_bHasExploded > 0) {
-            uint8_t hasExploded = 0;
-            if (readValue(ent + ofs.C_PlantedC4_m_bHasExploded, &hasExploded, sizeof(hasExploded))) {
-                if (hasExploded != 0)
-                    return false;
+
+        auto begin = std::min({
+            ofs.C_PlantedC4_m_bBombTicking,
+            ofs.C_PlantedC4_m_flC4Blow,
+            ofs.C_PlantedC4_m_flTimerLength});
+        auto end = std::max({
+            ofs.C_PlantedC4_m_bBombTicking + 1,
+            ofs.C_PlantedC4_m_flC4Blow + static_cast<std::ptrdiff_t>(sizeof(float)),
+            ofs.C_PlantedC4_m_flTimerLength + static_cast<std::ptrdiff_t>(sizeof(float))});
+        for (const auto offset : {ofs.C_PlantedC4_m_bHasExploded,
+                ofs.C_PlantedC4_m_bBombDefused, ofs.C_PlantedC4_m_bC4Activated}) {
+            if (offset > 0) {
+                begin = std::min(begin, offset);
+                end = std::max(end, offset + 1);
             }
         }
-        if (ofs.C_PlantedC4_m_bBombDefused > 0) {
-            uint8_t bombDefusedValue = 0;
-            if (readValue(ent + ofs.C_PlantedC4_m_bBombDefused, &bombDefusedValue, sizeof(bombDefusedValue))) {
-                if (bombDefusedValue != 0)
-                    return false;
-            }
-        }
-        if (ofs.C_PlantedC4_m_bC4Activated > 0) {
-            uint8_t activated = 0;
-            if (readValue(ent + ofs.C_PlantedC4_m_bC4Activated, &activated, sizeof(activated))) {
-                if (activated != 0)
-                    return true;
-            }
-        }
-        if (ofs.C_PlantedC4_m_bBombTicking > 0) {
-            uint8_t ticking = 0;
-            if (readValue(ent + ofs.C_PlantedC4_m_bBombTicking, &ticking, sizeof(ticking))) {
-                if (ticking != 0)
-                    return true;
-            }
-        }
-        if (ofs.C_PlantedC4_m_flC4Blow > 0) {
-            float blowTime = 0.0f;
-            if (readValue(ent + ofs.C_PlantedC4_m_flC4Blow, &blowTime, sizeof(blowTime))) {
-                if (std::isfinite(blowTime) && blowTime > 0.0f)
-                    return true;
-            }
-        }
+        std::array<uint8_t, 256> metadata = {};
+        if (end <= begin || static_cast<size_t>(end - begin) > metadata.size() ||
+            !readValue(ent + static_cast<uintptr_t>(begin), metadata.data(),
+                static_cast<size_t>(end - begin)))
+            return false;
+
+        const auto flag = [&](std::ptrdiff_t offset) -> uint8_t {
+            return offset > 0 ? metadata[static_cast<size_t>(offset - begin)] : 0;
+        };
+        const uint8_t ticking = flag(ofs.C_PlantedC4_m_bBombTicking);
+        const uint8_t activated = flag(ofs.C_PlantedC4_m_bC4Activated);
+        if (flag(ofs.C_PlantedC4_m_bHasExploded) != 0 ||
+            flag(ofs.C_PlantedC4_m_bBombDefused) != 0 ||
+            ticking > 1 || activated > 1 || (ticking == 0 && activated == 0))
+            return false;
+
+        float blowTime = 0.0f;
+        float timerLength = 0.0f;
+        std::memcpy(&blowTime, metadata.data() + ofs.C_PlantedC4_m_flC4Blow - begin, sizeof(blowTime));
+        std::memcpy(&timerLength, metadata.data() + ofs.C_PlantedC4_m_flTimerLength - begin, sizeof(timerLength));
+        if (!std::isfinite(blowTime) || !std::isfinite(timerLength) ||
+            timerLength < 5.0f || timerLength > 90.0f ||
+            !std::isfinite(currentGameTime) || blowTime <= currentGameTime ||
+            blowTime > currentGameTime + timerLength + 1.0f)
+            return false;
+
         uintptr_t sceneNode = 0;
-        if (tryResolveSceneNode(ent, &sceneNode))
-            return true;
-        return false;
+        return tryResolveSceneNode(ent, &sceneNode);
     };
 
     auto resolvePlantedC4Entity = [&](uintptr_t candidate) -> uintptr_t {
@@ -200,31 +219,55 @@
             return ent;
         };
 
-        auto scanUtlVectorBatched = [&](uintptr_t vectorBase) -> uintptr_t {
-            vectorBase = sanitizePointer(vectorBase);
-            if (!vectorBase)
-                return 0;
-            uintptr_t memory = 0;
-            int32_t size = 0;
-            if (!readValue(vectorBase, &memory, sizeof(memory)) ||
-                !readValue(vectorBase + 0x10u, &size, sizeof(size)))
-                return 0;
-            memory = sanitizePointer(memory);
-            if (!memory || size <= 0 || size > 32)
+        auto scanUtlVectorBatched = [&](uintptr_t vectorMemoryFieldAddr) -> uintptr_t {
+            vectorMemoryFieldAddr = sanitizePointer(vectorMemoryFieldAddr);
+            if (!vectorMemoryFieldAddr || vectorMemoryFieldAddr < 8u)
                 return 0;
 
-            uintptr_t candidateEnts[32] = {};
-            const int readCount = std::min<int>(size, 32);
+            struct Source2UtlVectorHeader {
+                int32_t size = 0;
+                int32_t pad = 0;
+                uintptr_t memory = 0;
+                int32_t allocationCount = 0;
+                int32_t growSize = 0;
+            };
+            static_assert(offsetof(Source2UtlVectorHeader, size) == 0);
+            static_assert(offsetof(Source2UtlVectorHeader, memory) == 8);
+            static_assert(offsetof(Source2UtlVectorHeader, allocationCount) == 16);
+            static_assert(sizeof(Source2UtlVectorHeader) == 24);
+
+            Source2UtlVectorHeader vecHeader = {};
+            const uintptr_t vectorStartAddr =
+                static_cast<uintptr_t>(
+                    static_cast<std::ptrdiff_t>(vectorMemoryFieldAddr) +
+                    esp::data::kWeaponC4UtlVectorSizeOffset);
+            const bool useBaseHeader = !bombDroppedRulesRoseThisTick && weaponC4RootFresh &&
+                weaponC4VecSizeValid && rootCandidate && rootCandidate == weaponC4RootFromBase;
+            uintptr_t memory = rootCandidate;
+            int32_t count = weaponC4VecSize;
+            if (!useBaseHeader) {
+                if (!readValue(vectorStartAddr, &vecHeader, sizeof(vecHeader)))
+                    return 0;
+                memory = sanitizePointer(vecHeader.memory);
+                count = vecHeader.size;
+                if (!memory ||
+                    !esp::data::IsValidWeaponC4UtlVectorHeader(count, vecHeader.allocationCount))
+                    return 0;
+            }
+
+            uintptr_t candidateEnts[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            const int readCount =
+                std::min<int>(count, esp::data::kMaxWeaponC4UtlVectorSize);
             if (!readValue(memory, candidateEnts, static_cast<size_t>(readCount) * sizeof(uintptr_t)))
                 return 0;
 
-            uint16_t candidateItemDefs[32] = {};
-            uint32_t candidateOwners[32] = {};
-            uint32_t candidateDropTicks[32] = {};
-            DWORD candidateItemDefBytesRead[32] = {};
-            DWORD candidateOwnerBytesRead[32] = {};
-            DWORD candidateDropTickBytesRead[32] = {};
-            bool candidateValid[32] = {};
+            uint16_t candidateItemDefs[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            uint32_t candidateOwners[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            uint32_t candidateDropTicks[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            DWORD candidateItemDefBytesRead[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            DWORD candidateOwnerBytesRead[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            DWORD candidateDropTickBytesRead[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            bool candidateValid[esp::data::kMaxWeaponC4UtlVectorSize] = {};
 
             bool queuedCandidateReads = false;
             for (int i = 0; i < readCount; ++i) {
@@ -271,10 +314,12 @@
                     queuedCandidateReads = true;
                 }
             }
-            if (!queuedCandidateReads || !executeOptionalScatterRead())
+            if (!queuedCandidateReads)
                 return 0;
+            executeOptionalScatterRead();
 
-            bool candidateEligible[32] = {};
+            bool candidateEligible[esp::data::kMaxWeaponC4UtlVectorSize] = {};
+            bool candidateUnowned[esp::data::kMaxWeaponC4UtlVectorSize] = {};
             for (int i = 0; i < readCount; ++i) {
                 if (!candidateValid[i])
                     continue;
@@ -298,26 +343,27 @@
                 if (candidateItemDefs[i] != kWeaponC4Id)
                     continue;
                 const uint32_t owner = candidateOwners[i];
-                const bool unowned = (owner == 0u || owner == 0xFFFFFFFFu);
-                if (requireNoOwner &&
-                    (!ownerComplete ||
-                     ofs.C_BaseEntity_m_hOwnerEntity <= 0 ||
-                     !unowned))
+                const bool unowned =
+                    ownerComplete &&
+                    ofs.C_BaseEntity_m_hOwnerEntity > 0 &&
+                    (owner == 0u || owner == 0xFFFFFFFFu);
+                if (requireNoOwner && !unowned)
                     continue;
                 candidateEligible[i] = true;
+                candidateUnowned[i] = unowned;
             }
 
             const int selectedIndex =
                 esp::data::SelectNewestC4DropCandidateIndex(
                     candidateDropTicks,
                     candidateEligible,
-                    readCount);
+                    readCount,
+                    candidateUnowned);
             if (selectedIndex < 0)
                 return 0;
 
             const uint32_t selectedOwner = candidateOwners[selectedIndex];
-            const bool selectedUnowned =
-                selectedOwner == 0u || selectedOwner == 0xFFFFFFFFu;
+            const bool selectedUnowned = candidateUnowned[selectedIndex];
             if (bombDroppedRulesRoseThisTick &&
                 narrowDebug.Enabled(esp::diagnostics::kNarrowDebugC4)) {
                 DmaLogPrintf(
@@ -334,12 +380,10 @@
             return candidateEnts[selectedIndex];
         };
 
-        if (ofs.dwWeaponC4 > 0) {
+        if (ofs.dwWeaponC4 >= 8) {
             if (uintptr_t e = scanUtlVectorBatched(g::clientBase + static_cast<uintptr_t>(ofs.dwWeaponC4)))
                 return e;
         }
-        if (uintptr_t e = scanUtlVectorBatched(rootCandidate))
-            return e;
 
         if (uintptr_t e = tryEntity(rootCandidate))
             return e;
@@ -357,7 +401,11 @@
         rootCandidate = sanitizePointer(rootCandidate);
 
         if (preferredCarriedC4Entity &&
-            hasC4ItemDefinition(preferredCarriedC4Entity)) {
+            ((preferredCarriedC4Entity == s_freshInventoryC4Entity &&
+              s_freshInventoryC4CarrierUs != 0 &&
+              nowUs >= s_freshInventoryC4CarrierUs &&
+              (nowUs - s_freshInventoryC4CarrierUs) <= esp::data::kFreshInventoryC4CarrierUs) ||
+             hasC4ItemDefinition(preferredCarriedC4Entity))) {
             weaponC4ResolutionMode = 7;
             return preferredCarriedC4Entity;
         }
@@ -375,10 +423,6 @@
             // owner briefly, while old entries are already unowned. Recency
             // must win before owner state or the old round is selected.
             if (uintptr_t listed = pickC4FromWeaponList(rootCandidate, false)) {
-                weaponC4ResolutionMode = 6;
-                return listed;
-            }
-            if (uintptr_t listed = pickC4FromWeaponList(rootCandidate, true)) {
                 weaponC4ResolutionMode = 6;
                 return listed;
             }
@@ -447,6 +491,7 @@
     int exactInventoryC4CarrierSlot = -1;
     uintptr_t exactInventoryC4Entity = 0;
     int activeC4CarrierCount = 0;
+    bool activeC4CarryBySlot[64] = {};
     for (int resolvedIdx = 0; resolvedIdx < playerResolvedSlotCount; ++resolvedIdx) {
         const int i = playerResolvedSlots[resolvedIdx];
         if (!pawns[i] ||
@@ -456,6 +501,11 @@
             continue;
         }
         const uint16_t liveWeaponId = (weaponIds[i] < 20000u) ? weaponIds[i] : 0u;
+        activeC4CarryBySlot[i] = liveWeaponId == kWeaponC4Id &&
+            s_activeC4Samples[i].weapon == activeWeapons[i] &&
+            s_activeC4Samples[i].IsCurrent(pawns[i], pawnHandles[i], nowUs) &&
+            esp::data::IsBombInventorySamplePastDropEdge(
+                bombDroppedByRules, s_bombDroppedRulesRiseUs, s_activeC4Samples[i].readUs);
         bool explicitInventoryC4 = false;
         uintptr_t explicitInventoryC4Entity = 0;
         const int inventorySlotCount = getInventorySlotCount(i);
@@ -472,8 +522,8 @@
             liveWeaponId != kWeaponC4Id) {
             continue;
         }
-        bombCarrierBySlot[i] = true;
-        inventoryC4CarrierEvidence = true;
+        bombCarrierBySlot[i] = activeC4CarryBySlot[i];
+        inventoryC4CarrierEvidence |= activeC4CarryBySlot[i];
         if (explicitInventoryC4) {
             if (inventoryC4CarrierSlot < 0) {
                 inventoryC4CarrierSlot = i;
@@ -520,11 +570,14 @@
             s_freshInventoryC4CarrierSlot = exactInventoryC4CarrierSlot;
             s_freshInventoryC4Entity = exactInventoryC4Entity;
             s_freshInventoryC4CarrierUs = nowUs;
+            s_inventoryC4Sample = {pawns[exactInventoryC4CarrierSlot],
+                pawnHandles[exactInventoryC4CarrierSlot], exactInventoryC4Entity, nowUs};
         } else if (fullInventoryC4CoverageComplete ||
                    exactInventoryC4CarrierCount > 1) {
             s_freshInventoryC4CarrierSlot = -1;
             s_freshInventoryC4Entity = 0;
             s_freshInventoryC4CarrierUs = 0;
+            s_inventoryC4Sample = {};
         }
     }
     const bool freshInventoryCarrierStillAlive =
@@ -536,6 +589,10 @@
         teams[s_freshInventoryC4CarrierSlot] == 2;
     const bool freshInventoryC4CarrierEvidence =
         freshInventoryCarrierStillAlive &&
+        s_inventoryC4Sample.IsCurrent(pawns[s_freshInventoryC4CarrierSlot],
+            pawnHandles[s_freshInventoryC4CarrierSlot], nowUs) &&
+        esp::data::IsBombInventorySamplePastDropEdge(
+            bombDroppedByRules, s_bombDroppedRulesRiseUs, s_freshInventoryC4CarrierUs) &&
         isLikelyGamePointer(s_freshInventoryC4Entity) &&
         esp::data::IsFreshInventoryC4CarrierEvidence(
             s_freshInventoryC4CarrierSlot,
@@ -544,8 +601,10 @@
     strictInventoryC4CarrierEvidence = freshInventoryC4CarrierEvidence;
     if (freshInventoryC4CarrierEvidence) {
         inventoryC4CarrierSlot = s_freshInventoryC4CarrierSlot;
+        bombCarrierBySlot[inventoryC4CarrierSlot] = true;
+        inventoryC4CarrierEvidence = true;
     }
-    if (activeC4EntityCandidate) {
+    if (activeC4EntityCandidate && !bombDroppedByRules) {
         preferredCarriedC4Entity = activeC4EntityCandidate;
     } else if (freshInventoryC4CarrierEvidence &&
                s_freshInventoryC4Entity) {

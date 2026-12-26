@@ -24,6 +24,8 @@
 #include "Features/ESP/Recovery/process_identity_policy.h"
 #include "Features/Target/target.h"
 #include "Features/WebRadar/webradar.h"
+#include "Features/WebRadar/diagnostics_endpoint.h"
+#include "Features/WebRadar/UI/webradar_sections.h"
 #include "Game/Offsets/runtime_offsets.h"
 #include "Game/Offsets/runtime_offsets_parse_utils.h"
 
@@ -42,6 +44,48 @@
 
 namespace
 {
+    std::atomic<bool> s_shutdownCompleted{ false };
+    std::mutex s_shutdownWaitMutex;
+    std::condition_variable s_shutdownCv;
+
+    BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) noexcept
+    {
+        switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g::running.store(false, std::memory_order_release);
+            if (ctrlType == CTRL_CLOSE_EVENT ||
+                ctrlType == CTRL_LOGOFF_EVENT ||
+                ctrlType == CTRL_SHUTDOWN_EVENT) {
+                std::unique_lock<std::mutex> lock(s_shutdownWaitMutex);
+                s_shutdownCv.wait_for(
+                    lock,
+                    std::chrono::milliseconds(1500),
+                    [] { return s_shutdownCompleted.load(std::memory_order_acquire); });
+            }
+            return TRUE;
+        default:
+            return FALSE;
+        }
+    }
+
+    struct ConsoleCtrlHandlerGuard
+    {
+        bool installed = false;
+        ConsoleCtrlHandlerGuard() noexcept
+        {
+            installed = SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE) != FALSE;
+        }
+        ~ConsoleCtrlHandlerGuard() noexcept
+        {
+            if (installed)
+                SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
+        }
+    };
+
     struct TimerResolutionGuard
     {
         bool active = false;
@@ -604,19 +648,15 @@ int RunApplication(int argc, char* argv[])
                 if (processAttached && now >= schedule.nextModuleResolve) {
                     g::clientBase = mem.GetModuleBase("client.dll");
                     g::engine2Base = mem.GetModuleBase("engine2.dll");
-                    uint16_t clientMz = 0;
-                    uint16_t engine2Mz = 0;
+                    bool clientPeOk = false;
+                    bool engine2PeOk = false;
                     bool modulesReady =
                         selectedPidObservedStable &&
                         g::clientBase &&
                         g::engine2Base &&
-                        mem.Read(g::clientBase, &clientMz, sizeof(clientMz)) &&
-                        clientMz == 0x5A4D &&
-                        mem.Read(
-                            g::engine2Base,
-                            &engine2Mz,
-                            sizeof(engine2Mz)) &&
-                        engine2Mz == 0x5A4D;
+                        mem.IsModuleReadable("client.dll", g::clientBase, &clientPeOk) &&
+                        mem.IsModuleReadable("engine2.dll", g::engine2Base, &engine2PeOk) &&
+                        (clientPeOk || engine2PeOk);
                     now = Clock::now();
                     if (modulesReady && now >= schedule.nextProcessPoll) {
                         const bool catalogRefreshed = mem.vHandle &&
@@ -726,6 +766,7 @@ int RunApplication(int argc, char* argv[])
         }
     };
     bootstrap::OffsetRecoveryPlan offsetRecovery;
+    int pagedHeaderRetries = 0;
     bool resolveCancelled = false;
     auto nextResolveCancelPoll = std::chrono::steady_clock::time_point{};
     const auto resolutionCancelled = [&] {
@@ -784,6 +825,14 @@ int RunApplication(int argc, char* argv[])
                         runtimeResolveReport.startupPending = true;
                         runtimeResolveReport.validationPassed = false;
                         runtimeResolveReport.detail = offsetSanityMessage;
+                    } else if (runtimeResolveReport.moduleFingerprint == 0 &&
+                               ++pagedHeaderRetries >= 2 &&
+                               loadOk &&
+                               runtime_offsets::SanityCheckOffsets(&offsetSanityMessage, &control)) {
+                        // PE headers (e.g., client.dll+0x0) were paged out by Windows while
+                        // loaded offsets.json already passes live sanity validation on RAM.
+                        runtimeResolveReport.startupPending = false;
+                        return bootstrap::OffsetAttempt::Failed;
                     }
                     return runtimeResolveReport.startupPending
                         ? bootstrap::OffsetAttempt::Retry : bootstrap::OffsetAttempt::Failed;
@@ -830,14 +879,23 @@ int RunApplication(int argc, char* argv[])
         runtimeResolveReport.resolvedSchemas,
         runtimeResolveReport.expectedSchemas);
     const bool runtimeOffsetsComplete =
-        runtimeResolveReport.expectedOffsets > 0 &&
-        runtimeResolveReport.resolvedOffsets == runtimeResolveReport.expectedOffsets &&
+        runtimeResolveReport.expectedRequiredOffsets > 0 &&
+        runtimeResolveReport.resolvedRequiredOffsets == runtimeResolveReport.expectedRequiredOffsets &&
         runtimeResolveReport.expectedSchemas > 0 &&
         runtimeResolveReport.resolvedSchemas == runtimeResolveReport.expectedSchemas;
-    if (runtimeOffsetsComplete)
+    if (runtimeOffsetsComplete &&
+        runtimeResolveReport.resolvedOffsets == runtimeResolveReport.expectedOffsets)
         console.PrintInfoOk(runtimeOffsetsSummary);
+    else if (runtimeOffsetsComplete)
+        console.PrintInfoQuestion(runtimeOffsetsSummary);
     else
         console.PrintInfoFail(runtimeOffsetsSummary);
+
+    if (runtimeResolved && !runtimeResolveReport.missingOptionalGlobals.empty()) {
+        console.PrintInfoLine(app::localization::Format(
+            "Optional runtime globals not resolved: {}",
+            runtimeResolveReport.missingOptionalGlobals));
+    }
 
     const std::string runtimeVerificationSummary = app::localization::Format(
         "Runtime verification: checks {}/{}",
@@ -929,20 +987,27 @@ int RunApplication(int argc, char* argv[])
         return 1;
     }
 
+    ConsoleCtrlHandlerGuard consoleCtrlGuard;
+
     struct ShutdownGuard {
         ~ShutdownGuard()
         {
             target::Shutdown();
+            webradar::diagnostics::SetTargetStatusProvider({});
             esp::StopDataWorker();
+            ui::tabs::webradar_sections::ShutdownRemoteTasks();
             webradar::Shutdown();
             app::input::Shutdown();
             config::FlushAsyncSaves();
             overlay::Destroy();
+            s_shutdownCompleted.store(true, std::memory_order_release);
+            s_shutdownCv.notify_all();
         }
     } shutdownGuard;
 
     esp::StartDataWorker();
     target::Start();
+    webradar::diagnostics::SetTargetStatusProvider(target::GetRuntimeStatus);
     WaitForInitialEspSnapshot();
     webradar::Initialize();
     console.PrintInfoOk("The system is initialized and ready to work");
@@ -952,17 +1017,9 @@ int RunApplication(int argc, char* argv[])
     try {
         overlay::Run();
     }
-    catch (const std::exception& ex) {
-        console.PrintErrorLine(app::localization::Format(
-            "Fatal runtime error: {}",
-            ex.what()));
-        bootstrap::WriteCrashLog("FATAL_MAIN_EXCEPTION", ex.what(), nullptr);
-        exitCode = 1;
-        WaitForExitAcknowledge(console);
-    }
     catch (...) {
         console.PrintErrorLine("Fatal runtime error");
-        bootstrap::WriteCrashLog("FATAL_MAIN_EXCEPTION", "Unknown non-standard exception", nullptr);
+        bootstrap::WriteCrashLog(bootstrap::CrashKind::Main);
         exitCode = 1;
         WaitForExitAcknowledge(console);
     }
@@ -974,25 +1031,8 @@ int main(int argc, char* argv[]) noexcept
 {
     try {
         return RunApplication(argc, argv);
-    } catch (const std::exception& ex) {
-        try {
-            bootstrap::WriteCrashLog("FATAL_STARTUP_EXCEPTION", ex.what(), nullptr);
-        } catch (...) {
-            app::diagnostics::WriteFallbackError(
-                "Unable to write startup crash log");
-        }
-        app::diagnostics::WriteFallbackError("Fatal startup error", ex.what());
-        return 1;
     } catch (...) {
-        try {
-            bootstrap::WriteCrashLog(
-                "FATAL_STARTUP_EXCEPTION",
-                "Unknown non-standard exception",
-                nullptr);
-        } catch (...) {
-            app::diagnostics::WriteFallbackError(
-                "Unable to write startup crash log");
-        }
+        bootstrap::WriteCrashLog(bootstrap::CrashKind::Startup);
         app::diagnostics::WriteFallbackError("Fatal startup error");
         return 1;
     }

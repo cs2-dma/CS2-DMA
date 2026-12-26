@@ -34,7 +34,6 @@ namespace
     using app::input::DeviceStatus;
     using app::input::KmBoxNetConfig;
 
-    constexpr DWORD kMakcuFastBaud = 4'000'000u;
     constexpr DWORD kSerialDefaultBaud = 115'200u;
     constexpr auto kHandshakeTimeout = std::chrono::milliseconds(500);
     constexpr auto kNetworkTimeout = std::chrono::milliseconds(250);
@@ -43,10 +42,6 @@ namespace
     constexpr auto kLeftButtonWatchdog = std::chrono::milliseconds(100);
     constexpr uint32_t kMinimumLeftClickHoldMs = 8u;
     constexpr uint32_t kMaximumLeftClickHoldMs = 80u;
-    constexpr std::array<uint8_t, 9> kMakcuBaudFrame = {
-        0xDEu, 0xADu, 0x05u, 0x00u, 0xA5u,
-        0x00u, 0x09u, 0x3Du, 0x00u
-    };
 
     constexpr uint32_t kKmBoxNetConnect = 0xAF3C2828u;
     constexpr uint32_t kKmBoxNetMouseMove = 0xAEDE7345u;
@@ -65,6 +60,7 @@ namespace
         DeviceError error = DeviceError::None;
         DWORD systemError = 0;
         std::string endpoint;
+        uint32_t baudRate = 0;
     };
 
     struct DeviceInfoSet
@@ -289,11 +285,20 @@ namespace
     class SerialPort
     {
     public:
+        static DWORD ConfiguredBaud(std::wstring_view port)
+        {
+            const app::platform::UniqueWinHandle handle(OpenHandle(port, GENERIC_READ));
+            DCB dcb = {};
+            dcb.DCBlength = sizeof(dcb);
+            return handle && GetCommState(handle.Get(), &dcb) ? dcb.BaudRate : 0;
+        }
+
         bool Open(
             std::wstring_view port,
             DWORD baudRate,
             DeviceError* error,
-            DWORD* systemError)
+            DWORD* systemError,
+            bool verifyBaud = false)
         {
             Disconnect();
             lastError_ = 0;
@@ -302,15 +307,7 @@ namespace
             if (systemError)
                 *systemError = 0;
 
-            const std::wstring devicePath = L"\\\\.\\" + std::wstring(port);
-            HANDLE rawHandle = CreateFileW(
-                devicePath.c_str(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
+            HANDLE rawHandle = OpenHandle(port, GENERIC_READ | GENERIC_WRITE);
             if (rawHandle == INVALID_HANDLE_VALUE) {
                 lastError_ = GetLastError();
                 if (error)
@@ -321,7 +318,7 @@ namespace
             }
             handle_.Reset(rawHandle);
 
-            SetupComm(handle_.Get(), 4096, 4096);
+            SetupComm(handle_.Get(), 65536, 4096);
             DCB dcb = {};
             dcb.DCBlength = sizeof(dcb);
             if (!GetCommState(handle_.Get(), &dcb)) {
@@ -346,11 +343,19 @@ namespace
             dcb.fAbortOnError = FALSE;
             if (!SetCommState(handle_.Get(), &dcb))
                 return ConfigureFailure(error, systemError);
+            if (verifyBaud) {
+                DCB actual = {};
+                actual.DCBlength = sizeof(actual);
+                if (!GetCommState(handle_.Get(), &actual))
+                    return ConfigureFailure(error, systemError);
+                if (actual.BaudRate != baudRate)
+                    return ConfigureFailure(error, systemError, ERROR_NOT_SUPPORTED);
+            }
 
             COMMTIMEOUTS timeouts = {};
-            timeouts.ReadIntervalTimeout = 20;
+            timeouts.ReadIntervalTimeout = MAXDWORD;
             timeouts.ReadTotalTimeoutMultiplier = 0;
-            timeouts.ReadTotalTimeoutConstant = 25;
+            timeouts.ReadTotalTimeoutConstant = 0;
             timeouts.WriteTotalTimeoutMultiplier = 0;
             timeouts.WriteTotalTimeoutConstant = 250;
             if (!SetCommTimeouts(handle_.Get(), &timeouts))
@@ -359,12 +364,14 @@ namespace
             PurgeComm(
                 handle_.Get(),
                 PURGE_RXABORT | PURGE_RXCLEAR | PURGE_TXABORT | PURGE_TXCLEAR);
+            baudRate_ = baudRate;
             return true;
         }
 
         void Disconnect()
         {
             handle_.Reset();
+            baudRate_ = 0;
         }
 
         bool IsConnected() const
@@ -388,43 +395,20 @@ namespace
             return true;
         }
 
-        bool WriteBytes(const void* bytes, size_t byteCount, bool drain = false)
+        bool WriteBytes(const void* bytes, size_t byteCount)
         {
-            if (!handle_ || !bytes || byteCount == 0)
+            if (!handle_ || !bytes || byteCount == 0 || byteCount > MAXDWORD) {
+                lastError_ = !handle_ ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER;
                 return false;
-            const auto* source = static_cast<const uint8_t*>(bytes);
-            size_t writtenTotal = 0;
-            while (writtenTotal < byteCount) {
-                DWORD written = 0;
-                const DWORD request = static_cast<DWORD>((std::min)(
-                    byteCount - writtenTotal,
-                    static_cast<size_t>(MAXDWORD)));
-                if (!WriteFile(
-                        handle_.Get(),
-                        source + writtenTotal,
-                        request,
-                        &written,
-                        nullptr) ||
-                    written == 0) {
-                    lastError_ = GetLastError();
-                    return false;
-                }
-                writtenTotal += written;
             }
-            if (drain && !FlushFileBuffers(handle_.Get())) {
+            const auto requested = static_cast<DWORD>(byteCount);
+            DWORD written = 0;
+            if (!WriteFile(handle_.Get(), bytes, requested, &written, nullptr)) {
                 lastError_ = GetLastError();
                 return false;
             }
-            return true;
-        }
-
-        bool DrainOutput()
-        {
-            if (!handle_ || !FlushFileBuffers(handle_.Get())) {
-                lastError_ = GetLastError();
-                return false;
-            }
-            return true;
+            lastError_ = written == requested ? ERROR_SUCCESS : ERROR_TIMEOUT;
+            return written == requested;
         }
 
         bool ReadAvailable(std::vector<uint8_t>& output)
@@ -440,7 +424,7 @@ namespace
             }
 
             std::array<uint8_t, 512> buffer = {};
-            DWORD remaining = status.cbInQue;
+            DWORD remaining = (std::min)(status.cbInQue, DWORD{65536});
             while (remaining != 0) {
                 const DWORD request = (std::min)(
                     remaining,
@@ -469,14 +453,27 @@ namespace
         bool ExecuteCommand(
             std::string_view command,
             std::chrono::milliseconds timeout,
-            std::string* response)
+            std::string* response,
+            app::input::SerialReplyKind replyKind = app::input::SerialReplyKind::Prompt)
         {
-            if (!handle_)
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            if (response)
+                response->clear();
+            if (!handle_) {
+                lastError_ = ERROR_INVALID_HANDLE;
                 return false;
-            PurgeComm(handle_.Get(), PURGE_RXABORT | PURGE_RXCLEAR);
-            if (!WriteBytes(command.data(), command.size(), true))
+            }
+            if (!PurgeComm(handle_.Get(), PURGE_RXABORT | PURGE_RXCLEAR)) {
+                lastError_ = GetLastError();
                 return false;
-            return ReadUntilPrompt(timeout, response);
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                lastError_ = ERROR_TIMEOUT;
+                return false;
+            }
+            if (!WriteBytes(command.data(), command.size()))
+                return false;
+            return ReadReply(deadline, response, replyKind);
         }
 
         DWORD LastError() const
@@ -484,10 +481,19 @@ namespace
             return lastError_;
         }
 
+        DWORD BaudRate() const { return baudRate_; }
+
     private:
-        bool ConfigureFailure(DeviceError* error, DWORD* systemError)
+        static HANDLE OpenHandle(std::wstring_view port, DWORD access)
         {
-            lastError_ = GetLastError();
+            const std::wstring path = L"\\\\.\\" + std::wstring(port);
+            return CreateFileW(path.c_str(), access, 0, nullptr, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+
+        bool ConfigureFailure(DeviceError* error, DWORD* systemError, DWORD cause = GetLastError())
+        {
+            lastError_ = cause;
             if (error)
                 *error = DeviceError::ConfigureFailed;
             if (systemError)
@@ -496,13 +502,12 @@ namespace
             return false;
         }
 
-        bool ReadUntilPrompt(
-            std::chrono::milliseconds timeout,
-            std::string* response)
+        bool ReadReply(
+            std::chrono::steady_clock::time_point deadline,
+            std::string* response,
+            app::input::SerialReplyKind replyKind)
         {
-            std::string received;
-            received.reserve(256);
-            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            app::input::SerialReplyAccumulator received(replyKind);
             std::array<char, 256> buffer = {};
             while (std::chrono::steady_clock::now() < deadline) {
                 DWORD read = 0;
@@ -516,23 +521,26 @@ namespace
                     return false;
                 }
                 if (read > 0) {
-                    received.append(buffer.data(), read);
-                    if (received.find(">>>") != std::string::npos) {
+                    received.Append(std::string_view(buffer.data(), read));
+                    if (received.Complete()) {
                         if (response)
-                            *response = std::move(received);
-                        return true;
+                            *response = received.Response();
+                        lastError_ = received.HasError() ? ERROR_INVALID_DATA : ERROR_SUCCESS;
+                        return !received.HasError();
                     }
                 } else {
                     Sleep(1);
                 }
             }
             if (response)
-                *response = std::move(received);
+                *response = received.Response();
+            lastError_ = received.HasError() ? ERROR_INVALID_DATA : ERROR_TIMEOUT;
             return false;
         }
 
         app::platform::UniqueWinHandle handle_;
         DWORD lastError_ = 0;
+        DWORD baudRate_ = 0;
     };
 
     struct NetworkInputState
@@ -566,7 +574,7 @@ namespace
     {
     public:
         virtual ~InputBackend() = default;
-        virtual ConnectionResult Connect(const KmBoxNetConfig& config) = 0;
+        virtual ConnectionResult Connect(const KmBoxNetConfig& config, uint32_t makcuBaudRate) = 0;
         virtual void Disconnect() = 0;
         virtual bool IsAlive() = 0;
         virtual bool Move(int x, int y) = 0;
@@ -616,71 +624,57 @@ namespace
     class MakcuBackend final : public InputBackend
     {
     public:
-        ConnectionResult Connect(const KmBoxNetConfig&) override
+        ConnectionResult Connect(const KmBoxNetConfig&, uint32_t requestedBaud) override
         {
             Disconnect();
+            if (requestedBaud != 0 && !app::input::IsMakcuBaudRate(requestedBaud)) {
+                return {false, DeviceError::InvalidConfiguration, ERROR_INVALID_PARAMETER, {}, requestedBaud};
+            }
             const std::vector<std::wstring> ports =
                 EnumerateSerialPorts(DeviceKind::Makcu);
             if (ports.empty())
                 return { false, DeviceError::NotFound, 0, {} };
 
-            ConnectionResult result = {
+            ConnectionResult best = {
                 false,
-                DeviceError::HandshakeFailed,
+                DeviceError::NotFound,
                 0,
                 NarrowPortName(ports.front())
             };
+            int bestStage = 0;
+            using app::input::MakcuBaudProbe;
             for (const std::wstring& port : ports) {
-                result.endpoint = NarrowPortName(port);
-                DeviceError openError = DeviceError::None;
-                DWORD systemError = 0;
-                if (serial_.Open(port, kMakcuFastBaud, &openError, &systemError)) {
-                    if (Probe() && EnableButtonMonitoring())
-                        return { true, DeviceError::None, 0, result.endpoint };
-                } else {
-                    result.error = openError;
-                    result.systemError = systemError;
+                const auto endpoint = NarrowPortName(port);
+                const auto record = [&](int stage, DeviceError error, DWORD errorCode, uint32_t rate) {
+                    if (stage >= bestStage) {
+                        bestStage = stage;
+                        best = {false, error, errorCode, endpoint, rate};
+                    }
+                };
+                const DWORD configuredBaud = requestedBaud == 0 ? SerialPort::ConfiguredBaud(port) : 0;
+                const auto baud = app::input::DiscoverMakcuBaud(requestedBaud, configuredBaud,
+                    [&](uint32_t rate) {
+                        Disconnect();
+                        DeviceError error = DeviceError::None;
+                        DWORD systemError = 0;
+                        if (!serial_.Open(port, rate, &error, &systemError, true)) {
+                            const bool unavailable = error == DeviceError::PortUnavailable;
+                            record(unavailable ? 1 : 2, error, systemError, rate);
+                            return unavailable ? MakcuBaudProbe::Unavailable : MakcuBaudProbe::ConfigureFailed;
+                        }
+                        if (Probe())
+                            return MakcuBaudProbe::Identified;
+                        record(3, DeviceError::HandshakeFailed, serial_.LastError(), rate);
+                        return MakcuBaudProbe::NoIdentity;
+                    });
+                if (baud != 0) {
+                    if (EnableButtonMonitoring())
+                        return { true, DeviceError::None, 0, endpoint, baud };
+                    record(4, DeviceError::IoFailure, serial_.LastError(), baud);
                 }
-                serial_.Disconnect();
-
-                if (!serial_.Open(
-                        port,
-                        kSerialDefaultBaud,
-                        &openError,
-                        &systemError)) {
-                    result.error = openError;
-                    result.systemError = systemError;
-                    continue;
-                }
-                if (!serial_.WriteBytes(
-                        kMakcuBaudFrame.data(),
-                        kMakcuBaudFrame.size(),
-                        true)) {
-                    result.error = DeviceError::IoFailure;
-                    result.systemError = serial_.LastError();
-                    serial_.Disconnect();
-                    continue;
-                }
-                Sleep(100);
-                serial_.Disconnect();
-
-                if (!serial_.Open(
-                        port,
-                        kMakcuFastBaud,
-                        &openError,
-                        &systemError)) {
-                    result.error = openError;
-                    result.systemError = systemError;
-                    continue;
-                }
-                Sleep(50);
-                if (Probe() && EnableButtonMonitoring())
-                    return { true, DeviceError::None, 0, result.endpoint };
-                result.error = DeviceError::HandshakeFailed;
-                result.systemError = serial_.LastError();
                 serial_.Disconnect();
             }
-            return result;
+            return best;
         }
 
         void Disconnect() override
@@ -742,6 +736,7 @@ namespace
 
         void PopulateInputDiagnostics(DeviceStatus& status) const override
         {
+            status.serialBaudRate = serial_.BaudRate();
             status.inputMonitorPackets = monitorPackets_;
             status.inputMonitorReceivedBytes = monitorReceivedBytes_;
             status.inputMonitorLastPacketBytes = buttonParser_.HasSample() ? buttonParser_.LastPacketBytes() : 0;
@@ -753,14 +748,12 @@ namespace
                 return false;
             if (monitoringEnabled_)
                 return serial_.IsAlive();
-            if (!serial_.DrainOutput())
-                return false;
             std::string response;
             return serial_.ExecuteCommand(
                        "km.version()\r\n",
                        kHandshakeTimeout,
-                       &response) &&
-                   app::input::IsMakcuVersionResponse(response);
+                       &response,
+                       app::input::SerialReplyKind::MakcuIdentity);
         }
 
         DWORD LastSystemError() const override
@@ -792,10 +785,10 @@ namespace
             buttonParser_.Reset();
             std::string response;
             if (!serial_.ExecuteCommand(
-                    "km.buttons(1)\r\n",
+                    app::input::kMakcuEnableButtonsCommand,
                     kHandshakeTimeout,
-                    &response) ||
-                !app::input::IsSuccessfulKmCommandResponse(response)) {
+                    &response,
+                    app::input::SerialReplyKind::MakcuIdentity)) {
                 return false;
             }
             monitoringEnabled_ = true;
@@ -817,7 +810,7 @@ namespace
     class KmBoxSerialBackend final : public InputBackend
     {
     public:
-        ConnectionResult Connect(const KmBoxNetConfig&) override
+        ConnectionResult Connect(const KmBoxNetConfig&, uint32_t) override
         {
             Disconnect();
             const std::vector<std::wstring> ports =
@@ -914,14 +907,17 @@ namespace
 
         uint64_t PhysicalInputUpdatedAtMs() const override { return buttonsUpdatedAtMs_; }
 
+        void PopulateInputDiagnostics(DeviceStatus& status) const override
+        {
+            status.serialBaudRate = serial_.BaudRate();
+        }
+
         bool Probe() override
         {
             if (!serial_.IsConnected())
                 return false;
             if (app::input::IsNetworkInputFresh(buttonsUpdatedAtMs_, GetTickCount64()))
                 return serial_.IsAlive();
-            if (!serial_.DrainOutput())
-                return false;
             std::string response;
             return serial_.ExecuteCommand(
                        "km.move(0,0)\r\n",
@@ -1037,7 +1033,7 @@ namespace
     public:
         ~KmBoxNetBackend() override { Disconnect(); }
 
-        ConnectionResult Connect(const KmBoxNetConfig& config) override
+        ConnectionResult Connect(const KmBoxNetConfig& config, uint32_t) override
         {
             Disconnect();
             uint32_t hardwareKey = 0;
@@ -1405,7 +1401,8 @@ namespace
             header.index = index_;
             header.command = command;
 
-            std::vector<uint8_t> packet(sizeof(header) + payloadSize);
+            std::array<uint8_t, sizeof(header) + 1024u> packet{};
+            const size_t packetSize = sizeof(header) + payloadSize;
             std::memcpy(packet.data(), &header, sizeof(header));
             if (payloadSize != 0)
                 std::memcpy(packet.data() + sizeof(header), payload, payloadSize);
@@ -1413,11 +1410,11 @@ namespace
             const int sent = sendto(
                 socket_.Get(),
                 reinterpret_cast<const char*>(packet.data()),
-                static_cast<int>(packet.size()),
+                static_cast<int>(packetSize),
                 0,
                 reinterpret_cast<const sockaddr*>(&destination_),
                 sizeof(destination_));
-            if (sent != static_cast<int>(packet.size())) {
+            if (sent != static_cast<int>(packetSize)) {
                 lastError_ = static_cast<DWORD>(WSAGetLastError());
                 return false;
             }
@@ -1568,6 +1565,7 @@ namespace
         DeviceKind kind = DeviceKind::Makcu;
         uint64_t generation = 0;
         KmBoxNetConfig networkConfig;
+        uint32_t makcuBaudRate = 0;
     };
 
     enum class LeftClickPhase : uint8_t
@@ -1685,7 +1683,7 @@ namespace
                    (status.physicalButtonMask & mask) != 0;
         }
 
-        bool ConnectAndTest()
+        bool ConnectAndTest(uint32_t makcuBaudRate)
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ ||
@@ -1700,7 +1698,8 @@ namespace
                 CommandAction::ConnectAndTest,
                 status_.selected,
                 generation_,
-                networkConfig_
+                networkConfig_,
+                makcuBaudRate
             });
             status_.state = ConnectionState::Connecting;
             status_.error = DeviceError::None;
@@ -1964,6 +1963,7 @@ namespace
             status_.inputMonitorReceivedBytes = 0;
             status_.inputMonitorLastPacketBytes = 0;
             status_.inputMonitorError = 0;
+            status_.serialBaudRate = 0;
             status_.moveRequests = 0;
             status_.moveCompletions = 0;
             status_.moveReplacements = 0;
@@ -1988,7 +1988,8 @@ namespace
             ConnectionState state,
             DeviceError error,
             std::string endpoint = {},
-            DWORD systemError = 0)
+            DWORD systemError = 0,
+            uint32_t baudRate = 0)
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ ||
@@ -2000,6 +2001,7 @@ namespace
             status_.error = error;
             status_.port = std::move(endpoint);
             status_.systemError = systemError;
+            status_.serialBaudRate = baudRate;
         }
 
         void WorkerLoop()
@@ -2407,7 +2409,7 @@ namespace
                         ConnectionState::Connecting,
                         DeviceError::None);
                     const ConnectionResult result = backend->Connect(
-                        command.networkConfig);
+                        command.networkConfig, command.makcuBaudRate);
                     if (!IsCurrent(command)) {
                         disconnectBackend();
                         continue;
@@ -2419,7 +2421,8 @@ namespace
                             ConnectionState::Error,
                             result.error,
                             result.endpoint,
-                            result.systemError);
+                            result.systemError,
+                            result.baudRate);
                         continue;
                     }
 
@@ -2427,7 +2430,9 @@ namespace
                         command,
                         ConnectionState::Testing,
                         DeviceError::None,
-                        result.endpoint);
+                        result.endpoint,
+                        0,
+                        result.baudRate);
                     if (!RunMovementTest(*backend, command)) {
                         const DWORD error = backend->LastSystemError();
                         disconnectBackend();
@@ -2436,7 +2441,8 @@ namespace
                             ConnectionState::Error,
                             DeviceError::IoFailure,
                             result.endpoint,
-                            error);
+                            error,
+                            result.baudRate);
                         continue;
                     }
 
@@ -2448,7 +2454,9 @@ namespace
                         command,
                         ConnectionState::Connected,
                         DeviceError::None,
-                        result.endpoint);
+                        result.endpoint,
+                        0,
+                        result.baudRate);
                     pollPhysicalButtons();
                     continue;
                 }
@@ -2568,9 +2576,9 @@ app::input::LeftClickStatus app::input::GetLeftClickStatus()
     return Service().GetLeftClickStatus();
 }
 
-bool app::input::RequestConnectAndTest()
+bool app::input::RequestConnectAndTest(uint32_t makcuBaudRate)
 {
-    return Service().ConnectAndTest();
+    return Service().ConnectAndTest(makcuBaudRate);
 }
 
 bool app::input::RequestDisconnect()

@@ -15,6 +15,8 @@
     static uint32_t s_worldDiscoveryShard = 0;
     static uint32_t s_worldIdleScanStreak = 0;
     static uint64_t s_lastWorldBombRescueScanUs = 0;
+    static uint64_t s_lastWorldBombDiscoveryAttemptUs = 0;
+    static uint64_t s_lastWorldFailedAttemptUs = 0;
     static uint64_t s_lastWorldDroppedItemsScanUs = 0;
     static uint64_t s_lastWorldActiveUtilityScanUs = 0;
     static uint64_t s_lastWorldSlowDiscoveryScanUs = 0;
@@ -34,6 +36,7 @@
         std::memset(s_worldBombCandidateSlots, 0, sizeof(s_worldBombCandidateSlots));
         s_worldBombCandidateSlotCount = 0;
         s_lastWorldBombRescueScanUs = 0;
+        s_lastWorldBombDiscoveryAttemptUs = 0;
     }
     s_prevWorldBombDroppedByRules = bombDroppedByRules;
     s_prevWorldBombPlantedByRules = bombPlantedByRules;
@@ -55,9 +58,11 @@
         s_worldDiscoveryShard = 0;
         s_worldIdleScanStreak = 0;
         s_lastWorldBombRescueScanUs = 0;
+        s_lastWorldBombDiscoveryAttemptUs = 0;
         s_lastWorldDroppedItemsScanUs = 0;
         s_lastWorldActiveUtilityScanUs = 0;
         s_lastWorldSlowDiscoveryScanUs = 0;
+        s_lastWorldFailedAttemptUs = 0;
         std::memset(s_worldBombCandidateSlots, 0, sizeof(s_worldBombCandidateSlots));
         s_worldBombCandidateSlotCount = 0;
         ResetWorldUtilityTrackingState();
@@ -74,22 +79,33 @@
     
     
     
+    const bool bombStateKnownCarried =
+        !bombPlantedByRules && !bombDroppedByRules &&
+        !s_bombState.dropped && !s_bombState.planted &&
+        (s_bombState.sourceFlags &
+            (esp::BombResolveSourceCarrySignal |
+             esp::BombResolveSourceCarrySticky |
+             esp::BombResolveSourceAttachGrace)) != 0u &&
+        s_bombState.confidence >= 180;
     const bool bombStateHasPosition =
-        s_bombState.planted || (s_bombState.dropped && isValidWorldPos(s_bombState.position));
+        s_bombState.planted || bombStateKnownCarried ||
+        (s_bombState.dropped && isValidWorldPos(s_bombState.position));
     const bool bombEntityCandidatePosValid =
-        weaponC4Entity != 0 &&
-        weaponC4PosValid &&
-        isValidWorldPos(weaponC4WorldPos);
+        bombStateKnownCarried ||
+        (weaponC4Entity != 0 &&
+         weaponC4PosValid &&
+         isValidWorldPos(weaponC4WorldPos));
     const bool bombRulesDroppedWorldValidation =
         wantsBombConsumers &&
         bombDroppedByRules &&
         !bombPlantedByRules;
     const bool bombFallbackRescueNeeded =
-        wantsBombConsumers &&
+        plantedBombRescueNeeded ||
+        (wantsBombConsumers &&
         !bombPlantedByRules &&
         (!bombStateHasPosition ||
          !bombEntityCandidatePosValid ||
-         bombRulesDroppedWorldValidation);
+         bombRulesDroppedWorldValidation));
     const bool confirmedDroppedBombPosition =
         s_bombState.dropped &&
         s_bombState.confidence >= esp::data::kDroppedC4ConfirmedScore &&
@@ -99,17 +115,21 @@
             bombRulesDroppedWorldValidation,
             hasKnownBombCandidateSlots,
             confirmedDroppedBombPosition,
-            s_lastWorldSlowDiscoveryScanUs,
+            s_lastWorldBombDiscoveryAttemptUs,
             nowUs);
     const bool bombRescueDiscoveryNeeded =
         bombFallbackRescueNeeded &&
         (!hasKnownBombCandidateSlots ||
          !confirmedDroppedBombPosition ||
          periodicBombDiscoveryDue);
-    const bool forceBombWorldDiscovery =
-        bombRescueDiscoveryNeeded &&
-        !bombPlantedByRules &&
-        wantsBombConsumers;
+    const bool droppedPositionFresh = confirmedDroppedBombPosition &&
+        esp::data::IsBombPositionSampleFresh(s_bombState.positionSampleTimeUs, nowUs,
+            esp::data::kWeaponC4PositionFreshUs);
+    const bool urgentBombRescue = plantedBombRescueNeeded ||
+        ((bombRulesDroppedWorldValidation || s_bombState.dropped) && !droppedPositionFresh);
+    const bool forceBombWorldDiscovery = worldScanAllowed && esp::data::ShouldRunBombDiscovery(
+        wantsBombConsumers && bombRescueDiscoveryNeeded, urgentBombRescue,
+        s_lastWorldBombDiscoveryAttemptUs, nowUs);
 
     const bool wantsGeneralWorldScan = wantsDroppedItemMarkers || wantsWorldUtilityData;
     const bool worldIdleDiscovery = esp::data::ShouldUseWorldIdleDiscovery(
@@ -130,8 +150,10 @@
         worldCadence.utilityDetailIntervalUs;
     const uint64_t effectiveWorldUtilityProbeIntervalUs =
         worldCadence.utilityProbeIntervalUs;
-    const uint32_t worldDiscoveryShardCount =
+    uint32_t worldDiscoveryShardCount =
         worldCadence.discoveryShardCount;
+    if (!forceBombWorldDiscovery && s_worldWarmupScans >= 2u && highestEntityIndex > 800)
+        worldDiscoveryShardCount = (std::min)(worldDiscoveryShardCount + 1u, 6u);
     const uint32_t activeWorldDiscoveryShard =
         (worldDiscoveryShardCount > 1u) ? (s_worldDiscoveryShard % worldDiscoveryShardCount) : 0u;
 
@@ -139,15 +161,16 @@
         worldCadence.droppedItemsIntervalUs;
     const uint64_t worldActiveUtilityIntervalUs =
         worldCadence.activeUtilityIntervalUs;
-    const uint64_t worldSlowDiscoveryIntervalUs =
-        worldCadence.slowDiscoveryIntervalUs;
+    const uint64_t worldSlowDiscoveryIntervalUs = esp::data::WorldDiscoverySliceIntervalUs(
+        worldCadence.slowDiscoveryIntervalUs, worldDiscoveryShardCount);
     const uint64_t worldBombRescueIntervalUs =
         worldCadence.bombRescueIntervalUs;
 
     const bool worldDomainBombRescueDue =
         bombRescueScanAllowed &&
         bombFallbackRescueNeeded &&
-        (nowUs - s_lastWorldBombRescueScanUs) >= worldBombRescueIntervalUs;
+        (forceBombWorldDiscovery || ((urgentBombRescue || hasKnownBombCandidateSlots) &&
+            esp::data::IsWorldScanDue(s_lastWorldBombRescueScanUs, nowUs, worldBombRescueIntervalUs)));
     const bool worldDomainDroppedItemsDue =
         worldScanAllowed &&
         wantsDroppedItemMarkers &&
@@ -157,11 +180,8 @@
         wantsWorldUtilityData &&
         (nowUs - s_lastWorldActiveUtilityScanUs) >= worldActiveUtilityIntervalUs;
     const bool worldDomainSlowDiscoveryDue =
-        worldScanAllowed &&
-        (wantsGeneralWorldScan || bombRescueDiscoveryNeeded) &&
-        (nowUs - s_lastWorldSlowDiscoveryScanUs) >=
-            (forceBombWorldDiscovery ? std::min<uint64_t>(worldSlowDiscoveryIntervalUs, 30000u)
-                                     : worldSlowDiscoveryIntervalUs);
+        forceBombWorldDiscovery || (worldScanAllowed && wantsGeneralWorldScan &&
+            esp::data::IsWorldScanDue(s_lastWorldSlowDiscoveryScanUs, nowUs, worldSlowDiscoveryIntervalUs));
 
     const bool worldScanDue =
         worldDomainBombRescueDue ||
@@ -173,24 +193,36 @@
         (worldDomainDroppedItemsDue &&
          (nowUs - s_lastWorldDroppedItemsScanUs) >=
              worldDroppedItemsIntervalUs + kWorldHeavyLaneMaximumDeferralUs) ||
+        (worldDomainBombRescueDue &&
+         esp::data::IsWorldScanDue(s_lastWorldBombRescueScanUs, nowUs,
+             worldBombRescueIntervalUs + kWorldHeavyLaneMaximumDeferralUs)) ||
         (worldDomainActiveUtilityDue &&
          (nowUs - s_lastWorldActiveUtilityScanUs) >=
              worldActiveUtilityIntervalUs + kWorldHeavyLaneMaximumDeferralUs) ||
         (worldDomainSlowDiscoveryDue &&
          (nowUs - s_lastWorldSlowDiscoveryScanUs) >=
-             (forceBombWorldDiscovery
-                 ? std::min<uint64_t>(worldSlowDiscoveryIntervalUs, 30000u)
-                 : worldSlowDiscoveryIntervalUs) +
-             kWorldHeavyLaneMaximumDeferralUs);
-    const bool higherPriorityWorldLaneActive =
+             worldSlowDiscoveryIntervalUs + kWorldHeavyLaneMaximumDeferralUs);
+    const bool optionalWorldLaneCollision =
         _playerHierarchyActiveTick ||
         _playerAuxActiveTick ||
         _inventoryActiveTick ||
         _inventoryFullTick ||
         _boneReadsActiveTick;
-    const bool shouldScanWorld =
-        esp::data::ShouldRunScheduledWorldScan(
-            worldScanDue,
-            worldDomainBombRescueDue,
-            higherPriorityWorldLaneActive,
-            worldMaximumDeferralElapsed);
+    const bool worldScanAdmissible = worldScanDue && (urgentBombRescue ||
+        esp::data::IsWorldScanDue(s_lastWorldFailedAttemptUs, nowUs, 4000u));
+    const bool worldUrgentNow = worldDomainBombRescueDue && urgentBombRescue;
+    const bool heavyWorldScanDue = worldDomainSlowDiscoveryDue ||
+        ((worldDomainDroppedItemsDue || worldDomainActiveUtilityDue) && s_worldTrackedIndexCount == 0);
+    const bool deferToReservedWorldLane = worldScanAdmissible && heavyWorldScanDue &&
+        !worldUrgentNow && optionalWorldLaneCollision && !reservedWorldLane;
+    if (deferToReservedWorldLane && entityList && highestEntityIndex >= esp::data::kFirstWorldEntitySlot &&
+        ofs.CGameSceneNode_m_vecAbsOrigin > 0) {
+        worldReadReservation.Request(worldCacheSceneResetSerial, nowUs);
+        s_worldReadScheduleStats[esp::data::WorldYieldedToOptional].fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool shouldScanWorld = !deferToReservedWorldLane && esp::data::ShouldRunScheduledWorldScan(
+        worldScanAdmissible,
+        worldUrgentNow,
+        _playerHierarchyActiveTick || optionalWorldLaneCollision,
+        worldMaximumDeferralElapsed && esp::data::IsWorldScanDue(
+            s_lastWorldFailedAttemptUs, nowUs, kWorldHeavyLaneMaximumDeferralUs));

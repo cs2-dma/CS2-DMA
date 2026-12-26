@@ -1,9 +1,20 @@
     using Clock = std::chrono::steady_clock;
     auto nextLimitedFrame = Clock::now();
-    bool previousVsync = g::vsyncEnabled;
-    int previousFpsLimit = g::fpsLimit;
-    int previousOverlayKey = g::overlayToggleKey;
-    int previousMenuKey = g::menuToggleKey;
+    int overlayToggleKey = 0;
+    int menuToggleKey = 0;
+    bool vsyncSetting = false;
+    int fpsLimitSetting = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
+        overlayToggleKey = g::overlayToggleKey;
+        menuToggleKey = g::menuToggleKey;
+        vsyncSetting = g::vsyncEnabled;
+        fpsLimitSetting = g::fpsLimit;
+    }
+    bool previousVsync = vsyncSetting;
+    int previousFpsLimit = fpsLimitSetting;
+    int previousOverlayKey = overlayToggleKey;
+    int previousMenuKey = menuToggleKey;
     const auto localKeyDown = [](int key) {
         return key > 0 && key <= 0xFE &&
             app::input::IsLocalControlKeyDown(key, GetAsyncKeyState(key));
@@ -27,46 +38,86 @@
         return pressed;
     };
 
-    MSG msg = {};
-    while (g::running) {
-        const auto frameStart = Clock::now();
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+    const auto pumpMessages = [] {
+        MSG msg = {};
+        for (unsigned n = 0; n < 64 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++n) {
+            if (msg.message == WM_QUIT) {
+                g::running = false;
+                break;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT)
-                g::running = false;
         }
+        return g::running.load(std::memory_order_relaxed);
+    };
+    const auto waitIdle = [&] {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(16);
+        if (app::platform::WaitWithMessages(nullptr, deadline, pumpMessages) == app::platform::WindowWait::Failed)
+            std::this_thread::sleep_until(deadline);
+    };
+    const auto pollMenuKey = [&] {
+        if (!controlKeyPressed(menuToggleKey, previousMenuKey, menuKeyWasDown))
+            return;
+        const bool open = g::menuOpen.load(std::memory_order_relaxed);
+        if (!open || !s_overlayVisible || !ImGui::GetIO().WantTextInput)
+            g::menuOpen = !open;
+    };
+    bool menuWasOpen = g::menuOpen.load(std::memory_order_relaxed);
+    const auto saveMenuEdits = [&] {
+        const bool open = g::menuOpen.load(std::memory_order_relaxed);
+        if (open || menuWasOpen)
+            config::SaveIfDirty(!open);
+        menuWasOpen = open;
+    };
+    while (g::running) {
+        const auto frameStart = Clock::now();
+        pumpMessages();
+        auto messagesDuration = Clock::now() - frameStart;
         if (!g::running)
             break;
 
+        {
+            std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
+            overlayToggleKey = g::overlayToggleKey;
+            menuToggleKey = g::menuToggleKey;
+            vsyncSetting = g::vsyncEnabled;
+            fpsLimitSetting = g::fpsLimit;
+        }
+
         if (controlKeyPressed(
-                g::overlayToggleKey,
+                overlayToggleKey,
                 previousOverlayKey,
                 overlayKeyWasDown))
             ApplyOverlayWindowMode(!s_overlayVisible);
-        if (controlKeyPressed(
-                g::menuToggleKey,
-                previousMenuKey,
-                menuKeyWasDown))
-            g::menuOpen = !g::menuOpen;
+        pollMenuKey();
         if (GetAsyncKeyState(VK_END) & 1)
             g::running = false;
         if (!g::running)
             break;
+
+        webradar::ApplySettingsFromGlobals();
+        if (!s_overlayVisible) {
+            esp::PublishDataSettingsSnapshot();
+            saveMenuEdits();
+            nextLimitedFrame = Clock::now();
+            waitIdle();
+            continue;
+        }
+
         if (!RecoverGraphics()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            waitIdle();
             continue;
         }
         const auto syncStart = Clock::now();
         SyncOverlayBounds();
         const auto syncEnd = Clock::now();
         if (s_graphicsRecovery.Pending() || !s_rtv) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            waitIdle();
             continue;
         }
 
-        const bool vsyncEnabled = g::vsyncEnabled;
-        const int fpsLimit = std::clamp(g::fpsLimit, 0, 500);
+        const bool vsyncEnabled = vsyncSetting;
+        const int fpsLimit = std::clamp(fpsLimitSetting, 0, 500);
         if (vsyncEnabled != previousVsync || fpsLimit != previousFpsLimit) {
             nextLimitedFrame = Clock::now();
             previousVsync = vsyncEnabled;
@@ -74,42 +125,56 @@
         }
 
         uint64_t pacingWaitUs = 0;
+        bool pacingTimedOut = false;
+        const auto beforeWaitMessages = messagesDuration;
+        const auto dispatchDuringWait = [&] {
+            const auto begin = Clock::now();
+            const bool running = pumpMessages();
+            messagesDuration += Clock::now() - begin;
+            return running;
+        };
+        const auto pacingElapsedUs = [&](Clock::time_point start) {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - start - (messagesDuration - beforeWaitMessages)).count());
+        };
         if (vsyncEnabled && s_waitableSwapChainEnabled && s_frameLatencyWaitableObject) {
             const auto pacingStart = Clock::now();
-            const DWORD waitResult = WaitForSingleObjectEx(
-                s_frameLatencyWaitableObject.Get(),
-                100,
-                FALSE);
-            if (waitResult == WAIT_OBJECT_0) {
-                pacingWaitUs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - pacingStart).count());
-            } else if (waitResult == WAIT_FAILED || waitResult == WAIT_ABANDONED) {
-                s_waitableSwapChainEnabled = false;
-            }
+            const auto waitResult = app::platform::WaitWithMessages(s_frameLatencyWaitableObject.Get(),
+                pacingStart + std::chrono::milliseconds(100), dispatchDuringWait);
+            if (waitResult == app::platform::WindowWait::Stopped)
+                break;
+            pacingWaitUs = pacingElapsedUs(pacingStart);
+            pacingTimedOut = waitResult == app::platform::WindowWait::Timeout;
+            if (waitResult == app::platform::WindowWait::Failed)
+                s_frameLatencyWaitableObject.Reset();
         } else if (!vsyncEnabled && fpsLimit > 0) {
-            const auto frameInterval =
-                std::chrono::microseconds(1000000 / fpsLimit);
+            constexpr auto second = std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1));
+            const auto frameInterval = second / fpsLimit;
             const auto pacingStart = Clock::now();
-            if (nextLimitedFrame + frameInterval < pacingStart)
-                nextLimitedFrame = pacingStart;
-            if (nextLimitedFrame > pacingStart)
-                WaitForOverlayDeadline(nextLimitedFrame);
-            pacingWaitUs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    Clock::now() - pacingStart).count());
-            nextLimitedFrame += frameInterval;
+            if (nextLimitedFrame > pacingStart && !WaitForOverlayDeadline(nextLimitedFrame, dispatchDuringWait))
+                break;
+            pacingWaitUs = pacingElapsedUs(pacingStart);
+            nextLimitedFrame = app::platform::NextFrameDeadline(nextLimitedFrame, Clock::now(), frameInterval);
         } else {
             nextLimitedFrame = Clock::now();
         }
 
+        if (pacingWaitUs != 0u) {
+            const auto inputStart = Clock::now();
+            pumpMessages();
+            if (!g::running)
+                break;
+            pollMenuKey();
+            messagesDuration += Clock::now() - inputStart;
+        }
         const auto drawStart = Clock::now();
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        webradar::ApplySettingsFromGlobals();
-        webradar::CaptureFromEsp();
-
+        uint64_t menuUs = 0;
+        std::string_view menuTab;
+        const bool menuOpen = g::menuOpen.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
             const float cameraAspect = g::displaySettings.mapping.autoAspect
@@ -118,11 +183,14 @@
                 ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y, cameraAspect);
             esp::Draw();
             target::DrawOverlay();
-            ui::RenderMenu();
+            const auto menuStart = menuOpen ? Clock::now() : Clock::time_point{};
+            menuTab = ui::RenderMenu();
+            if (menuOpen)
+                menuUs = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - menuStart).count());
             esp::PublishDataSettingsSnapshot();
         }
-        if (g::menuOpen.load(std::memory_order_relaxed))
-            config::SaveIfDirty();
+        saveMenuEdits();
 
         ImGui::Render();
 
@@ -147,7 +215,7 @@
         if (FAILED(presentResult))
             GraphicsFailed(presentResult);
         else if (presentResult == DXGI_STATUS_OCCLUDED)
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            waitIdle();
         const auto presentEnd = Clock::now();
         const auto frameEnd = Clock::now();
         const uint64_t frameUs = static_cast<uint64_t>(
@@ -158,13 +226,23 @@
             std::chrono::duration_cast<std::chrono::microseconds>(drawEnd - drawStart).count());
         const uint64_t presentUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(presentEnd - presentStart).count());
-        s_overlayFrameUs.store(frameUs, std::memory_order_relaxed);
-        s_overlaySyncUs.store(syncUs, std::memory_order_relaxed);
-        s_overlayDrawUs.store(drawUs, std::memory_order_relaxed);
-        s_overlayPresentUs.store(presentUs, std::memory_order_relaxed);
-        s_overlayPacingWaitUs.store(pacingWaitUs, std::memory_order_relaxed);
-        uint64_t prevMax = s_overlayMaxFrameUs.load(std::memory_order_relaxed);
-        while (frameUs > prevMax &&
-               !s_overlayMaxFrameUs.compare_exchange_weak(prevMax, frameUs, std::memory_order_relaxed))
-            ;
+        {
+            const uint64_t frameEndUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(frameEnd.time_since_epoch()).count());
+            std::lock_guard<std::mutex> lock(s_overlayHistoryMutex);
+            if (!menuTab.empty())
+                s_menuHistory.Record(menuTab, menuUs);
+            else
+                s_menuHistory.Close();
+            s_overlayHistory.Record({
+                frameEndUs,
+                frameUs,
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(messagesDuration).count()),
+                syncUs, drawUs, presentUs, pacingWaitUs, 0u, menuUs, menuOpen
+            }, pacingTimedOut);
+            const uint64_t recordedAtUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count());
+            s_overlayFrameWindow.Record(recordedAtUs, frameUs);
+            s_overlayDrawWindow.Record(recordedAtUs, drawUs);
+        }
     }

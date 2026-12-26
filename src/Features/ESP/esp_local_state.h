@@ -2,6 +2,7 @@
 #include <Windows.h>
 #include "Features/ESP/esp.h"
 #include "Features/ESP/DataReader/world_marker_policy.h"
+#include "Features/ESP/State/snapshot_ring.h"
 #include "Game/Schema/structs.h"
 #include <atomic>
 #include <chrono>
@@ -159,7 +160,7 @@ namespace esp {
     struct EntitySnapshot {
         esp::PlayerData players[64] = {};
         esp::PlayerData prevPlayers[64] = {};
-        esp::PlayerData webRadarPlayers[64] = {};
+        esp::WebRadarPlayerData webRadarPlayers[64] = {};
         char       localName[128] = {};
         char       activeMapKey[64] = {};
         int        localPlayerIndex = -1;
@@ -217,10 +218,7 @@ namespace esp {
         int spectatorCount = 0;
     };
 
-    struct SnapshotSlot {
-        mutable std::shared_mutex mutex;
-        EntitySnapshot data = {};
-    };
+    using SnapshotSlot = state::AtomicSlot<EntitySnapshot>;
 
     struct PlayerVisibilitySample {
         uintptr_t pawn = 0;
@@ -238,10 +236,7 @@ namespace esp {
         uint64_t sceneSerial = 0;
     };
 
-    struct PlayerVisibilityFrameSlot {
-        mutable std::shared_mutex mutex;
-        PlayerVisibilityFrame data = {};
-    };
+    using PlayerVisibilityFrameSlot = state::AtomicSlot<PlayerVisibilityFrame>;
 
     struct CameraFrame {
         view_matrix_t viewMatrix = {};
@@ -257,10 +252,7 @@ namespace esp {
         uint64_t sceneSerial = 0;
     };
 
-    struct CameraFrameSlot {
-        mutable std::shared_mutex mutex;
-        CameraFrame data = {};
-    };
+    using CameraFrameSlot = state::AtomicSlot<CameraFrame>;
 
     struct ActiveMapStateSnapshot {
         std::string key;
@@ -297,6 +289,7 @@ namespace esp {
         BulkRecoveryEntered,  
         BoneRejected,
         CoreRejected,
+        CoreIncomplete,
     };
 
     struct EspEventDescriptor
@@ -473,6 +466,9 @@ namespace esp {
     extern BombState s_bombState;
     extern SpectatorEntry s_spectators[64];
     extern int s_spectatorCount;
+    extern std::atomic<uint64_t> s_spectatorPollStat;
+    extern std::atomic<uint64_t> s_spectatorPollTimeUs;
+    extern std::atomic<uint32_t> s_spectatorPanelStat;
     extern uintptr_t s_localPawnFarewellPtr;
     extern uint32_t s_localPawnFarewellHandle;
     extern uint64_t s_localPawnFarewellExpiryUs;
@@ -618,37 +614,20 @@ namespace esp {
     extern std::atomic<uint64_t> s_lastPublishUs;
     extern std::atomic<uint64_t> s_sessionStartUs;
     extern std::atomic<uint64_t> s_dataWorkerCycleUs;
+    void PublishDataMetrics(const worker::RollingCycleStats::Summary& snapshot);
+    void PublishCameraMetrics(const worker::RollingCycleStats::Window& snapshot);
     extern std::atomic<int> s_dataWorkerTargetHz;
     extern std::atomic<int> s_cameraWorkerTargetHz;
     extern std::atomic<bool> s_cameraReadsEnabled;
     void UpdateReadQualityTelemetry(uint64_t nowUs);
     extern std::atomic<uint64_t> s_dataWorkerMaxCycleUs;
-    extern std::atomic<uint64_t> s_dataWorkerRecentMaxCycleUs;
-    extern std::atomic<uint64_t> s_dataWorkerRecentWindowStartUs;
-    extern std::atomic<uint64_t> s_dataWorkerCycleP50Us;
-    extern std::atomic<uint64_t> s_dataWorkerCycleP95Us;
-    extern std::atomic<uint64_t> s_dataWorkerCycleP99Us;
-    extern std::atomic<uint64_t> s_dataWorkerDeadlineMissCount;
-    extern std::atomic<uint64_t> s_dataWorkerCycleSampleCount;
-    extern std::atomic<uint64_t> s_dataWorkerCycleOverBudgetCount;
-    extern std::atomic<uint64_t> s_dataWorkerCycleOver5msCount;
-    extern std::atomic<uint64_t> s_dataWorkerCycleOver16msCount;
     extern std::atomic<uint64_t> s_dataWorkerLastLoopStartUs;
     extern std::atomic<uint64_t> s_dataWorkerLastLoopEndUs;
     extern std::atomic<uint64_t> s_dataWorkerInFlightSinceUs;
     extern std::atomic<bool> s_dataWorkerUpdateInFlight;
     extern std::atomic<uint64_t> s_cameraWorkerCycleUs;
     extern std::atomic<uint64_t> s_cameraWorkerMaxCycleUs;
-    extern std::atomic<uint64_t> s_cameraWorkerRecentMaxCycleUs;
-    extern std::atomic<uint64_t> s_cameraWorkerRecentWindowStartUs;
-    extern std::atomic<uint64_t> s_cameraWorkerCycleP50Us;
-    extern std::atomic<uint64_t> s_cameraWorkerCycleP95Us;
-    extern std::atomic<uint64_t> s_cameraWorkerCycleP99Us;
-    extern std::atomic<uint64_t> s_cameraWorkerDeadlineMissCount;
-    extern std::atomic<uint64_t> s_cameraWorkerCycleSampleCount;
-    extern std::atomic<uint64_t> s_cameraWorkerCycleOverBudgetCount;
-    extern std::atomic<uint64_t> s_cameraWorkerCycleOver5msCount;
-    extern std::atomic<uint64_t> s_cameraWorkerCycleOver16msCount;
+    extern std::atomic<uint64_t> s_cameraDisplayAvgUs;
     extern std::atomic<uint64_t> s_playerCoreAnomalyCount;
     extern std::atomic<uint64_t> s_playerCoreRecoveredCount;
     extern std::atomic<uint64_t> s_playerCoreGlobalRefreshAvoidedCount;
@@ -674,6 +653,9 @@ namespace esp {
     extern std::atomic<int32_t>  s_worldClassifiedCandidateCountStat;
     extern std::atomic<int32_t>  s_worldIdentityPendingCountStat;
     extern std::atomic<uint64_t> s_worldReadCountsStat;
+    extern std::atomic<uint64_t> s_worldInfernoReadsStat;
+    extern std::array<std::atomic<uint64_t>, 6> s_worldReadScheduleStats;
+    extern std::atomic<uint32_t> s_worldInfernoProbeStat;
     extern std::atomic<uint32_t> s_worldReadDemandStat;
     extern std::atomic<uint64_t> s_worldMarkerCapacityDropsStat;
     extern std::atomic<uint64_t> s_worldMarkerReadGapHoldsStat;
@@ -767,6 +749,7 @@ namespace esp {
         const EntitySnapshot& snapshot,
         SnapshotPlayerIdentity player) noexcept;
     void AdvanceSnapshotWriteIndex(int usedIdx);
+    state::SnapshotLease<EntitySnapshot> AcquireCurrentSnapshotLease() noexcept;
     bool ReadCurrentSnapshot(EntitySnapshot& out);
     void PublishCurrentSnapshot();
     bool ReadPlayerVisibilityFrame(PlayerVisibilityFrame& out);
@@ -778,6 +761,7 @@ namespace esp {
     void PublishDataSettingsSnapshot();
     void PublishPlayerFlagDiagnostics(const esp::PlayerFlagDiagnostics& frame);
     bool TryReadDataSettingsSnapshot(DataSettingsSnapshot& out);
+    bool GetPublishedEspWorldEnabled() noexcept;
     void ResetWorldUtilityTrackingState();
     void ResetRuntimeStateHard(const char* reason, bool publishClearedSnapshot = false);
     void ResetRuntimeStateSoft(const char* reason);
@@ -813,6 +797,7 @@ namespace esp {
 
     void RecordEspEvent(EspEventDescriptor event);
     void RecordDmaEvent(DmaEventDescriptor event);
+    void RecordEngineReadFailure(DmaEventDescriptor event);
     void SetSubsystemUnknown(RuntimeSubsystem subsystem);
     void MarkSubsystemHealthy(RuntimeSubsystem subsystem, uint64_t nowUs = 0);
     void MarkSubsystemDegraded(RuntimeSubsystem subsystem, uint64_t nowUs = 0);

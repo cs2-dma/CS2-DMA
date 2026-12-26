@@ -17,7 +17,23 @@ bool esp::PlayerDataReader::UpdateData()
     if (s_dmaAdminPauseActive.load(std::memory_order_acquire))
         return false;
 
-    (void)app::input::PollPrimaryKeyboard();
+    static thread_local esp::data::WorldReadReservation worldReadReservation;
+    static thread_local uint64_t s_lastPrimaryKeyboardPollUs = 0;
+    const uint64_t prePollNowUs = TickNowUs();
+    const bool reservedWorldLane = worldReadReservation.Consume(
+        s_sceneResetSerial.load(std::memory_order_relaxed), prePollNowUs);
+    const bool primaryKeyboardDue =
+        s_lastPrimaryKeyboardPollUs == 0u ||
+        prePollNowUs < s_lastPrimaryKeyboardPollUs ||
+        (prePollNowUs - s_lastPrimaryKeyboardPollUs) >= 8000u;
+    const bool primaryKeyboardOverdue =
+        s_lastPrimaryKeyboardPollUs != 0u &&
+        prePollNowUs >= s_lastPrimaryKeyboardPollUs &&
+        (prePollNowUs - s_lastPrimaryKeyboardPollUs) >= 16000u;
+    if (primaryKeyboardDue && (!reservedWorldLane || primaryKeyboardOverdue)) {
+        s_lastPrimaryKeyboardPollUs = prePollNowUs;
+        (void)app::input::PollPrimaryKeyboard();
+    }
 
     struct ReaderHandlesExceptionGuard {
         int uncaughtAtEntry = std::uncaught_exceptions();
@@ -130,7 +146,10 @@ bool esp::PlayerDataReader::UpdateData()
     if (!engineSignonResolved || !engineSignonInGame || engineSignonMenu) {
         s_requiredReadFailureCount = 0;
         s_lastLiveMapNameSeenUs.store(0, std::memory_order_relaxed);
-        s_stageEngineUs.store(TickNowUs() - _stagePipelineStart, std::memory_order_relaxed);
+        const auto engineStageUs = TickNowUs() - _stagePipelineStart;
+        s_stageEngineUs.store(engineStageUs, std::memory_order_relaxed);
+        s_measuredDataCycleStages[0] = engineStageUs;
+        s_measuredDataCycleActiveMask = (1u << 0u);
         if (engineSignonResolved)
             MarkDmaReadSuccess();
         else
@@ -152,6 +171,7 @@ bool esp::PlayerDataReader::UpdateData()
     view_matrix_t viewMatrix = {};
     memcpy(&viewMatrix, &s_viewMatrix, sizeof(viewMatrix));
     Vector3 viewAngles = s_viewAngles;
+    dma::ReadPriority::Foreground dmaTickForeground(mem.READ_PRIORITY);
     auto& handle = s_dataScatterHandle;
     if (!handle)
         handle = CreateTrackedScatterHandle(mem);
@@ -176,8 +196,18 @@ bool esp::PlayerDataReader::UpdateData()
         }
     } scatterWarningScope(mem);
 
+    esp::diagnostics::WorldPass worldPass;
+    const auto timedService = [&](auto batch) {
+        if (!worldPass.sinceUs)
+            return mem.ExecuteReadScatter(batch);
+        uint64_t libraryUs = 0;
+        const auto begin = TickNowUs();
+        const auto result = mem.ExecuteReadScatter(batch, &libraryUs);
+        worldPass.Service(TickNowUs() - begin, libraryUs);
+        return result;
+    };
     auto executeOptionalScatterRead = [&]() -> bool {
-        return mem.ExecuteReadScatter(handle);
+        return timedService(handle);
     };
 
     auto logUpdateDataIssue = [&](const char* stage, const char* reason) {
@@ -390,8 +420,13 @@ bool esp::PlayerDataReader::UpdateData()
 #include "Features/ESP/bone_reader.h"
 #include "inventory_reads.inl"
     const uint64_t _stageInvEnd = TickNowUs();
-    const bool allowBoneLane = prioritizeBoneLane || esp::data::ShouldRunBoneLane(
-        _playerHierarchyActiveTick || _playerAuxActiveTick, _inventoryActiveTick, _inventoryFullTick);
+    const uint64_t boneCheckNowUs = TickNowUs();
+    const uint64_t elapsedBeforeBonesUs =
+        boneCheckNowUs >= _stagePipelineStart ? (boneCheckNowUs - _stagePipelineStart) : 0u;
+    const bool allowBoneLane = !reservedWorldLane && (prioritizeBoneLane ||
+        (esp::data::ShouldRunBoneLane(
+             _playerHierarchyActiveTick || _playerAuxActiveTick, _inventoryActiveTick, _inventoryFullTick) &&
+         elapsedBeforeBonesUs <= 2500u));
     {
         esp::BoneReader boneReader;
         // Reader-owned cache, reset by scene/pawn changes inside ReadBones.
@@ -404,6 +439,7 @@ bool esp::PlayerDataReader::UpdateData()
             healths,
             lifeStates,
             positions,
+            coreReadPlausible,
             teams,
             liveTeamReads,
             playerResolvedSlots,
@@ -430,10 +466,62 @@ bool esp::PlayerDataReader::UpdateData()
         deferredFairness.Served(DeferredLane::Bones);
     }
     const uint64_t nowUs = TickNowUs();
+    static uintptr_t s_worldSeedWeaponC4Entity = 0;
+    static Vector3 s_worldSeedWeaponC4WorldPos = { NAN, NAN, NAN };
+    static bool s_worldSeedWeaponC4PosValid = false;
+    static uint64_t s_worldSeedWeaponC4PosUs = 0;
+    static uint64_t s_worldSeedBombEpoch = 0;
+    const uint64_t worldSeedBombEpoch = s_bombEpoch.load(std::memory_order_relaxed);
+    if (s_worldSeedBombEpoch != worldSeedBombEpoch ||
+        bombRoundChangedThisTick ||
+        bombPlantedByRules) {
+        s_worldSeedBombEpoch = worldSeedBombEpoch;
+        s_worldSeedWeaponC4Entity = 0;
+        s_worldSeedWeaponC4WorldPos = { NAN, NAN, NAN };
+        s_worldSeedWeaponC4PosValid = false;
+        s_worldSeedWeaponC4PosUs = 0;
+    }
+    // world_reads expects the resolved C_C4* entity and position, whereas
+    // base_reads populated weaponC4Entity with the raw dwWeaponC4 root pointer.
+    const uintptr_t weaponC4RootFromBase = weaponC4Entity;
+    const bool worldSeedWeaponPosFresh =
+        s_worldSeedWeaponC4Entity != 0 &&
+        s_worldSeedWeaponC4PosValid &&
+        esp::data::IsBombPositionSampleFresh(
+            s_worldSeedWeaponC4PosUs, nowUs, esp::data::kWeaponC4PositionFreshUs);
+    weaponC4Entity = s_worldSeedWeaponC4Entity;
+    weaponC4PosValid = worldSeedWeaponPosFresh;
+    weaponC4WorldPos = worldSeedWeaponPosFresh ? s_worldSeedWeaponC4WorldPos : Vector3{ NAN, NAN, NAN };
+    using esp::diagnostics::WorldPhase;
+    ULONG64 worldBeginCycles = 0;
 #include "world_reads.inl"
     const uint64_t _stageWorldEnd = TickNowUs();
+    if (worldPass.sinceUs) {
+        worldPass.Step(WorldPhase::Count, _stageWorldEnd);
+        worldPass.sinceUs = 0;
+        if (worldScanAttempted) {
+            ULONG64 endCycles = 0;
+            const bool haveCycles = worldBeginCycles && QueryThreadCycleTime(GetCurrentThread(), &endCycles);
+            esp::diagnostics::worldTiming.Record(worldPass, heavyWorldScanDue, worldScanCommitted,
+                _stageWorldEnd - _stageBoneEnd, haveCycles && endCycles >= worldBeginCycles ? endCycles - worldBeginCycles : 0);
+        }
+    }
+    weaponC4Entity = weaponC4RootFromBase;
+    weaponC4PosValid = false;
+    weaponC4WorldPos = { NAN, NAN, NAN };
 #include "bomb_reads.inl"
     const uint64_t _stageBombEnd = TickNowUs();
+    s_worldSeedBombEpoch = s_bombEpoch.load(std::memory_order_relaxed);
+    s_worldSeedWeaponC4Entity = (!bombPlantedByRules && weaponC4Entity != 0) ? weaponC4Entity : 0;
+    s_worldSeedWeaponC4PosValid =
+        !bombPlantedByRules &&
+        weaponC4Entity != 0 &&
+        weaponC4PosValid &&
+        isValidWorldPos(weaponC4WorldPos);
+    s_worldSeedWeaponC4WorldPos =
+        s_worldSeedWeaponC4PosValid ? weaponC4WorldPos : Vector3{ NAN, NAN, NAN };
+    s_worldSeedWeaponC4PosUs =
+        s_worldSeedWeaponC4PosValid ? s_cachedWeaponPositionUs : 0;
     uint64_t _stageWeaponTelemetryUs = 0;
     uint64_t _stageHelmetReadsUs = 0;
 {

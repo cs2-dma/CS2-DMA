@@ -22,6 +22,7 @@ namespace
 
     constexpr wchar_t kAtlasResourceName[] = L"WEAPON_ICON_ATLAS_PNG";
     ComPtr<ID3D11ShaderResourceView> s_atlasView;
+    std::vector<BYTE> s_cachedAtlasPixels;
 
     bool DecodeAtlasPng(const void* data, DWORD size, std::vector<BYTE>& pixels) noexcept
     {
@@ -83,19 +84,22 @@ bool esp::render::weapon_icons::Initialize(ID3D11Device* device) noexcept
     if (!device)
         return false;
 
-    const HMODULE module = GetModuleHandleW(nullptr);
-    const HRSRC resource = module
-        ? FindResourceW(module, kAtlasResourceName, RT_RCDATA)
-        : nullptr;
-    if (!resource)
-        return false;
+    if (s_cachedAtlasPixels.empty()) {
+        const HMODULE module = GetModuleHandleW(nullptr);
+        const HRSRC resource = module
+            ? FindResourceW(module, kAtlasResourceName, RT_RCDATA)
+            : nullptr;
+        if (!resource)
+            return false;
 
-    const DWORD resourceSize = SizeofResource(module, resource);
-    const HGLOBAL loaded = LoadResource(module, resource);
-    const void* encoded = loaded ? LockResource(loaded) : nullptr;
-    std::vector<BYTE> pixels;
-    if (!DecodeAtlasPng(encoded, resourceSize, pixels))
-        return false;
+        const DWORD resourceSize = SizeofResource(module, resource);
+        const HGLOBAL loaded = LoadResource(module, resource);
+        const void* encoded = loaded ? LockResource(loaded) : nullptr;
+        std::vector<BYTE> decoded;
+        if (!DecodeAtlasPng(encoded, resourceSize, decoded))
+            return false;
+        s_cachedAtlasPixels = std::move(decoded);
+    }
 
     D3D11_TEXTURE2D_DESC textureDesc = {};
     textureDesc.Width = resources::weapon_icons::kAtlasWidth;
@@ -108,7 +112,7 @@ bool esp::render::weapon_icons::Initialize(ID3D11Device* device) noexcept
     textureDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
     D3D11_SUBRESOURCE_DATA initialData = {};
-    initialData.pSysMem = pixels.data();
+    initialData.pSysMem = s_cachedAtlasPixels.data();
     initialData.SysMemPitch =
         static_cast<UINT>(resources::weapon_icons::kAtlasWidth) * 4u;
 
@@ -165,7 +169,7 @@ bool esp::render::weapon_icons::Draw(
     ImU32 color,
     bool shadow) noexcept
 {
-    if (!drawList || !s_atlasView)
+    if (!drawList || !s_atlasView || height <= 0.0f)
         return false;
 
     esp::weapons::WeaponIconRegion region = {};
@@ -175,9 +179,9 @@ bool esp::render::weapon_icons::Draw(
         return false;
     }
 
-    ImVec2 size = {};
-    if (!CalculateDrawSize(itemId, height, &size))
-        return false;
+    const ImVec2 size(
+        height * static_cast<float>(region.width) / static_cast<float>(region.height),
+        height);
 
     const float inverseWidth =
         1.0f / static_cast<float>(resources::weapon_icons::kAtlasWidth);

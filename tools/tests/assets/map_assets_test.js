@@ -31,10 +31,12 @@ assert.equal(manifest.maps.find(map=>map.name==="aim_botz").dynamic,true);
 assert.deepEqual(sources.missing_overviews,["ar_pool_day"]);
 for (const name of sources.pool_maps) assert.ok(names.has(name) || sources.missing_overviews.includes(name),name);
 for (const name of ["cs_shelter","de_boulder","de_debris","de_eldorado","de_fachwerk","de_poseidon"]) assert.ok(names.has(name),name);
-for (const [name,x,y,scale] of [["de_mirage",-3230,1713,5],["de_vertigo",-3168,1762,4]]) {
+for (const [name,x,y,scale] of [["de_mirage",-3230,1713,5],["de_vertigo",-3168,1762,4],["de_cbble",-3615,2712,4.724792]]) {
   const map = manifest.maps.find(m=>m.name===name);
   assert.deepEqual([map.origin.x,map.origin.y,map.scale],[x,y,scale]);
 }
+assert.match(sources.maps.de_cbble.commit,/^[a-f0-9]{40}$/);
+assert.ok(sources.maps.de_cbble.radar.endsWith("/de_cbble_radar_tga.png"));
 let floors = 0;
 for (const map of manifest.maps.filter(m=>m.section)) {
   assert.ok(Number.isFinite(map.altitude.min) && map.altitude.min<map.altitude.max);

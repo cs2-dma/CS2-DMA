@@ -66,16 +66,19 @@ if (g::espEnabled && g::espBombInfo && (bombState.planted || bombState.dropped))
     }
 
     if (hasScreenBox && !plantedBomb) {
-        const float boxW = boxMax.x - boxMin.x;
-        const float boxH = boxMax.y - boxMin.y;
-        if (boxW < 14.0f || boxH < 10.0f)
-            hasScreenBox = false;
+        const ImVec2 center((boxMin.x+boxMax.x)*0.5f, (boxMin.y+boxMax.y)*0.5f);
+        const float halfW = std::max(7.0f, (boxMax.x-boxMin.x)*0.5f);
+        const float halfH = std::max(5.0f, (boxMax.y-boxMin.y)*0.5f);
+        boxMin = ImVec2(center.x-halfW, center.y-halfH);
+        boxMax = ImVec2(center.x+halfW, center.y+halfH);
     }
 
     if (!hasScreenBox && hasBombPos) {
         Vector3 bombPos = renderBombPosition;
         bombPos.z += plantedBomb ? 10.0f : 8.0f;
-        const ScreenPos bombScreen = WorldToScreen(bombPos, viewMatrix, screenW, screenH);
+        ScreenPos bombScreen = WorldToScreen(bombPos, viewMatrix, screenW, screenH);
+        if (!bombScreen.onScreen)
+            bombScreen = WorldToScreen(renderBombPosition, viewMatrix, screenW, screenH);
         if (bombScreen.onScreen) {
             const float halfW = plantedBomb ? 14.0f : 15.0f;
             const float halfH = plantedBomb ? 12.0f : 11.0f;
@@ -86,6 +89,7 @@ if (g::espEnabled && g::espBombInfo && (bombState.planted || bombState.dropped))
     }
 
     if (hasScreenBox) {
+        bombWorldBoxDrawn = true;
         drawList->AddRect(
             ImVec2(boxMin.x - 1.0f, boxMin.y - 1.0f),
             ImVec2(boxMax.x + 1.0f, boxMax.y + 1.0f),

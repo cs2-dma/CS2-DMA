@@ -107,10 +107,11 @@
             bool queuedNodes = false;
             for (int resolvedIdx = 0; resolvedIdx < playerResolvedSlotCount; ++resolvedIdx) {
                 const int i = playerResolvedSlots[resolvedIdx];
-                if (!repairAttempted[i] || !coreReadCompleted(i) ||
+                if (!repairAttempted[i] || coreReadPlausible[i] ||
+                    (coreReadMissingFields(i) & ~uint16_t{8u}) != 0u ||
                     esp::data::ResolveCoreRejectionReason(teamLooksValid(teams[i]),
-                        healths[i], armors[i], lifeStates[i], isValidWorldPos(positions[i])) !=
-                        esp::data::CoreRejectionReason::Position)
+                        healths[i], armors[i], lifeStates[i], true) !=
+                        esp::data::CoreRejectionReason::None)
                     continue;
                 auto& repair = repairs[i];
                 mem.AddScatterReadRequest(handle, pawns[i] + ofs.C_BaseEntity_m_pGameSceneNode,

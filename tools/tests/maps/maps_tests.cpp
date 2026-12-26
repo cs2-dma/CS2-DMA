@@ -56,6 +56,10 @@ int main()
     const auto* vertigo = radar::FindMapByName("de_vertigo");
     check(mirage && mirage->originX == -3230 && mirage->originY == 1713 && mirage->scale == 5);
     check(vertigo && vertigo->originX == -3168 && vertigo->originY == 1762 && vertigo->scale == 4);
+    const auto* cobblestone = radar::FindMapByName("maps/de_cbble.vpk");
+    check(cobblestone && cobblestone->displayName == "Cobblestone" &&
+        cobblestone->originX == -3615 && cobblestone->originY == 2712 &&
+        cobblestone->scale == 4.724792 && cobblestone->radarImage == "/data/de_cbble/radar.webp");
     std::vector<radar::MapDefinition> parsed;
     check(!AppendMapsFromJson({{"maps",nlohmann::json::array({{{"name",nullptr}},{{"name","invalid"},{"display_name",3},{"dynamic","yes"}}})}},parsed));
     const auto manifest = nlohmann::json::parse(radar::BuildMapsJson());

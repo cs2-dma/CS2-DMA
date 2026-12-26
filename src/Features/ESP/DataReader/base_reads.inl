@@ -60,11 +60,18 @@
     uint32_t weaponC4DropTick = 0;
     uint8_t weaponC4CanBePickedUp = 0;
     bool weaponC4CanBePickedUpKnown = false;
+    bool weaponC4HasSceneParent = false;
     bool weaponC4RecentDropTickEdge = false;
     bool weaponC4RecentOwnerAttach = false;
     bool weaponC4DetachedCurrent = false;
     bool weaponC4PosValid = false;
+    bool weaponC4RootFresh = false;
+    int32_t weaponC4VecSize = 0;
+    bool weaponC4VecSizeValid = false;
     char liveMapNameRaw[64] = {};
+    constexpr int kBaseEntityListBlockProbeCount = 16;
+    uintptr_t baseEntityListBlocks[kBaseEntityListBlockProbeCount] = {};
+    int baseEntityListBlockCount = 0;
 
     auto sanitizePointer = [&](uintptr_t value) -> uintptr_t {
         return isLikelyGamePointer(value) ? value : 0;
@@ -128,6 +135,7 @@
     static uintptr_t s_cbpLocalPawn = 0;
     static uintptr_t s_cbpLocalController = 0;
     static uintptr_t s_cbpGameRules = 0;
+    static uint64_t s_lastGameRulesReadUs = 0;
     static uintptr_t s_cbpGlobalVars = 0;
     static uintptr_t s_cbpSensPtr = 0;
     static uintptr_t s_cbpPlantedC4 = 0;
@@ -168,6 +176,9 @@
     static uint64_t s_lastLiveMapNameRefreshUs = 0;
     static std::string s_cachedLiveMapKey;
     static size_t s_currentTimeCandidateIndex = static_cast<size_t>(-1);
+    static size_t s_gameTimeResyncIndex = static_cast<size_t>(-1);
+    static float s_gameTimeResyncValue = 0.0f;
+    static uint8_t s_gameTimeResyncAdvanceCount = 0;
     auto resetMissingHierarchyRecovery = [&]() {
         s_entityHierarchyMissing = false;
         s_entityHierarchyMissingStreak = 0;
@@ -195,6 +206,7 @@
                 sample = {};
             s_cbpLocalPawn = 0; s_cbpLocalController = 0;
             s_cbpGameRules = 0; s_cbpGlobalVars = 0; s_cbpSensPtr = 0;
+            s_lastGameRulesReadUs = 0;
             s_cbpPlantedC4 = 0;
             s_cachedAimPunchServices = 0;
             s_cachedBombPlantedByRules = false;
@@ -232,6 +244,9 @@
             s_lastLiveMapNameRefreshUs = 0;
             s_cachedLiveMapKey.clear();
             s_currentTimeCandidateIndex = static_cast<size_t>(-1);
+            s_gameTimeResyncIndex = static_cast<size_t>(-1);
+            s_gameTimeResyncValue = 0.0f;
+            s_gameTimeResyncAdvanceCount = 0;
         }
     }
     {
@@ -296,7 +311,13 @@
         uintptr_t rawEntityList = 0, rawLocalPawn = 0, rawLocalController = 0;
         uintptr_t rawGameRules = 0, rawGlobalVars = 0;
         uintptr_t rawPlantedC4 = 0, rawWeaponC4 = 0, rawSensPtr = 0;
+        int32_t rawWeaponC4VecSize = 0;
+        int32_t rawWeaponC4VecAlloc = 0;
         DWORD rootBytesRead[8] = {};
+        DWORD weaponC4VecSizeBytesRead = 0;
+        DWORD weaponC4VecAllocBytesRead = 0;
+        uintptr_t rawEntityListBlocks[kBaseEntityListBlockProbeCount] = {};
+        DWORD rawEntityListBlocksBytesRead = 0;
         DWORD rawListEntryBytesRead = 0, highestEntityBytesRead = 0;
         DWORD liveSensitivityBytesRead = 0;
         DWORD minimapMinsBytesRead = 0, minimapMaxsBytesRead = 0;
@@ -360,8 +381,13 @@
             mem.AddScatterReadRequest(handle, g::clientBase + ofs.dwGlobalVars, &rawGlobalVars, sizeof(rawGlobalVars), &rootBytesRead[4]);
         if (engineMatchLikeBase && ofs.dwPlantedC4 > 0)
             mem.AddScatterReadRequest(handle, g::clientBase + ofs.dwPlantedC4, &rawPlantedC4, sizeof(rawPlantedC4), &rootBytesRead[5]);
-        if (engineMatchLikeBase && ofs.dwWeaponC4 > 0)
+        if (engineMatchLikeBase && ofs.dwWeaponC4 > 0) {
             mem.AddScatterReadRequest(handle, g::clientBase + ofs.dwWeaponC4, &rawWeaponC4, sizeof(rawWeaponC4), &rootBytesRead[6]);
+            if (ofs.dwWeaponC4 >= 8 && (s_cachedBombDroppedByRules || s_bombState.dropped)) {
+                mem.AddScatterReadRequest(handle, g::clientBase + ofs.dwWeaponC4 - 8, &rawWeaponC4VecSize, sizeof(rawWeaponC4VecSize), &weaponC4VecSizeBytesRead);
+                mem.AddScatterReadRequest(handle, g::clientBase + ofs.dwWeaponC4 + 8, &rawWeaponC4VecAlloc, sizeof(rawWeaponC4VecAlloc), &weaponC4VecAllocBytesRead);
+            }
+        }
         if (ofs.dwSensitivity > 0)
             mem.AddScatterReadRequest(handle, g::clientBase + ofs.dwSensitivity, &rawSensPtr, sizeof(rawSensPtr), &rootBytesRead[7]);
         if (viewFallbackRefreshDue && ofs.dwViewMatrix > 0) {
@@ -386,7 +412,7 @@
         
         const bool hasCachedPointers = s_cachedEntityList != 0;
         if (hasCachedPointers) {
-            mem.AddScatterReadRequest(handle, s_cachedEntityList + 0x10, &rawListEntry, sizeof(rawListEntry), &rawListEntryBytesRead);
+            mem.AddScatterReadRequest(handle, s_cachedEntityList + 0x10, rawEntityListBlocks, sizeof(rawEntityListBlocks), &rawEntityListBlocksBytesRead);
             if (highestEntityRefreshDue && ofs.dwGameEntitySystem_highestEntityIndex > 0)
                 mem.AddScatterReadRequest(handle, s_cachedEntityList + static_cast<uintptr_t>(ofs.dwGameEntitySystem_highestEntityIndex), &highestEntityIndex, sizeof(highestEntityIndex), &highestEntityBytesRead);
         }
@@ -503,6 +529,8 @@
         // generic pointer hold must not revive an entity from the last round.
         plantedC4Entity = engineMatchLikeBase ? s_basePointerSamples[5].Resolve(rawPlantedC4, rootBytesRead[5], baseNowUs, false) : 0;
         weaponC4Entity = engineMatchLikeBase ? s_basePointerSamples[6].Resolve(rawWeaponC4, rootBytesRead[6], baseNowUs, false) : 0;
+        weaponC4RootFresh = engineMatchLikeBase &&
+            app::memory_address::IsCompleteGamePointerSample(rawWeaponC4, rootBytesRead[6]);
         sensPtr = s_basePointerSamples[7].Resolve(rawSensPtr, rootBytesRead[7], baseNowUs);
 
         const bool pointersChanged =
@@ -539,6 +567,8 @@
             localPawnHealthBytesRead = localPawnLifeStateBytesRead = 0;
             liveLocalTeamBytesRead = localControllerTeamBytesRead = 0;
             localControllerPawnHandleBytesRead = localFovSensitivityBytesRead = 0;
+            memset(rawEntityListBlocks, 0, sizeof(rawEntityListBlocks));
+            rawEntityListBlocksBytesRead = 0;
             rawListEntryBytesRead = highestEntityBytesRead = 0;
             minimapMinsBytesRead = minimapMaxsBytesRead = 0;
             liveSensitivityBytesRead = aimPunchServicesBytesRead = 0;
@@ -565,7 +595,7 @@
             memset(currentTimeCandidateReadBytes, 0, sizeof(currentTimeCandidateReadBytes));
 
             if (entityList) {
-                mem.AddScatterReadRequest(handle, entityList + 0x10, &rawListEntry, sizeof(rawListEntry), &rawListEntryBytesRead);
+                mem.AddScatterReadRequest(handle, entityList + 0x10, rawEntityListBlocks, sizeof(rawEntityListBlocks), &rawEntityListBlocksBytesRead);
                 if (highestEntityRefreshForced && ofs.dwGameEntitySystem_highestEntityIndex > 0)
                     mem.AddScatterReadRequest(handle, entityList + static_cast<uintptr_t>(ofs.dwGameEntitySystem_highestEntityIndex), &highestEntityIndex, sizeof(highestEntityIndex), &highestEntityBytesRead);
             }
@@ -669,11 +699,41 @@
         if (!localAimPunchValid)
             localAimPunch = {};
 
+        rawListEntry = rawEntityListBlocks[0];
+        rawListEntryBytesRead =
+            rawEntityListBlocksBytesRead >= sizeof(rawListEntry)
+                ? static_cast<DWORD>(sizeof(rawListEntry))
+                : 0u;
         listEntry = rawListEntryBytesRead == sizeof(rawListEntry)
             ? sanitizePointer(rawListEntry) : 0;
         if (highestEntityBytesRead != sizeof(highestEntityIndex))
             highestEntityIndex = entityList == s_cachedEntityList
                 ? std::max(0, s_highestEntityIdxStat.load(std::memory_order_relaxed)) : 0;
+        if (rawEntityListBlocksBytesRead >= sizeof(uintptr_t)) {
+            const int readableBlocks = static_cast<int>(
+                (std::min)(
+                    static_cast<size_t>(kBaseEntityListBlockProbeCount),
+                    static_cast<size_t>(rawEntityListBlocksBytesRead) / sizeof(uintptr_t)));
+            int highestAllocatedBlock = -1;
+            baseEntityListBlockCount = readableBlocks;
+            for (int b = 0; b < readableBlocks; ++b) {
+                baseEntityListBlocks[b] = sanitizePointer(rawEntityListBlocks[b]);
+                if (baseEntityListBlocks[b] != 0)
+                    highestAllocatedBlock = b;
+            }
+            highestEntityIndex = esp::data::ExpandHighestEntityIndexForAllocatedBlocks(
+                highestEntityIndex,
+                highestAllocatedBlock,
+                kMaxTrackedWorldEntities);
+        }
+        weaponC4VecSizeValid =
+            engineMatchLikeBase &&
+            weaponC4VecSizeBytesRead == sizeof(rawWeaponC4VecSize) &&
+            weaponC4VecAllocBytesRead == sizeof(rawWeaponC4VecAlloc) &&
+            esp::data::IsValidWeaponC4UtlVectorHeader(
+                rawWeaponC4VecSize,
+                rawWeaponC4VecAlloc);
+        weaponC4VecSize = weaponC4VecSizeValid ? rawWeaponC4VecSize : 0;
         if (localControllerPawnHandleBytesRead != sizeof(localControllerPawnHandle))
             localControllerPawnHandle = 0;
         if (localFovSensitivityBytesRead != sizeof(localFovSensitivityAdjust))
@@ -699,18 +759,20 @@
                 bombDroppedFlagBytesRead,
                 sizeof(bombDroppedFlag));
         const bool gameRulesReadOk =
-            gameRules != 0 &&
-            baseScatterOk &&
-            (!pointersChanged || dependentScatterOk) &&
-            bombRuleFieldsReadComplete;
+            esp::data::IsGameRulesReadComplete(
+                gameRules, gameRulesReadSource, bombRuleFieldsReadComplete);
         if (gameRulesReadOk) {
             if (ofs.C_CSGameRules_m_bBombPlanted > 0)
                 bombPlantedByRules = bombPlantedFlag != 0;
             if (ofs.C_CSGameRules_m_bBombDropped > 0)
                 bombDroppedByRules = bombDroppedFlag != 0;
-        } else if (engineMatchLikeBase && gameRules) {
+        } else if (esp::data::ShouldHoldGameRulesReadGap(engineMatchLikeBase,
+                       gameRules, s_cbpGameRules, s_lastGameRulesReadUs, baseNowUs)) {
             bombPlantedByRules = s_cachedBombPlantedByRules;
             bombDroppedByRules = s_cachedBombDroppedByRules;
+        } else {
+            bombPlantedByRules = false;
+            bombDroppedByRules = false;
         }
         const bool minimapReadComplete =
             minimapMinsBytesRead == sizeof(minimapMins) &&
@@ -761,6 +823,9 @@
             currentGameTimeSampleUs = currentGameTimeFresh ? baseNowUs : 0;
             if (gameTimeSelection.acceptedRaw) {
                 s_currentTimeCandidateIndex = gameTimeSelection.candidateIndex;
+                s_gameTimeResyncIndex = static_cast<size_t>(-1);
+                s_gameTimeResyncValue = 0.0f;
+                s_gameTimeResyncAdvanceCount = 0;
                 const bool firstStableGameTime =
                     !std::isfinite(s_lastStableGameTime) ||
                     s_lastStableGameTime < 1.0f ||
@@ -773,6 +838,47 @@
                     s_lastStableGameTimeUs = baseNowUs;
                 } else if (currentGameTime > s_lastStableGameTime) {
                     s_lastStableGameTime = currentGameTime;
+                }
+            } else if (s_lastStableGameTimeUs > 0 &&
+                       baseNowUs >= s_lastStableGameTimeUs &&
+                       (baseNowUs - s_lastStableGameTimeUs) >= 500000u) {
+                // Recover from a sustained server clock reset (e.g. warmup->live
+                // or mp_restartgame) or >30s stall once a plausible candidate
+                // advances monotonically across consecutive samples.
+                const size_t resyncIndex =
+                    s_currentTimeCandidateIndex < std::size(currentTimeCandidateValues)
+                        ? s_currentTimeCandidateIndex
+                        : 0u;
+                const float candidateValue = currentTimeCandidateValues[resyncIndex];
+                const bool candidatePlausible =
+                    std::isfinite(candidateValue) &&
+                    candidateValue >= 1.0f &&
+                    candidateValue <= 100000.0f;
+                if (candidatePlausible) {
+                    if (s_gameTimeResyncIndex == resyncIndex &&
+                        candidateValue >= s_gameTimeResyncValue - 0.05f &&
+                        candidateValue <= s_gameTimeResyncValue + 0.50f) {
+                        if (candidateValue > s_gameTimeResyncValue + 0.0001f) {
+                            s_gameTimeResyncValue = candidateValue;
+                            if (s_gameTimeResyncAdvanceCount < 3u)
+                                ++s_gameTimeResyncAdvanceCount;
+                        }
+                    } else {
+                        s_gameTimeResyncIndex = resyncIndex;
+                        s_gameTimeResyncValue = candidateValue;
+                        s_gameTimeResyncAdvanceCount = 1u;
+                    }
+                    if (s_gameTimeResyncAdvanceCount >= 3u) {
+                        currentGameTime = candidateValue;
+                        currentGameTimeFresh = true;
+                        currentGameTimeSampleUs = baseNowUs;
+                        s_currentTimeCandidateIndex = resyncIndex;
+                        s_lastStableGameTime = candidateValue;
+                        s_lastStableGameTimeUs = baseNowUs;
+                        s_gameTimeResyncIndex = static_cast<size_t>(-1);
+                        s_gameTimeResyncValue = 0.0f;
+                        s_gameTimeResyncAdvanceCount = 0;
+                    }
                 }
             }
         }
@@ -791,6 +897,7 @@
             s_cachedBombDroppedByRules = false;
             s_bombPlantedRulesFalseStreak = 0;
             s_bombDroppedRulesFalseStreak = 0;
+            s_lastGameRulesReadUs = 0;
         }
 
         const auto gameRulesWarmupState =
@@ -861,8 +968,8 @@
             // unavailable; Target and ESP player tracking must keep running.
 
             const bool canFallbackToCachedGameRules =
-                s_cbpGameRules != 0 &&
-                s_cbpGameRules != gameRules;
+                esp::data::ShouldHoldGameRulesReadGap(engineMatchLikeBase,
+                    gameRules, s_cbpGameRules, s_lastGameRulesReadUs, baseNowUs);
             gameRules = canFallbackToCachedGameRules ? s_cbpGameRules : 0;
             minimapMins = canFallbackToCachedGameRules ? s_minimapMins : Vector3{};
             minimapMaxs = canFallbackToCachedGameRules ? s_minimapMaxs : Vector3{};
@@ -876,9 +983,8 @@
             s_gameRulesSanityFailureSinceUs = 0;
         }
 
-        if (!engineMatchLikeBase ||
-            !gameRules ||
-            gameRules != s_bombRoundCounterGameRules) {
+        if (esp::data::ShouldResetBombRoundCounter(
+                engineMatchLikeBase, gameRules, s_bombRoundCounterGameRules)) {
             s_bombRoundCounterGameRules = gameRules;
             s_bombRoundCounterTracker.Reset();
         }
@@ -910,7 +1016,14 @@
             s_bombRoundCounterTracker.DiscardPending();
         }
 
-        if (gameRulesReadOk && gameRules && gameRulesCoreSane) {
+        if (gameRulesReadOk && gameRules && gameRulesCoreSane && gameRulesReadSource == gameRules) {
+            if (gameRules != s_cbpGameRules) {
+                s_cachedBombPlantedByRules = false;
+                s_cachedBombDroppedByRules = false;
+                s_bombPlantedRulesFalseStreak = 0;
+                s_bombDroppedRulesFalseStreak = 0;
+            }
+            s_lastGameRulesReadUs = baseNowUs;
             const auto plantedSignal =
                 esp::data::SelectStableBombRuleSignal(
                     bombPlantedByRules,

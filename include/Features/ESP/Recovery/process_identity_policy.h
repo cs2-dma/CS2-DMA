@@ -33,8 +33,13 @@ namespace esp::recovery
         uint32_t observedPid,
         uint64_t nowUs,
         uint32_t requiredSamples = kProcessIdentityConfirmationSamples,
-        uint64_t minimumAgeUs = kProcessIdentityConfirmationAgeUs)
+        uint64_t minimumAgeUs = kProcessIdentityConfirmationAgeUs,
+        bool observationValid = true)
     {
+        if (!observationValid) {
+            ResetProcessIdentityCandidate(tracker);
+            return ProcessIdentityDecision::PendingConfirmation;
+        }
         if (trackedPid != 0 && observedPid == trackedPid) {
             ResetProcessIdentityCandidate(tracker);
             return ProcessIdentityDecision::Stable;

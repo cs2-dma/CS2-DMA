@@ -50,6 +50,9 @@ struct RuntimeStats {
     double broadcastUsAvg = 0.0;
     uint64_t coalescedFrames = 0;
     uint64_t droppedFramesSlowClient = 0;
+    uint64_t keepAliveReuses = 0;
+    uint32_t activeHttpConnections = 0;
+    uint32_t activeDiagStreams = 0;
     std::string activeMap;
     std::string statusText;
 };
@@ -85,9 +88,26 @@ private:
         std::vector<std::string> originAllowlist;
     };
 
+    enum class HttpAction : uint8_t {
+        SendAndClose = 0,
+        SendAndKeepAlive,
+        HandedOff,
+        StartDiagStream,
+    };
+
+    struct HttpDispatchResult {
+        HttpAction action = HttpAction::SendAndClose;
+        std::string wireResponse;
+        uint64_t diagIntervalMs = 300;
+    };
+
     void WorkerLoop();
+    void WakePublisher();
     void ServerLoop();
-    bool HandleHttpClient(uintptr_t socketHandle, bool* keepOpen);
+    HttpDispatchResult DispatchHttpRequest(
+        uintptr_t socketHandle,
+        const std::string& rawRequest,
+        uint32_t requestsServedOnConn);
     void BroadcastLivePayload(const std::string& payloadJsonV1, const std::string& payloadJsonV2);
     void CloseStreamClients();
     void CloseWebSocketClients();
@@ -121,11 +141,13 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable listenerCv_;
+    std::condition_variable payloadCv_;
     std::jthread worker_;
     std::jthread serverThread_;
     std::atomic<bool> running_{ false };
     std::atomic<uintptr_t> listenSocket_{ 0 };
-    std::atomic<uint16_t> requestedPort_{ 0 };
+    std::atomic<uint64_t> listenerRevision_{ 0 };
     mutable std::mutex streamMutex_;
     std::vector<StreamClient> streamClients_;
     std::atomic<uint64_t> streamGeneration_{ 0 };
@@ -138,10 +160,12 @@ private:
     bool hasSnapshot_ = false;
     uint64_t snapshotReceivedMs_ = 0;
     uint64_t snapshotVersion_ = 0;
-    std::string latestPayloadJson_;
-    std::string latestPayloadJsonV2_;
+    std::shared_ptr<const std::string> latestPayloadJson_;
+    std::shared_ptr<const std::string> latestPayloadJsonV2_;
     uint64_t latestPayloadVersion_ = 0;
     uint64_t legacyPayloadDemandUntilMs_ = 0;
+    uint64_t livePollDemandUntilMs_ = 0;
+    bool publisherWake_ = false;
     uint64_t bytesOutWindowMs_ = 0;
     uint64_t bytesOutWindowBytes_ = 0;
 
@@ -152,7 +176,6 @@ WEBRadar& Instance();
 void Initialize();
 void Shutdown();
 void ApplySettingsFromGlobals();
-void CaptureFromEsp();
 RuntimeStats GetRuntimeStats();
 bool HasActiveConsumers();
 

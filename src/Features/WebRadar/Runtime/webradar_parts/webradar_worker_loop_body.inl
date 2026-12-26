@@ -7,13 +7,22 @@
     int nextWaitMs = cfg::kMinRealtimeIntervalMs;
     uint64_t lastBroadcastPayloadVersion = 0;
     uint64_t lastPublishedSnapshotVersion = 0;
+    uint64_t lastCapturedPublishCount = 0;
     uint64_t lastSeenSettingsVersion = 0;
     bool lastPublishedSnapshotExpired = false;
     std::string lastPublishedLanguageCode;
     uint64_t lastPublishMs = 0;
     uint64_t earliestPublishMs = 0;
+    bool idle = false;
+    struct DynamicOverviewState {
+        bool valid = false;
+        float x = 0.0f;
+        float y = 0.0f;
+        float scale = 0.0f;
+    };
     std::string dynamicOverviewMap;
-    nlohmann::json cachedDynamicOverview;
+    uint64_t lastSceneSerial = 0;
+    DynamicOverviewState cachedDynamicOverview;
     constexpr uint32_t kPlayerFlagDead = 1u << 0;
     constexpr uint32_t kPlayerFlagScoped = 1u << 1;
     constexpr uint32_t kPlayerFlagFlashed = 1u << 2;
@@ -107,7 +116,43 @@
         lastBroadcastPayloadVersion = payloadVersion;
     };
 
+    // Worker-owned scratch space. Only completed, immutable frames are shared.
+    std::string compactPlayers;
+    std::string compactBomb;
+    std::string compactWorld;
+    compactWorld.reserve(128);
+    const std::string noLegacyPayload;
     while (running_.load(std::memory_order_relaxed)) {
+        const bool remoteDemand = remote::HasActiveConsumerDemand();
+        if (!remoteDemand && !HasActiveConsumers()) {
+            std::unique_lock lock(mutex_);
+            if (publisherWake_) {
+                publisherWake_ = false;
+                continue;
+            }
+            if (!idle) {
+                idle = true;
+                lastPublishMs = earliestPublishMs = lastPublishedSnapshotVersion = 0;
+                lastPublishedLanguageCode.clear();
+                const auto now = UnixNowMs();
+                latestPayloadJson_ = std::make_shared<std::string>(BuildFallbackLiveJson("unknown", now));
+                latestPayloadJsonV2_ = std::make_shared<std::string>(BuildFallbackLiveJsonV2("unknown", now));
+                hasSnapshot_ = false;
+                stats_.sendHz = stats_.targetHz = stats_.bytesOutPerSec = 0.0;
+                bytesOutWindowMs_ = bytesOutWindowBytes_ = 0;
+                stats_.activeMap.clear();
+                stats_.lastPayloadRows = stats_.lastPayloadBytes = 0;
+                stats_.lastLegacyPayloadBytes = stats_.lastCompactPayloadBytes = 0;
+                if (stats_.serverListening) stats_.statusText = "Server listening, waiting for clients";
+            }
+            const auto version = settingsVersion_;
+            cv_.wait_for(lock, std::chrono::milliseconds(250), [&] {
+                return !running_.load(std::memory_order_relaxed) || publisherWake_ || settingsVersion_ != version;
+            });
+            continue;
+        }
+        const bool resumed = idle;
+        idle = false;
         SettingsSnapshot settings = {};
         static thread_local esp::WebRadarSnapshot snapshot;
         static const esp::WebRadarSnapshot emptySnapshot;
@@ -121,17 +166,33 @@
             std::unique_lock<std::mutex> lock(mutex_);
             const uint64_t waitNowMs = MonotonicNowMs();
             const bool publishThrottleActive = earliestPublishMs > waitNowMs;
+            const int waitCapMs = (settings_.enabled || remoteDemand) && !hasSnapshot_
+                ? cfg::kMinRealtimeIntervalMs : 250;
             const int waitMs = publishThrottleActive
                 ? std::clamp(static_cast<int>(earliestPublishMs - waitNowMs), 1, cfg::kMaxRealtimeIntervalMs)
                 : std::clamp(nextWaitMs, 1, cfg::kMaxRealtimeIntervalMs);
-            cv_.wait_for(lock, std::chrono::milliseconds(std::min(waitMs, 250)), [this, lastSeenSettingsVersion, lastPublishedSnapshotVersion, publishThrottleActive] {
-                return !running_.load(std::memory_order_relaxed) ||
+            cv_.wait_for(lock, std::chrono::milliseconds(std::min(waitMs, waitCapMs)), [this, lastSeenSettingsVersion, lastPublishedSnapshotVersion, publishThrottleActive, resumed] {
+                return resumed || publisherWake_ || !running_.load(std::memory_order_relaxed) ||
                     settingsVersion_ != lastSeenSettingsVersion ||
                     (!publishThrottleActive && hasSnapshot_ && snapshotVersion_ != lastPublishedSnapshotVersion);
             });
 
             if (!running_.load(std::memory_order_relaxed))
                 break;
+            publisherWake_ = false;
+
+            if (settings_.enabled || remoteDemand) {
+                lock.unlock();
+                const uint64_t publishCount = esp::GetPublishCount();
+                if (publishCount != 0 && publishCount != lastCapturedPublishCount &&
+                    esp::GetWebRadarSnapshot(&snapshot)) {
+                    lastCapturedPublishCount = publishCount;
+                    UpdateSnapshot(snapshot);
+                }
+                lock.lock();
+            } else {
+                lastCapturedPublishCount = 0;
+            }
 
             settings = settings_;
             settingsVersion = settingsVersion_;
@@ -149,9 +210,12 @@
                     const uint64_t elapsedMs = receivedNowMs >= snapshotReceivedMs_
                         ? receivedNowMs - snapshotReceivedMs_ : 0;
                     const uint64_t captureMs = snapshot.captureTickMs + elapsedMs;
+                    const uint64_t sceneSerial = snapshot.sceneSerial;
                     snapshot = emptySnapshot;
                     snapshot.localPos = {NAN, NAN, NAN};
                     snapshot.captureTickMs = captureMs;
+                    snapshot.sceneSerial = sceneSerial;
+                    snapshot.sceneState = esp::WebRadarSceneState::Stale;
                 }
             }
         }
@@ -167,6 +231,15 @@
         const uint64_t unixNowMs = UnixNowMs();
         nextWaitMs = std::clamp(settings.intervalMs, cfg::kMinRealtimeIntervalMs, cfg::kMaxRealtimeIntervalMs);
         const bool publishEnabled = settings.enabled || remote::HasActiveConsumerDemand();
+        if (snapshot.sceneSerial != lastSceneSerial) {
+            lastSceneSerial = snapshot.sceneSerial;
+            stickyMapName.clear();
+            stickyMapStampMs = 0;
+            dynamicOverviewMap.clear();
+            cachedDynamicOverview = {};
+        }
+        const char* sceneState = snapshot.sceneState == esp::WebRadarSceneState::Active
+            ? "active" : snapshot.sceneState == esp::WebRadarSceneState::Stale ? "stale" : "idle";
 
         bool snapshotHasLiveEntities = false;
         if (hasSnapshot) {
@@ -176,7 +249,7 @@
                 snapshot.worldMarkerCount > 0;
             if (!snapshotHasLiveEntities) {
                 for (const auto& player : snapshot.players) {
-                    if (player.valid && IsFiniteVec(player.position)) {
+                    if (HasPlayerRosterData(player)) {
                         snapshotHasLiveEntities = true;
                         break;
                     }
@@ -198,7 +271,8 @@
         }
         const bool stickyMapEligible =
             hasSnapshot &&
-            (snapshot.hasMinimapBounds || snapshotHasLiveEntities);
+            (snapshot.hasMinimapBounds || snapshotHasLiveEntities ||
+             snapshot.sceneState == esp::WebRadarSceneState::Stale);
         if ((mapName.empty() || mapName == "unknown") &&
             stickyMapEligible &&
             !stickyMapName.empty() &&
@@ -248,10 +322,11 @@
                 nextWaitMs = cfg::kMinRealtimeIntervalMs;
                 continue;
             }
-            const std::string payloadJson = hasLegacyConsumers ? BuildFallbackLiveJson(mapName, unixNowMs) : std::string();
-            const std::string payloadJsonV2 = BuildFallbackLiveJsonV2(mapName, unixNowMs);
-            const size_t legacyPayloadBytes = payloadJson.size();
-            const size_t compactPayloadBytes = payloadJsonV2.size();
+            const auto fallbackLegacy = hasLegacyConsumers
+                ? std::make_shared<const std::string>(BuildFallbackLiveJson(mapName, unixNowMs)) : nullptr;
+            const auto fallbackCompact = std::make_shared<const std::string>(BuildFallbackLiveJsonV2(mapName, unixNowMs));
+            const size_t legacyPayloadBytes = fallbackLegacy ? fallbackLegacy->size() : 0;
+            const size_t compactPayloadBytes = fallbackCompact->size();
             const size_t payloadBytes = compactPayloadBytes;
             uint64_t currentPayloadVersion = 0;
             {
@@ -264,9 +339,9 @@
                 stats_.avgPayloadBytes = Ema(stats_.avgPayloadBytes, static_cast<double>(payloadBytes), 0.08);
                 stats_.maxPayloadBytes = std::max(stats_.maxPayloadBytes, payloadBytes);
                 stats_.targetHz = 1000.0 / static_cast<double>(cfg::kFallbackPublishIntervalMs);
-                if (hasLegacyConsumers)
-                    latestPayloadJson_ = payloadJson;
-                latestPayloadJsonV2_ = payloadJsonV2;
+                if (fallbackLegacy)
+                    latestPayloadJson_ = fallbackLegacy;
+                latestPayloadJsonV2_ = fallbackCompact;
                 currentPayloadVersion = ++latestPayloadVersion_;
                 stats_.statusText = stats_.serverListening
                     ? (settings.enabled ? "Server listening, waiting for ESP snapshot" : "Server listening, WEBRadar disabled")
@@ -274,8 +349,8 @@
             }
             lastPublishMs = nowMs;
             lastPublishedLanguageCode = languageCode;
-            cv_.notify_all();
-            broadcastPayloadIfChanged(currentPayloadVersion, payloadJson, payloadJsonV2);
+            payloadCv_.notify_all();
+            broadcastPayloadIfChanged(currentPayloadVersion, fallbackLegacy ? *fallbackLegacy : noLegacyPayload, *fallbackCompact);
             continue;
         }
 
@@ -296,10 +371,10 @@
         const bool buildLegacyPayload = hasLegacyConsumers;
         nlohmann::json live;
         const uint64_t captureTimeMs = snapshot.captureTickMs > 0 ? snapshot.captureTickMs : unixNowMs;
-        nlohmann::json dynamicOverview;
+        DynamicOverviewState dynamicOverview;
         if (dynamicOverviewMap != mapName || !snapshotHasLiveEntities) {
             dynamicOverviewMap = mapName;
-            cachedDynamicOverview = nullptr;
+            cachedDynamicOverview = {};
         }
         if (const auto* definition = radar::FindMapByName(mapName);
                 (definition && definition->dynamic) || mapName.starts_with("dynamic_")) {
@@ -319,19 +394,24 @@
                 minY = std::floor((minY - 256.0f) / 512.0f) * 512.0f;
                 maxX = std::ceil((maxX + 256.0f) / 512.0f) * 512.0f;
                 maxY = std::ceil((maxY + 256.0f) / 512.0f) * 512.0f;
-                if (cachedDynamicOverview.is_object()) {
-                    const float previousX = cachedDynamicOverview["x"].get<float>();
-                    const float previousY = cachedDynamicOverview["y"].get<float>();
-                    const float previousSpan = cachedDynamicOverview["scale"].get<float>() * 1024.0f;
+                if (cachedDynamicOverview.valid) {
+                    const float previousX = cachedDynamicOverview.x;
+                    const float previousY = cachedDynamicOverview.y;
+                    const float previousSpan = cachedDynamicOverview.scale * 1024.0f;
                     minX = std::min(minX, previousX); maxX = std::max(maxX, previousX + previousSpan);
                     minY = std::min(minY, previousY - previousSpan); maxY = std::max(maxY, previousY);
                 }
             }
             const float span = std::max({maxX-minX, maxY-minY, 2048.0f});
             if (std::isfinite(minX) && std::isfinite(maxX) && std::isfinite(minY) && std::isfinite(maxY) &&
-                span > 128.0f && span < 65536.0f)
-                cachedDynamicOverview = {{"x", (minX+maxX-span)*0.5f},
-                    {"y", (minY+maxY+span)*0.5f}, {"scale", span/1024.0f}};
+                span > 128.0f && span < 65536.0f) {
+                cachedDynamicOverview = {
+                    true,
+                    (minX + maxX - span) * 0.5f,
+                    (minY + maxY + span) * 0.5f,
+                    span / 1024.0f
+                };
+            }
             dynamicOverview = cachedDynamicOverview;
         }
 
@@ -339,12 +419,20 @@
             const double serverTimeMs = static_cast<double>(captureTimeMs);
             live["m_seq"] = frameSeq;
             live["m_session"] = streamSession;
+            live["m_scene"] = snapshot.sceneSerial;
+            live["m_scene_state"] = sceneState;
             live["m_ts"] = captureTimeMs;
             live["m_server_time"] = serverTimeMs;
             live["m_capture_time"] = captureTimeMs;
             live["m_language"] = languageCode;
             live["m_map"] = mapName;
-            if (!dynamicOverview.is_null()) live["m_overview"] = dynamicOverview;
+            if (dynamicOverview.valid) {
+                live["m_overview"] = {
+                    {"x", dynamicOverview.x},
+                    {"y", dynamicOverview.y},
+                    {"scale", dynamicOverview.scale}
+                };
+            }
             live["m_local_team"] = snapshot.localTeam;
             live["m_updated_at"] = unixNowMs;
             live["m_players"] = nlohmann::json::array();
@@ -353,12 +441,11 @@
                 .timestampMs = captureTimeMs
             });
         }
-        std::string compactPlayers;
+        compactPlayers.clear();
         compactPlayers.reserve(512 + snapshot.players.size() * 128);
         bool firstCompactPlayer = true;
-        std::string compactBomb = "[0,[0,0,0],0,40,0,10]";
-        std::string compactWorld;
-        compactWorld.reserve(128);
+        compactBomb.assign("[0,[0,0,0],0,40,0,10]");
+        compactWorld.clear();
         compactWorld.push_back('[');
         bool firstCompactWorld = true;
 
@@ -540,7 +627,7 @@
 
         for (size_t slot = 0; slot < snapshot.players.size(); ++slot) {
             const auto& player = snapshot.players[slot];
-            if (!player.valid || !IsFiniteVec(player.position))
+            if (!HasPlayerRosterData(player))
                 continue;
 
             const std::string playerName = SafePlayerName(player.name, sizeof(player.name));
@@ -552,11 +639,11 @@
                 row["m_color"] = static_cast<int>(slot % 6);
                 row["m_is_dead"] = (player.health <= 0);
                 row["m_eye_angle"] = player.eyeYaw;
-                row["m_position"] = {
+                row["m_position"] = IsFiniteVec(player.position) ? nlohmann::json{
                     {"x", player.position.x},
                     {"y", player.position.y},
                     {"z", player.position.z}
-                };
+                } : nlohmann::json(nullptr);
                 row["m_health"] = player.health;
                 row["m_armor"] = player.armor;
                 row["m_money"] = player.money;
@@ -582,6 +669,7 @@
                 row["m_model_name"] = TeamDefaultModelName(player.team);
                 row["m_seq"] = frameSeq;
                 row["m_ts"] = player.coreUpdatedAtUs / 1000;
+                row["m_identity"] = player.pawnHandle;
                 row["m_steam_id"] = BuildPlayerSteamId(static_cast<int>(slot));
                 row["steamid"] = row["m_steam_id"];
                 row["m_is_local"] = false;
@@ -623,20 +711,39 @@
             ++entityCount;
         }
 
-        const std::string payloadJson = buildLegacyPayload ? live.dump() : std::string();
+        const auto legacyFrame = buildLegacyPayload ? std::make_shared<const std::string>(live.dump()) : nullptr;
         std::string payloadJsonV2;
-        payloadJsonV2.reserve(128 + compactPlayers.size() + compactBomb.size() + compactWorld.size());
+        // Include the header and a comma plus up to 10 digits per ID.
+        payloadJsonV2.reserve(256 + 11 * snapshot.players.size() + compactPlayers.size() + compactBomb.size() + compactWorld.size());
         payloadJsonV2 += "{\"v\":2,\"seq\":";
         AppendJsonInt(payloadJsonV2, frameSeq);
         payloadJsonV2 += ",\"sid\":";
         AppendJsonString(payloadJsonV2, streamSession);
+        payloadJsonV2 += ",\"scene\":";
+        AppendJsonInt(payloadJsonV2, snapshot.sceneSerial);
+        payloadJsonV2 += ",\"scene_state\":";
+        AppendJsonString(payloadJsonV2, sceneState);
+        payloadJsonV2 += ",\"ids\":[0";
+        for (const auto& player : snapshot.players) {
+            payloadJsonV2.push_back(',');
+            AppendJsonInt(payloadJsonV2, player.valid ? player.pawnHandle : 0u);
+        }
+        payloadJsonV2.push_back(']');
         payloadJsonV2 += ",\"ts\":";
         AppendJsonInt(payloadJsonV2, captureTimeMs);
         payloadJsonV2 += ",\"lang\":";
         AppendJsonString(payloadJsonV2, languageCode);
         payloadJsonV2 += ",\"map\":";
         AppendJsonString(payloadJsonV2, mapName);
-        if (!dynamicOverview.is_null()) payloadJsonV2 += ",\"ov\":" + dynamicOverview.dump();
+        if (dynamicOverview.valid) {
+            payloadJsonV2 += ",\"ov\":{\"x\":";
+            AppendJsonFloat(payloadJsonV2, dynamicOverview.x);
+            payloadJsonV2 += ",\"y\":";
+            AppendJsonFloat(payloadJsonV2, dynamicOverview.y);
+            payloadJsonV2 += ",\"scale\":";
+            AppendJsonFloat(payloadJsonV2, dynamicOverview.scale);
+            payloadJsonV2.push_back('}');
+        }
         payloadJsonV2 += ",\"lt\":";
         AppendJsonInt(payloadJsonV2, snapshot.localTeam);
         payloadJsonV2 += ",\"p\":[";
@@ -646,11 +753,12 @@
         payloadJsonV2 += ",\"w\":";
         payloadJsonV2 += compactWorld;
         payloadJsonV2.push_back('}');
+        const auto compactFrame = std::make_shared<const std::string>(std::move(payloadJsonV2));
         const auto serializeEnd = std::chrono::steady_clock::now();
         const uint64_t serializeUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(serializeEnd - serializeStart).count());
-        const size_t legacyPayloadBytes = payloadJson.size();
-        const size_t compactPayloadBytes = payloadJsonV2.size();
+        const size_t legacyPayloadBytes = legacyFrame ? legacyFrame->size() : 0;
+        const size_t compactPayloadBytes = compactFrame->size();
         const size_t payloadBytes = compactPayloadBytes;
         const uint64_t previousPublishedSnapshotVersion = lastPublishedSnapshotVersion;
         const uint64_t previousPublishMs = lastPublishMs;
@@ -668,9 +776,9 @@
         uint64_t publishedPayloadVersion = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (buildLegacyPayload)
-                latestPayloadJson_ = payloadJson;
-            latestPayloadJsonV2_ = payloadJsonV2;
+            if (legacyFrame)
+                latestPayloadJson_ = legacyFrame;
+            latestPayloadJsonV2_ = compactFrame;
             publishedPayloadVersion = ++latestPayloadVersion_;
             stats_.lastUpdateUnixMs = unixNowMs;
             stats_.lastPayloadRows = entityCount;
@@ -694,7 +802,10 @@
         lastPublishedSnapshotExpired = snapshotExpired;
         lastPublishedLanguageCode = languageCode;
         lastPublishMs = nowMs;
-        earliestPublishMs = nowMs + static_cast<uint64_t>(std::max(1, nextWaitMs));
-        cv_.notify_all();
-        broadcastPayloadIfChanged(publishedPayloadVersion, payloadJson, payloadJsonV2);
+        const uint64_t publishIntervalMs = static_cast<uint64_t>(std::max(1, nextWaitMs));
+        earliestPublishMs = !publicationStateChanged && earliestPublishMs > 0 &&
+            nowMs >= earliestPublishMs && nowMs - earliestPublishMs < publishIntervalMs
+                ? earliestPublishMs + publishIntervalMs : nowMs + publishIntervalMs;
+        payloadCv_.notify_all();
+        broadcastPayloadIfChanged(publishedPayloadVersion, legacyFrame ? *legacyFrame : noLegacyPayload, *compactFrame);
     }

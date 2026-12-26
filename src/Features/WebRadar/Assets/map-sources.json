@@ -57,6 +57,15 @@
         1024
       ]
     },
+    "de_cbble": {
+      "commit": "d07a2907f5f858075e1712bfc0491c942013d981",
+      "overview": "data/radar_info/de_cbble.txt",
+      "radar": "https://raw.githubusercontent.com/MurkyYT/cs2-map-icons/d07a2907f5f858075e1712bfc0491c942013d981/images/radars/de_cbble_radar_tga.png",
+      "pixels": [
+        1024,
+        1024
+      ]
+    },
     "de_cache": {
       "overview": "data/radar_info/de_cache.txt",
       "radar": "https://raw.githubusercontent.com/MurkyYT/cs2-map-icons/55d196b3ac675f84012a343b40bb6cfddba2f943/images/radars/de_cache_radar_psd.png",

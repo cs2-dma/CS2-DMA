@@ -3,39 +3,51 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
-<meta name="theme-color" content="#07141f" />
-<title>KevqDMA WEBRadar</title>
+<meta name="theme-color" content="#0d0d10" />
+<title>KevqDMA WebRadar</title>
 <link rel="icon" type="image/png" href="./favicon.png" />
-  <link rel="stylesheet" href="./viewer.css?v=20260426e" />
+<link rel="stylesheet" href="./viewer.css?v=20261226i" />
 </head>
 <body>
+  <div id="snowfall" aria-hidden="true"></div>
   <div id="app" class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <div class="brand__title">KevqDMA WEBRadar</div>
-      </div>
-
-      <div id="connection-pill" class="connection-pill is-connecting">
-        <span class="connection-pill__dot"></span>
-        <span id="connection-text" data-i18n="Realtime connecting">Realtime connecting</span>
-      </div>
-
-      <div class="topbar__meta">
-        <span class="meta-chip"><span data-i18n="Map">Map</span> <strong id="meta-map">unknown</strong></span>
-        <span class="meta-chip">RTT <strong id="meta-rtt">--</strong></span>
+        <strong>KevqDMA</strong><span class="brand__section">WebRadar</span>
       </div>
 
       <div class="topbar__controls">
-        <button id="only-radar-launch" class="topbar-button" type="button" data-i18n="Only Radar">Only Radar</button>
+        <button id="only-radar-launch" class="topbar-button" type="button" aria-label="Only Radar" data-i18n-aria-label="Only Radar">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg>
+          <span data-i18n="Only Radar">Only Radar</span>
+        </button>
 
-        <button id="settings-toggle" class="icon-button" type="button" aria-label="Open viewer settings" data-i18n-aria-label="Open viewer settings">
+        <button id="settings-toggle" class="icon-button" type="button" aria-controls="settings-popover" aria-expanded="false" aria-label="Open viewer settings" data-i18n-aria-label="Open viewer settings">
           <img src="./assets/icons/cog.svg" alt="" />
         </button>
 
         <div id="settings-popover" class="settings-popover hidden">
           <div class="settings-popover__title" data-i18n="Radar Controls">Radar Controls</div>
           <div class="settings-popover__rows">
+            <div class="settings-section-title" data-i18n="Map camera">Map camera</div>
+            <label class="settings-select-row">
+              <span data-i18n="Camera mode">Camera mode</span>
+              <select id="setting-camera-mode">
+                <option value="north" data-i18n="North up">North up</option>
+                <option value="follow" data-i18n="Follow player">Follow player</option>
+                <option value="heading" data-i18n="Follow and rotate">Follow and rotate</option>
+              </select>
+            </label>
+            <label class="settings-select-row">
+              <span data-i18n="Follow target">Follow target</span>
+              <select id="setting-follow-player"><option value="local" data-i18n="Local player">Local player</option></select>
+            </label>
+            <div id="follow-status" class="settings-status" role="status" aria-live="polite"></div>
             <div class="settings-section-title" data-i18n="Display">Display</div>
+            <label class="settings-toggle-row snow-control">
+              <span data-i18n="Soft snow">Soft snow</span>
+              <input id="setting-snow" type="checkbox" role="switch" checked />
+            </label>
             <label class="settings-row">
               <span data-i18n="Dot Size">Dot Size</span>
               <input id="setting-dot-size" type="range" min="0.25" max="2" step="0.05" value="1" />
@@ -94,18 +106,6 @@
       </aside>
 
       <section class="radar-panel">
-        <div class="radar-panel__header">
-          <div class="radar-panel__title">
-            <span class="radar-panel__eyebrow" data-i18n="Current Map">Current Map</span>
-            <strong id="radar-map-name">UNKNOWN</strong>
-          </div>
-          <div class="radar-panel__stats">
-            <span class="meta-chip"><span data-i18n="Entities">Entities</span> <strong id="radar-entities">0</strong></span>
-            <span class="meta-chip"><span data-i18n="Feed">Feed</span> <strong data-i18n="Local">Local</strong></span>
-            <span class="meta-chip"><span data-i18n="Focus">Focus</span> <strong id="radar-focus">Tactical</strong></span>
-          </div>
-        </div>
-
         <div id="radar-stage" class="radar-stage">
           <div class="radar-stage__grid"></div>
           <div class="radar-stage__rings"></div>
@@ -117,38 +117,26 @@
           </div>
 
           <div id="radar-message" class="radar-message" data-i18n="Connected. Waiting for live entities">Connected. Waiting for live entities</div>
-          <div id="bomb-status" class="bomb-status bomb-timer hidden">
-            <div id="bomb-carrier-row" class="bomb-timer__row bomb-timer__carrier hidden">
-              <span class="bomb-timer__icon"></span>
-              <span class="bomb-timer__label" data-i18n="Carrier">Carrier</span>
-              <strong id="bomb-carrier-name" class="bomb-timer__value">---</strong>
-            </div>
-            <div id="bomb-time-row" class="bomb-timer__row">
-              <span class="bomb-timer__accent"></span>
+          <div id="bomb-status" class="bomb-status hidden" role="timer">
+            <div class="bomb-timer__row">
+              <span class="bomb-timer__icon" aria-hidden="true"></span>
               <span class="bomb-timer__label">C4</span>
               <strong id="bomb-time-left" class="bomb-timer__value">--.-s</strong>
-            </div>
-            <div id="bomb-time-bar" class="bomb-timer__bar">
-              <span id="bomb-time-progress" class="bomb-timer__fill"></span>
-            </div>
-            <div id="defuse-timer-row" class="bomb-timer__defuse hidden">
-              <div class="bomb-timer__row">
-                <span class="bomb-timer__accent bomb-timer__accent--defuse"></span>
-                <span class="bomb-timer__label" data-i18n="Defuse">Defuse</span>
-                <strong id="defuse-time-left" class="bomb-timer__value">--.-s</strong>
+              <div class="bomb-timer__bar">
+                <span id="bomb-time-progress" class="bomb-timer__fill"></span>
               </div>
-              <div class="bomb-timer__bar bomb-timer__bar--defuse">
+            </div>
+            <div id="defuse-timer-row" class="bomb-timer__row bomb-timer__defuse hidden">
+              <span class="bomb-timer__icon" aria-hidden="true"></span>
+              <span class="bomb-timer__label" data-i18n="Defuse">Defuse</span>
+              <strong id="defuse-time-left" class="bomb-timer__value">--.-s</strong>
+              <div class="bomb-timer__bar">
                 <span id="defuse-time-progress" class="bomb-timer__fill"></span>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="radar-panel__footer">
-          <span class="meta-chip meta-chip--t">T <strong id="footer-t-count">0</strong></span>
-          <span class="meta-chip meta-chip--ct">CT <strong id="footer-ct-count">0</strong></span>
-          <span class="meta-chip"><span data-i18n="Visible">Visible</span> <strong id="footer-visible-count">0</strong></span>
-        </div>
       </section>
 
       <aside class="team-panel team-panel--right">
@@ -163,6 +151,6 @@
     </main>
   </div>
 
-  <script src="./viewer.js?v=20260730a"></script>
+  <script src="./viewer.js?v=20261226h"></script>
 </body>
 </html>

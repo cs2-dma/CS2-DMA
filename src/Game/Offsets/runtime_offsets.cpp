@@ -273,6 +273,7 @@ namespace
         OffsetField{"schemas", "CBasePlayerController.m_iszPlayerName", &runtime_offsets::Values::CBasePlayerController_m_iszPlayerName},
         OffsetField{"schemas", "CPlayer_WeaponServices.m_hActiveWeapon", &runtime_offsets::Values::CPlayer_WeaponServices_m_hActiveWeapon},
         OffsetField{"schemas", "CPlayer_WeaponServices.m_hMyWeapons", &runtime_offsets::Values::CPlayer_WeaponServices_m_hMyWeapons},
+        OffsetField{"schemas", "CPlayer_WeaponServices.m_iAmmo", &runtime_offsets::Values::CPlayer_WeaponServices_m_iAmmo},
         OffsetField{"schemas", "C_BaseEntity.m_iHealth", &runtime_offsets::Values::C_BaseEntity_m_iHealth},
         OffsetField{"schemas", "C_CSPlayerPawn.m_ArmorValue", &runtime_offsets::Values::C_CSPlayerPawn_m_ArmorValue},
         OffsetField{"schemas", "C_BaseEntity.m_lifeState", &runtime_offsets::Values::C_BaseEntity_m_lifeState},
@@ -338,6 +339,7 @@ namespace
         OffsetField{"schemas", "C_Inferno.m_nFireLifetime", &runtime_offsets::Values::C_Inferno_m_nFireLifetime},
         OffsetField{"schemas", "C_Inferno.m_fireCount", &runtime_offsets::Values::C_Inferno_m_fireCount},
         OffsetField{"schemas", "C_Inferno.m_firePositions", &runtime_offsets::Values::C_Inferno_m_firePositions},
+        OffsetField{"schemas", "C_Inferno.m_bFireIsBurning", &runtime_offsets::Values::C_Inferno_m_bFireIsBurning},
         OffsetField{"schemas", "C_Inferno.m_bInPostEffectTime", &runtime_offsets::Values::C_Inferno_m_bInPostEffectTime},
         OffsetField{"schemas", "C_SmokeGrenadeProjectile.m_nSmokeEffectTickBegin", &runtime_offsets::Values::C_SmokeGrenadeProjectile_m_nSmokeEffectTickBegin},
         OffsetField{"schemas", "C_SmokeGrenadeProjectile.m_vSmokeDetonationPos", &runtime_offsets::Values::C_SmokeGrenadeProjectile_m_vSmokeDetonationPos},
@@ -526,6 +528,8 @@ namespace
 
         for (const auto& path : removablePaths)
         {
+            if (path.empty() || !path.is_absolute())
+                continue;
             const std::string key = path.lexically_normal().generic_string();
             if (!seen.insert(key).second)
                 continue;
@@ -1714,86 +1718,90 @@ namespace
         }
     }
 
-    std::string CanonicalizeTimestamp(const std::string& text)
+    std::string CanonicalizeTimestamp(std::string_view text)
     {
-        static const std::regex kTimestampRegex(
-            R"((\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:\s*(?:UTC|Z))?)");
-
-        std::smatch match;
-        if (!std::regex_search(text, match, kTimestampRegex))
+        const auto isDigit = [](char c) noexcept {
+            return c >= '0' && c <= '9';
+        };
+        if (text.size() < 19u)
             return {};
-
-        std::string fraction = match[7].matched ? match[7].str() : "";
-        if (fraction.size() < 9)
-            fraction.append(9 - fraction.size(), '0');
-        else if (fraction.size() > 9)
-            fraction.resize(9);
-
-        std::ostringstream canonical;
-        canonical << match[1].str()
-                  << match[2].str()
-                  << match[3].str()
-                  << match[4].str()
-                  << match[5].str()
-                  << match[6].str()
-                  << fraction;
-        return canonical.str();
-    }
-
-    std::string ReadOutputDirectoryTimestamp(const std::filesystem::path& directory)
-    {
-        if (directory.empty() || !std::filesystem::exists(directory))
-            return {};
-
-        const std::string infoText = ReadFileText(directory / "info.json");
-        if (!infoText.empty())
-        {
-            static const std::regex kInfoTimestampRegex(R"json("timestamp"\s*:\s*"([^"]+)")json");
-            std::smatch match;
-            if (std::regex_search(infoText, match, kInfoTimestampRegex))
-            {
-                const std::string canonical = CanonicalizeTimestamp(match[1].str());
-                if (!canonical.empty())
-                    return canonical;
+        for (size_t i = 0; i + 19u <= text.size(); ++i) {
+            if (!isDigit(text[i + 0]) || !isDigit(text[i + 1]) ||
+                !isDigit(text[i + 2]) || !isDigit(text[i + 3]) ||
+                text[i + 4] != '-' ||
+                !isDigit(text[i + 5]) || !isDigit(text[i + 6]) ||
+                text[i + 7] != '-' ||
+                !isDigit(text[i + 8]) || !isDigit(text[i + 9]) ||
+                (text[i + 10] != ' ' && text[i + 10] != 'T') ||
+                !isDigit(text[i + 11]) || !isDigit(text[i + 12]) ||
+                text[i + 13] != ':' ||
+                !isDigit(text[i + 14]) || !isDigit(text[i + 15]) ||
+                text[i + 16] != ':' ||
+                !isDigit(text[i + 17]) || !isDigit(text[i + 18])) {
+                continue;
             }
-
-            const std::string canonical = CanonicalizeTimestamp(infoText);
-            if (!canonical.empty())
-                return canonical;
+            std::string canonical;
+            canonical.reserve(23);
+            canonical.append(text.substr(i, 4));
+            canonical.append(text.substr(i + 5, 2));
+            canonical.append(text.substr(i + 8, 2));
+            canonical.append(text.substr(i + 11, 2));
+            canonical.append(text.substr(i + 14, 2));
+            canonical.append(text.substr(i + 17, 2));
+            size_t fracStart = i + 19u;
+            size_t fracLen = 0;
+            if (fracStart < text.size() && text[fracStart] == '.') {
+                ++fracStart;
+                while (fracStart + fracLen < text.size() && isDigit(text[fracStart + fracLen]))
+                    ++fracLen;
+                const size_t keep = (std::min)(fracLen, size_t{9});
+                canonical.append(text.substr(fracStart, keep));
+                if (keep < 9u)
+                    canonical.append(9u - keep, '0');
+            } else {
+                canonical.append(9u, '0');
+            }
+            return canonical;
         }
-
-        for (const char* headerFile : { "offsets.hpp", "client_dll.hpp" })
-        {
-            const std::string headerText = ReadFileText(directory / headerFile);
-            const std::string canonical = CanonicalizeTimestamp(headerText);
-            if (!canonical.empty())
-                return canonical;
-        }
-
         return {};
     }
 
-    int ReadOutputDirectoryBuildNumber(const std::filesystem::path& directory)
+    void ReadOutputDirectoryMetadata(
+        const std::filesystem::path& directory,
+        std::string& outTimestamp,
+        int& outBuildNumber)
     {
+        outTimestamp.clear();
+        outBuildNumber = 0;
         if (directory.empty() || !std::filesystem::exists(directory))
-            return 0;
+            return;
 
         const std::string infoText = ReadFileText(directory / "info.json");
-        if (infoText.empty())
-            return 0;
-
-        static const std::regex kBuildRegex(R"json("build_number"\s*:\s*(\d+))json");
-        std::smatch match;
-        if (!std::regex_search(infoText, match, kBuildRegex))
-            return 0;
-
-        try
-        {
-            return std::stoi(match[1].str());
+        if (!infoText.empty()) {
+            const json infoJson = json::parse(infoText, nullptr, false);
+            if (!infoJson.is_discarded() && infoJson.is_object()) {
+                if (const auto tsIt = infoJson.find("timestamp");
+                    tsIt != infoJson.end() && tsIt->is_string()) {
+                    outTimestamp = CanonicalizeTimestamp(tsIt->get_ref<const std::string&>());
+                }
+                if (const auto buildIt = infoJson.find("build_number");
+                    buildIt != infoJson.end() && buildIt->is_number_integer()) {
+                    const int64_t value = buildIt->get<int64_t>();
+                    if (value >= 0 && value <= (std::numeric_limits<int>::max)())
+                        outBuildNumber = static_cast<int>(value);
+                }
+            }
+            if (outTimestamp.empty())
+                outTimestamp = CanonicalizeTimestamp(infoText);
         }
-        catch (...)
-        {
-            return 0;
+
+        if (outTimestamp.empty()) {
+            for (const char* headerFile : { "offsets.hpp", "client_dll.hpp" }) {
+                const std::string headerText = ReadFileText(directory / headerFile);
+                outTimestamp = CanonicalizeTimestamp(headerText);
+                if (!outTimestamp.empty())
+                    break;
+            }
         }
     }
 
@@ -1816,8 +1824,10 @@ namespace
         candidate.hasRequiredFiles = HasRequiredOutputFiles(normalizedDirectory);
         if (candidate.hasRequiredFiles)
         {
-            candidate.timestamp = ReadOutputDirectoryTimestamp(normalizedDirectory);
-            candidate.buildNumber = ReadOutputDirectoryBuildNumber(normalizedDirectory);
+            ReadOutputDirectoryMetadata(
+                normalizedDirectory,
+                candidate.timestamp,
+                candidate.buildNumber);
         }
 
         candidates.push_back(candidate);
@@ -1990,7 +2000,9 @@ namespace
                 std::string(qualified.substr(separator + 2)),
                 field.key,
                 field.member == &runtime_offsets::Values::CNetworkViewOffsetVector_m_vecX ||
+                    field.member == &runtime_offsets::Values::CPlayer_WeaponServices_m_iAmmo ||
                     field.member == &runtime_offsets::Values::C_BasePlayerWeapon_m_pReserveAmmo ||
+                    field.member == &runtime_offsets::Values::C_Inferno_m_bFireIsBurning ||
                     field.member == &runtime_offsets::Values::CBasePlayerWeaponVData_m_iMaxClip1 ||
                     field.member == &runtime_offsets::Values::CBasePlayerWeaponVData_m_bReserveAmmoAsClips ||
                     field.member == &runtime_offsets::Values::CNetworkViewOffsetVector_m_vecY ||
@@ -2010,6 +2022,34 @@ namespace
         if (std::string_view(field->section) == "offsets")
             return result.offsets.contains(field->key);
         return result.schemas.contains(field->key);
+    }
+
+    void CollectRuntimeGlobalCoverage(
+        const runtime_offsets::resolver::Result& resolved,
+        runtime_offsets::RuntimeResolveReport& report)
+    {
+        report.resolvedOffsets = resolved.offsets.size();
+        report.expectedOffsets = resolved.expectedOffsets;
+        report.resolvedRequiredOffsets = report.expectedRequiredOffsets = 0;
+        report.missingOptionalGlobals.clear();
+        if (resolved.expectedOffsets == 0)
+            return;
+
+        for (const auto& field : kOffsetFields) {
+            if (std::string_view(field.section) != "offsets" ||
+                field.member == &runtime_offsets::Values::dwGameTypes_mapName)
+                continue;
+            const bool present = resolved.offsets.contains(field.key);
+            const bool required = std::any_of(kRequiredRemoteFields.begin(), kRequiredRemoteFields.end(),
+                [&](const RemoteField& remote) { return field.member == remote.member; });
+            if (required) {
+                ++report.expectedRequiredOffsets;
+                report.resolvedRequiredOffsets += present;
+            } else if (!present) {
+                if (!report.missingOptionalGlobals.empty()) report.missingOptionalGlobals += ", ";
+                report.missingOptionalGlobals += field.key;
+            }
+        }
     }
 
     bool ShouldClearMissingResolverFallback(
@@ -2446,11 +2486,10 @@ bool runtime_offsets::ResolveFromAttachedProcess(
             &resolveError,
             &control);
         const auto coverage = resolver::GetSchemaCoverage(schemaRequests, resolved);
-        currentReport.resolvedOffsets = resolved.offsets.size();
+        CollectRuntimeGlobalCoverage(resolved, currentReport);
         currentReport.resolvedSchemas = coverage.resolved;
         currentReport.bytesRead = resolved.bytesRead;
         currentReport.classesVisited = resolved.classesVisited;
-        currentReport.expectedOffsets = resolved.expectedOffsets;
         currentReport.expectedSchemas = coverage.expected;
         currentReport.resolvedOptionalSchemas = coverage.optionalResolved;
         currentReport.expectedOptionalSchemas = coverage.optionalExpected;
@@ -2556,9 +2595,8 @@ bool runtime_offsets::ResolveFromAttachedProcess(
         currentReport.cancelled = interrupted.Cancelled();
         currentReport.source = "runtime memory";
         const auto coverage = resolver::GetSchemaCoverage(schemaRequests, resolved);
-        currentReport.expectedOffsets = resolved.expectedOffsets;
         currentReport.expectedSchemas = coverage.expected;
-        currentReport.resolvedOffsets = resolved.offsets.size();
+        CollectRuntimeGlobalCoverage(resolved, currentReport);
         currentReport.resolvedSchemas = coverage.resolved;
         currentReport.expectedOptionalSchemas = coverage.optionalExpected;
         currentReport.resolvedOptionalSchemas = coverage.optionalResolved;

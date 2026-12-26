@@ -21,7 +21,7 @@ namespace
 void ui::tabs::radar_sections::RenderCalibrationSection(IStatusSink& statusSink)
 {
     ImGui::SetNextItemOpen(g::radarCalibrationOpen, ImGuiCond_Always);
-    const bool calibrationOpen = ImGui::CollapsingHeader(
+    const bool calibrationOpen = ui::widgets::Disclosure(
         KEVQ_TR("Calibration"),
         ImGuiTreeNodeFlags_DefaultOpen);
     g::radarCalibrationOpen = calibrationOpen;
@@ -47,7 +47,7 @@ void ui::tabs::radar_sections::RenderDisplaySection()
 
     ImGui::TextDisabled("%s", KEVQ_TR("Radar Mode"));
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-    if (ImGui::BeginCombo("##radar_mode", modeLabel)) {
+    if (ui::widgets::BeginMenuList("##radar_mode", modeLabel)) {
         const bool headingUpSelected = (g::radarMode == 0);
             if (ImGui::Selectable(KEVQ_TR("Heading-Up"), headingUpSelected))
             g::radarMode = 0;
@@ -86,12 +86,14 @@ void ui::tabs::radar_sections::RenderHudSection()
 {
     ui::widgets::SectionTitle("HUD Alignment");
     auto& hud = g::radarSettings.hud;
+    ImGui::BeginGroup();
     ui::widgets::ToggleRow("hud_manual", "Manual HUD rectangle", &hud.manual);
+    ImGui::EndGroup();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", KEVQ_TR("Automatic layout follows Settings > Screen. Manual coordinates are pixels inside the game image."));
     ImGui::TextDisabled("%s", KEVQ_TR("Radar Shape"));
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-    if (ImGui::BeginCombo("##hud_shape", KEVQ_TR(hud.shape == 1 ? "Circle" : "Square"))) {
+    if (ui::widgets::BeginMenuList("##hud_shape", KEVQ_TR(hud.shape == 1 ? "Circle" : "Square"))) {
         if (ImGui::Selectable(KEVQ_TR("Square"), hud.shape == 0)) hud.shape = 0;
         if (ImGui::Selectable(KEVQ_TR("Circle"), hud.shape == 1)) hud.shape = 1;
         ImGui::EndCombo();
@@ -109,13 +111,14 @@ void ui::tabs::radar_sections::RenderHudSection()
             [&] { ui::widgets::SliderFloatRow("hud_w", "HUD width", &hud.width, 32.0f, (std::max)(32.0f, g::gameViewport.width), "%.0f px"); },
             [&] { ui::widgets::SliderFloatRow("hud_h", "HUD height", &hud.height, 32.0f, (std::max)(32.0f, g::gameViewport.height), "%.0f px"); });
     } else {
+        ImGui::BeginGroup();
         ui::widgets::SliderFloatRow("size", "HUD size", &g::radarSize, 100.0f, 400.0f, "%.0f");
+        ImGui::EndGroup();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", KEVQ_TR("Size in 1080p reference units; follows the game image scaling."));
-        if (ImGui::TreeNode(KEVQ_TR("HUD calibration"))) {
+        if (ui::widgets::Disclosure(KEVQ_TR("HUD calibration"))) {
             ui::widgets::SliderFloatRow("hud_scale", "HUD scale", &hud.scale, 0.5f, 2.0f, "%.2fx");
             ui::widgets::SliderFloatRow("hud_safe_x", "Safe area X", &hud.safeX, 0.5f, 1.0f, "%.3f");
             ui::widgets::SliderFloatRow("hud_safe_y", "Safe area Y", &hud.safeY, 0.5f, 1.0f, "%.3f");
-            ImGui::TreePop();
         }
     }
     if (ui::widgets::FullButton("Reset HUD Alignment", 30.0f)) { hud = {}; g::radarSize = 290.0f; }

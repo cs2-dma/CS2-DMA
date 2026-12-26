@@ -14,10 +14,21 @@ namespace app::profile_name
     inline bool IsReservedProfileName(std::string_view name)
     {
         const std::string lowered = app::config_parse::ToLower(name);
+        if (lowered == "con" || lowered == "prn" || lowered == "aux" || lowered == "nul" ||
+            lowered == "conin$" || lowered == "conout$" ||
+            (lowered.size() == 4 && (lowered.starts_with("com") || lowered.starts_with("lpt")) &&
+                lowered[3] >= '1' && lowered[3] <= '9'))
+            return true;
         return lowered == "offsets" || lowered == "imgui" || lowered == "radar_maps" ||
                lowered == "webradarconfig" || lowered == "user_state" ||
                lowered == "active_profile" || lowered == "offsets_state" ||
                lowered.find(".web") != std::string::npos;
+    }
+
+    inline constexpr bool IsProfileCharacter(char c) noexcept
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-';
     }
 
     inline std::string SanitizeProfileName(std::string_view rawName)
@@ -28,16 +39,8 @@ namespace app::profile_name
         for (char c : rawName) {
             if (out.size() >= kMaxProfileNameLength)
                 break;
-            const bool valid =
-                (c >= 'a' && c <= 'z') ||
-                (c >= 'A' && c <= 'Z') ||
-                (c >= '0' && c <= '9') ||
-                c == '_' || c == '-';
-            out.push_back(valid ? c : '_');
+            out.push_back(IsProfileCharacter(c) ? c : '_');
         }
-
-        while (!out.empty() && (out.back() == ' ' || out.back() == '.'))
-            out.pop_back();
 
         if (out.empty())
             out = std::string(kDefaultProfileName);
@@ -47,6 +50,7 @@ namespace app::profile_name
 
     inline bool IsUsableProfileName(std::string_view rawName)
     {
-        return !IsReservedProfileName(SanitizeProfileName(rawName));
+        return !rawName.empty() && rawName.size() <= kMaxProfileNameLength &&
+            std::all_of(rawName.begin(), rawName.end(), IsProfileCharacter) && !IsReservedProfileName(rawName);
     }
 }

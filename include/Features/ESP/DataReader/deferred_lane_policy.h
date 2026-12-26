@@ -136,6 +136,47 @@ namespace esp::data
                cachedEntity != currentEntity;
     }
 
+    struct FlashbangStock {
+        static constexpr uint16_t kItemId = 43;
+        static constexpr size_t kAmmoIndex = 14;
+        static constexpr uint16_t kMaxCount = 2;
+        uintptr_t pawn = 0;
+        uintptr_t services = 0;
+        uint32_t pawnHandle = 0;
+        uint64_t sampledAtUs = 0;
+        uint16_t count = 0;
+
+        constexpr int Current(uintptr_t currentPawn, uintptr_t currentServices,
+            uint32_t currentHandle, uint64_t nowUs) const noexcept
+        {
+            constexpr uint64_t kMaxAgeUs = 200000;
+            return pawn != 0 && pawn == currentPawn &&
+                   services != 0 && services == currentServices &&
+                   pawnHandle != 0 && pawnHandle != UINT32_MAX && pawnHandle == currentHandle &&
+                   sampledAtUs != 0 && sampledAtUs <= nowUs && nowUs - sampledAtUs <= kMaxAgeUs &&
+                   count <= kMaxCount
+                ? count : -1;
+        }
+    };
+
+    template <size_t Capacity>
+    inline constexpr int ApplyFlashbangStock(uint16_t (&ids)[Capacity], int count, int stock) noexcept
+    {
+        count = std::clamp(count, 0, static_cast<int>(Capacity));
+        if (stock < 0 || stock > FlashbangStock::kMaxCount)
+            return count;
+        int end = 0;
+        for (int i = 0; i < count; ++i) {
+            if (ids[i] != FlashbangStock::kItemId)
+                ids[end++] = ids[i];
+        }
+        stock = std::min(stock, static_cast<int>(Capacity));
+        end = std::min(end, static_cast<int>(Capacity) - stock);
+        for (int i = 0; i < stock; ++i)
+            ids[end++] = FlashbangStock::kItemId;
+        return end;
+    }
+
     inline constexpr bool IsInventoryPlayerCoverageComplete(
         bool weaponServicesResolved,
         size_t countBytesRead,

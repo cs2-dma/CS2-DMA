@@ -3,6 +3,8 @@
 #include "../../../../include/app/Core/build_info.h"
 #include <winver.h>
 REMOTE_SERVER_JS RCDATA "src/Features/WebRadar/Assets/remote/server.js"
+REMOTE_PACKAGE_JSON RCDATA "src/Features/WebRadar/Assets/remote/package.json"
+REMOTE_PACKAGE_LOCK RCDATA "src/Features/WebRadar/Assets/remote/package-lock.json"
 "/map-sources.json" RCDATA "src/Features/WebRadar/Assets/map-sources.json"
 "/data/rush_001/data.json" RCDATA "src/Features/WebRadar/Assets/data/rush_001/data.json"
 "/data/rush_001/radar.webp" RCDATA "src/Features/WebRadar/Assets/data/rush_001/radar.webp"
@@ -80,6 +82,8 @@ BEGIN
 END
 
 BOOTSTRAP_ICONS_TTF RCDATA "src/assets/fonts/bootstrap-icons.ttf"
+LUCIDE_MENU_TTF RCDATA "src/assets/fonts/lucide-menu.ttf"
+LUCIDE_MENU_LICENSE RCDATA "src/assets/fonts/lucide-menu.LICENSE"
 LOCALIZATION_EN_JSON RCDATA "src/assets/locales/en.json"
 LOCALIZATION_ZH_CN_JSON RCDATA "src/assets/locales/zh-CN.json"
 GRENADE_HELPER_DEFAULTS_JSON RCDATA "src/assets/world/grenade_helper.json"
@@ -267,5 +271,9 @@ WEAPON_ICON_ATLAS_PNG RCDATA "src/assets/weapon_icons/weapon_icon_atlas.png"
 "/data/de_fachwerk/radar.webp" RCDATA "src/Features/WebRadar/Assets/data/de_fachwerk/radar.webp"
 "/data/de_poseidon/data.json" RCDATA "src/Features/WebRadar/Assets/data/de_poseidon/data.json"
 "/data/de_poseidon/radar.webp" RCDATA "src/Features/WebRadar/Assets/data/de_poseidon/radar.webp"
+"/data/de_cbble/data.json" RCDATA "src/Features/WebRadar/Assets/data/de_cbble/data.json"
+"/data/de_cbble/radar.webp" RCDATA "src/Features/WebRadar/Assets/data/de_cbble/radar.webp"
 "/viewer.css" RCDATA "src/Features/WebRadar/Assets/viewer.css"
 "/viewer.js" RCDATA "src/Features/WebRadar/Assets/viewer.js"
+"/webmenu.css" RCDATA "src/Features/WebRadar/Assets/webmenu.css"
+"/webmenu.js" RCDATA "src/Features/WebRadar/Assets/webmenu.js"

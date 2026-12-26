@@ -162,7 +162,9 @@ namespace
         BuildContext& context,
         const char* moduleName,
         RemoteModule& output,
-        std::string& error)
+        std::string& error,
+        uint32_t requiredCharacteristics = IMAGE_SCN_MEM_READ,
+        uint32_t excludedCharacteristics = 0u)
     {
         output = {};
         output.base = mem.GetModuleBase(moduleName);
@@ -205,7 +207,8 @@ namespace
                 header.Misc.VirtualSize,
                 header.SizeOfRawData);
             if (size == 0 || size > kMaximumSectionBytes ||
-                (header.Characteristics & IMAGE_SCN_MEM_READ) == 0) {
+                (header.Characteristics & requiredCharacteristics) != requiredCharacteristics ||
+                (header.Characteristics & excludedCharacteristics) != 0u) {
                 continue;
             }
             RemoteSection section;
@@ -484,26 +487,40 @@ namespace
             return x >= y && x >= z ? 0 : (y >= z ? 1 : 2);
         }
 
+        bool IntersectsRayDist(
+            const float origin[3],
+            const float inverseDirection[3],
+            float maximumDistance,
+            float& outEnterDistance) const noexcept
+        {
+            const float tx1 = (minimum[0] - origin[0]) * inverseDirection[0];
+            const float tx2 = (maximum[0] - origin[0]) * inverseDirection[0];
+            float tmin = (std::min)(tx1, tx2);
+            float tmax = (std::max)(tx1, tx2);
+
+            const float ty1 = (minimum[1] - origin[1]) * inverseDirection[1];
+            const float ty2 = (maximum[1] - origin[1]) * inverseDirection[1];
+            tmin = (std::max)(tmin, (std::min)(ty1, ty2));
+            tmax = (std::min)(tmax, (std::max)(ty1, ty2));
+
+            const float tz1 = (minimum[2] - origin[2]) * inverseDirection[2];
+            const float tz2 = (maximum[2] - origin[2]) * inverseDirection[2];
+            tmin = (std::max)(tmin, (std::min)(tz1, tz2));
+            tmax = (std::min)(tmax, (std::max)(tz1, tz2));
+
+            if (tmax < 0.0f || tmin > tmax || tmin > maximumDistance)
+                return false;
+            outEnterDistance = tmin > 0.0f ? tmin : 0.0f;
+            return true;
+        }
+
         bool IntersectsRay(
             const float origin[3],
             const float inverseDirection[3],
-            float maximumDistance) const
+            float maximumDistance) const noexcept
         {
-            float minimumTime = 0.0f;
-            float maximumTime = maximumDistance;
-            for (int axis = 0; axis < 3; ++axis) {
-                float first =
-                    (minimum[axis] - origin[axis]) * inverseDirection[axis];
-                float second =
-                    (maximum[axis] - origin[axis]) * inverseDirection[axis];
-                if (inverseDirection[axis] < 0.0f)
-                    std::swap(first, second);
-                minimumTime = (std::max)(minimumTime, first);
-                maximumTime = (std::min)(maximumTime, second);
-                if (maximumTime < minimumTime)
-                    return false;
-            }
-            return true;
+            float unusedDist = 0.0f;
+            return IntersectsRayDist(origin, inverseDirection, maximumDistance, unusedDist);
         }
     };
 
@@ -549,20 +566,98 @@ namespace
                     centroids[offset + 2]
                 });
             }
-            const int axis = centroidBounds.LongestAxis();
-            const float midpoint =
-                (centroidBounds.minimum[axis] + centroidBounds.maximum[axis]) *
-                0.5f;
-            const auto partition = std::partition(
-                indices.begin() + start,
-                indices.begin() + end,
-                [&](int index) {
-                    return centroids[static_cast<size_t>(index) * 3u + axis] <
-                           midpoint;
-                });
-            int split = static_cast<int>(partition - indices.begin());
-            if (split == start || split == end)
-                split = start + count / 2;
+
+            int split = start + count / 2;
+            if (count > 16) {
+                float bestCost = std::numeric_limits<float>::infinity();
+                int bestAxis = -1;
+                int bestBin = -1;
+                constexpr int kBins = 8;
+                const auto surfaceArea = [](const Aabb& box) noexcept {
+                    const float dx = (std::max)(0.0f, box.maximum[0] - box.minimum[0]);
+                    const float dy = (std::max)(0.0f, box.maximum[1] - box.minimum[1]);
+                    const float dz = (std::max)(0.0f, box.maximum[2] - box.minimum[2]);
+                    return dx * dy + dy * dz + dz * dx;
+                };
+                for (int axis = 0; axis < 3; ++axis) {
+                    const float minC = centroidBounds.minimum[axis];
+                    const float extent = centroidBounds.maximum[axis] - minC;
+                    if (extent <= 1e-4f)
+                        continue;
+                    const float binScale = static_cast<float>(kBins) / extent;
+                    std::array<Aabb, kBins> binBounds = {};
+                    std::array<int, kBins> binCounts = {};
+                    for (int index = start; index < end; ++index) {
+                        const int triIdx = indices[index];
+                        const float coord = centroids[static_cast<size_t>(triIdx) * 3u + axis];
+                        const int bin = std::clamp(
+                            static_cast<int>((coord - minC) * binScale),
+                            0,
+                            kBins - 1);
+                        ++binCounts[bin];
+                        binBounds[bin].Expand(triangleBounds[triIdx]);
+                    }
+                    std::array<Aabb, kBins - 1> leftBox{};
+                    std::array<int, kBins - 1> leftCount{};
+                    Aabb accumBox;
+                    int accumCount = 0;
+                    for (int b = 0; b < kBins - 1; ++b) {
+                        if (binCounts[b] > 0)
+                            accumBox.Expand(binBounds[b]);
+                        accumCount += binCounts[b];
+                        leftBox[b] = accumBox;
+                        leftCount[b] = accumCount;
+                    }
+                    accumBox = Aabb{};
+                    accumCount = 0;
+                    for (int b = kBins - 1; b >= 1; --b) {
+                        if (binCounts[b] > 0)
+                            accumBox.Expand(binBounds[b]);
+                        accumCount += binCounts[b];
+                        const int lc = leftCount[b - 1];
+                        const int rc = accumCount;
+                        if (lc == 0 || rc == 0)
+                            continue;
+                        const float cost =
+                            static_cast<float>(lc) * surfaceArea(leftBox[b - 1]) +
+                            static_cast<float>(rc) * surfaceArea(accumBox);
+                        if (cost < bestCost) {
+                            bestCost = cost;
+                            bestAxis = axis;
+                            bestBin = b;
+                        }
+                    }
+                }
+                if (bestAxis >= 0 && bestBin >= 1) {
+                    const float minC = centroidBounds.minimum[bestAxis];
+                    const float extent = centroidBounds.maximum[bestAxis] - minC;
+                    const float splitCoord =
+                        minC + extent * (static_cast<float>(bestBin) / static_cast<float>(kBins));
+                    const auto partition = std::partition(
+                        indices.begin() + start,
+                        indices.begin() + end,
+                        [&](int index) {
+                            return centroids[static_cast<size_t>(index) * 3u + bestAxis] < splitCoord;
+                        });
+                    const int candidateSplit = static_cast<int>(partition - indices.begin());
+                    if (candidateSplit > start && candidateSplit < end)
+                        split = candidateSplit;
+                }
+            } else {
+                const int axis = centroidBounds.LongestAxis();
+                const float midpoint =
+                    (centroidBounds.minimum[axis] + centroidBounds.maximum[axis]) * 0.5f;
+                const auto partition = std::partition(
+                    indices.begin() + start,
+                    indices.begin() + end,
+                    [&](int index) {
+                        return centroids[static_cast<size_t>(index) * 3u + axis] < midpoint;
+                    });
+                const int candidateSplit = static_cast<int>(partition - indices.begin());
+                if (candidateSplit > start && candidateSplit < end)
+                    split = candidateSplit;
+            }
+
             const int left = BuildRecursive(start, split, depth + 1);
             const int right = BuildRecursive(split, end, depth + 1);
             nodes[nodeIndex].left = left;
@@ -605,6 +700,8 @@ namespace
             nodes.clear();
             nodes.reserve(static_cast<size_t>(count) * 2u);
             BuildRecursive(0, count, 0);
+            std::vector<Aabb>().swap(triangleBounds);
+            std::vector<float>().swap(centroids);
             if (nodes.empty()) {
                 error = "BVH acceleration tree is empty";
                 return false;
@@ -642,21 +739,45 @@ namespace
             };
 
             float closest = maximumDistance;
-            std::array<int, 128> stack = {};
+            float rootDist = 0.0f;
+            if (!nodes[0].bounds.IntersectsRayDist(origin, inverseDirection, closest, rootDist))
+                return result;
+
+            struct StackEntry {
+                int index;
+                float dist;
+            };
+            std::array<StackEntry, 128> stack = {};
             int stackSize = 1;
-            stack[0] = 0;
+            stack[0] = { 0, rootDist };
             while (stackSize > 0) {
-                const BvhNode& node = nodes[stack[--stackSize]];
-                if (!node.bounds.IntersectsRay(
-                        origin,
-                        inverseDirection,
-                        closest)) {
+                const StackEntry entry = stack[--stackSize];
+                if (entry.dist > closest)
                     continue;
-                }
+                const BvhNode& node = nodes[entry.index];
                 if (node.left >= 0) {
-                    if (stackSize + 2 <= static_cast<int>(stack.size())) {
-                        stack[stackSize++] = node.right;
-                        stack[stackSize++] = node.left;
+                    float distL = 0.0f;
+                    float distR = 0.0f;
+                    const bool hitL = nodes[node.left].bounds.IntersectsRayDist(
+                        origin, inverseDirection, closest, distL);
+                    const bool hitR = nodes[node.right].bounds.IntersectsRayDist(
+                        origin, inverseDirection, closest, distR);
+                    if (hitL && hitR) {
+                        if (stackSize + 2 <= static_cast<int>(stack.size())) {
+                            if (distL <= distR) {
+                                stack[stackSize++] = { node.right, distR };
+                                stack[stackSize++] = { node.left, distL };
+                            } else {
+                                stack[stackSize++] = { node.left, distL };
+                                stack[stackSize++] = { node.right, distR };
+                            }
+                        }
+                    } else if (hitL) {
+                        if (stackSize < static_cast<int>(stack.size()))
+                            stack[stackSize++] = { node.left, distL };
+                    } else if (hitR) {
+                        if (stackSize < static_cast<int>(stack.size()))
+                            stack[stackSize++] = { node.right, distR };
                     }
                     continue;
                 }
@@ -721,17 +842,18 @@ namespace
             return result;
         }
 
-        std::vector<TraceHit> TraceAll(
+        void TraceAll(
             const Vector3& start,
-            const Vector3& end) const
+            const Vector3& end,
+            std::vector<TraceHit>& hits) const
         {
-            std::vector<TraceHit> hits;
+            hits.clear();
             if (nodes.empty())
-                return hits;
+                return;
             const Vector3 delta = end - start;
             const float maximumDistance = delta.Length();
             if (!std::isfinite(maximumDistance) || maximumDistance < 1e-6f)
-                return hits;
+                return;
             const float inverseDistance = 1.0f / maximumDistance;
             const float direction[3] = {
                 delta.x * inverseDistance,
@@ -833,17 +955,17 @@ namespace
                 [](const TraceHit& first, const TraceHit& second) {
                     return first.distance < second.distance;
                 });
-            return hits;
         }
     };
 
-    std::vector<PenetrationSegment> BuildPenetrationSegments(
-        std::vector<TraceHit> hits,
-        float rayLength)
+    void BuildPenetrationSegments(
+        std::vector<TraceHit>& hits,
+        float rayLength,
+        std::vector<PenetrationSegment>& segments)
     {
-        std::vector<PenetrationSegment> segments;
+        segments.clear();
         if (hits.empty() || !std::isfinite(rayLength) || rayLength <= 0.0f)
-            return segments;
+            return;
         for (size_t index = 1; index < hits.size(); ++index) {
             TraceHit& previous = hits[index - 1];
             TraceHit& current = hits[index];
@@ -897,7 +1019,7 @@ namespace
             });
         }
         if (!segments.empty())
-            return segments;
+            return;
 
         for (size_t index = 0; index + 1 < hits.size(); index += 2) {
             const TraceHit& enter = hits[index];
@@ -926,7 +1048,6 @@ namespace
                 hit.surface.penetration,
             });
         }
-        return segments;
     }
 
     struct InnerNode
@@ -1361,8 +1482,10 @@ namespace
     {
         RemoteModule client;
         RemoteModule physics;
-        if (!ReadRemoteModule(context, "client.dll", client, error) ||
-            !ReadRemoteModule(context, "vphysics2.dll", physics, error)) {
+        if (!ReadRemoteModule(context, "client.dll", client, error,
+                IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE, 0u) ||
+            !ReadRemoteModule(context, "vphysics2.dll", physics, error,
+                IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_EXECUTE)) {
             return {};
         }
         const uintptr_t physicsInstruction = FindPatternAddress(
@@ -1611,9 +1734,9 @@ namespace
             if (!current || !mapKey || current->mapKey != mapKey)
                 return false;
             const float rayLength = (end - start).Length();
-            output = BuildPenetrationSegments(
-                current->TraceAll(start, end),
-                rayLength);
+            static thread_local std::vector<TraceHit> s_hitsScratch;
+            current->TraceAll(start, end, s_hitsScratch);
+            BuildPenetrationSegments(s_hitsScratch, rayLength, output);
             return true;
         }
 
@@ -1677,9 +1800,10 @@ namespace
                 esp::recovery::DmaReadSession session;
                 BuildContext context;
                 context.canceled = [this, generation, &token, &session] {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    return !session.Valid() || stopping_ || token.stop_requested() ||
-                           requestedGeneration_ != generation;
+                    return !session.Valid() ||
+                           stopping_.load(std::memory_order_acquire) ||
+                           token.stop_requested() ||
+                           requestedGeneration_.load(std::memory_order_acquire) != generation;
                 };
                 std::string error;
                 std::shared_ptr<BvhData> built;
@@ -1734,12 +1858,12 @@ namespace
         std::condition_variable condition_;
         std::atomic<std::shared_ptr<const BvhData>> data_ = {};
         std::string requestedMap_;
-        uint64_t requestedGeneration_ = 0;
+        std::atomic<uint64_t> requestedGeneration_{ 0 };
         uint64_t readyAtUs_ = 0;
         uint64_t lastFailureAtUs_ = 0;
         uint64_t failureRetryUs_ = kFailedBuildRetryUs;
         Stats stats_ = {};
-        bool stopping_ = false;
+        std::atomic<bool> stopping_{ false };
         std::jthread worker_;
     };
 

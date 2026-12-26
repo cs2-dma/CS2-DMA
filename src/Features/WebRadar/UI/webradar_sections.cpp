@@ -7,11 +7,11 @@
 #include "app/UI/MenuShell/menu_utils.h"
 #include "app/UI/MenuShell/ui_widgets.h"
 #include "Features/WebRadar/webradar.h"
+#include "Features/WebRadar/web_menu.h"
 #include "Features/Radar/map_registry.h"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -25,13 +25,17 @@
 namespace
 {
     constexpr float kControlWidth = 320.0f;
-    constexpr int kRemoteSaveDebounceMs = 500;
     std::atomic_bool s_remoteTaskRunning{ false };
     bool s_localSettingsOpen = false;
     std::mutex s_remoteTaskStatusMutex;
     std::string s_remoteTaskStatus;
-    bool s_remoteSaveDirty = false;
-    std::chrono::steady_clock::time_point s_remoteLastChange{};
+
+    void ContinueRowIfFits(float width)
+    {
+        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right)
+            ImGui::SameLine();
+    }
 
     void OpenRadarLink(const std::string& link, ui::IStatusSink& statusSink, const char* okStatus, const char* failStatus)
     {
@@ -41,56 +45,34 @@ namespace
             statusSink.SetStatus(failStatus);
     }
 
-    void SyncRemoteBuffers(ui::MenuState& state)
+    template<size_t Capacity>
+    bool InputTextRow(const char* label, const char* id, std::string& value, ImGuiInputTextFlags flags = 0)
     {
-        if (state.webRemoteInit)
-            return;
-        strncpy_s(state.webRemoteHost, sizeof(state.webRemoteHost), g::webRadarRemoteHost.c_str(), _TRUNCATE);
-        strncpy_s(state.webRemoteLogin, sizeof(state.webRemoteLogin), g::webRadarRemoteLogin.c_str(), _TRUNCATE);
-        strncpy_s(state.webRemotePassword, sizeof(state.webRemotePassword), g::webRadarRemotePassword.c_str(), _TRUNCATE);
-        strncpy_s(state.webRemotePath, sizeof(state.webRemotePath), g::webRadarRemotePath.c_str(), _TRUNCATE);
-        state.webRemoteInit = true;
-    }
-
-    bool InputTextRow(const char* label, const char* id, char* buffer, size_t bufferSize, ImGuiInputTextFlags flags = 0)
-    {
+        char local[Capacity];
+        std::string extended;
+        if (value.size() >= Capacity)
+            extended.resize(value.size() + 1);
+        char* buffer = extended.empty() ? local : extended.data();
+        const size_t bufferSize = extended.empty() ? Capacity : extended.size();
+        std::memcpy(buffer, value.c_str(), value.size() + 1);
         ImGui::PushID(id);
         ImGui::TextDisabled("%s", app::localization::Get(label));
-        ImGui::SetNextItemWidth(kControlWidth);
+        ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x, 1.0f, kControlWidth));
         const bool changed = ImGui::InputText("##value", buffer, bufferSize, flags);
         ImGui::PopID();
+        if (changed) {
+            if (flags & ImGuiInputTextFlags_Password)
+                g::SetWebRadarRemotePassword(buffer);
+            else
+                value.assign(buffer);
+        }
         return changed;
     }
 
     void SaveRemoteSettings()
     {
         config::SaveAsync();
-        webradar::remote::Configure(webradar::remote::CaptureSettingsFromGlobals());
-        s_remoteSaveDirty = false;
-    }
-
-    void MarkRemoteSettingsDirty()
-    {
-        s_remoteSaveDirty = true;
-        s_remoteLastChange = std::chrono::steady_clock::now();
-    }
-
-    void FlushRemoteSettingsIfIdle()
-    {
-        if (!s_remoteSaveDirty)
-            return;
-        const auto now = std::chrono::steady_clock::now();
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_remoteLastChange);
-        if (elapsed.count() >= kRemoteSaveDebounceMs)
-            SaveRemoteSettings();
-    }
-
-    void ApplyRemoteBuffersToGlobals(const ui::MenuState& state)
-    {
-        g::webRadarRemoteHost = state.webRemoteHost;
-        g::webRadarRemoteLogin = state.webRemoteLogin;
-        g::webRadarRemotePassword = state.webRemotePassword;
-        g::webRadarRemotePath = state.webRemotePath;
+        webradar::remote::Configure(webradar::remote::CaptureSettingsFromGlobals(false));
     }
 
     void QueueRemoteTaskStatus(std::string status)
@@ -159,6 +141,14 @@ namespace
         }
     }
 
+    void StopRemoteTaskThread()
+    {
+        if (s_remoteTaskThread.joinable()) {
+            s_remoteTaskThread.request_stop();
+            s_remoteTaskThread.join();
+        }
+    }
+
     void StartRemoteTask(
         ui::IStatusSink& statusSink,
         const char* startedStatus,
@@ -171,10 +161,7 @@ namespace
         }
 
         try {
-            if (s_remoteTaskThread.joinable()) {
-                s_remoteTaskThread.request_stop();
-                s_remoteTaskThread.join();
-            }
+            StopRemoteTaskThread();
 
             statusSink.SetStatus(startedStatus);
             s_remoteTaskThread =
@@ -194,7 +181,7 @@ namespace
     }
 }
 
-void ui::tabs::webradar_sections::RenderConnectionSection(MenuState& state, const std::string& localLink, const std::string& webLink, IStatusSink& statusSink)
+void ui::tabs::webradar_sections::RenderConnectionSection(const std::string& localLink, const std::string& webLink, IStatusSink& statusSink)
 {
     ui::widgets::SectionTitle("Connection");
     if (ui::widgets::ToggleRow("enable_local_webradar", "Enable LocalWebRadar", &g::webRadarEnabled))
@@ -204,7 +191,7 @@ void ui::tabs::webradar_sections::RenderConnectionSection(MenuState& state, cons
 
     if (ui::widgets::CompactButton("Settings LocalWebRadar", 190.0f, 32.0f))
         s_localSettingsOpen = !s_localSettingsOpen;
-    ImGui::SameLine();
+    ContinueRowIfFits(170.0f);
     if (ui::widgets::CompactButton("Settings WebRadar", 170.0f, 32.0f)) {
         g::webRadarRemoteSettingsOpen = !g::webRadarRemoteSettingsOpen;
         SaveRemoteSettings();
@@ -242,26 +229,61 @@ void ui::tabs::webradar_sections::RenderConnectionSection(MenuState& state, cons
         if (prevBindLan != g::webRadarBindLan)
             webradar::ApplySettingsFromGlobals();
 
+        if (g::webRadarEnabled && g::webRadarBindLan) {
+            namespace menu = webradar::menu;
+            using Mode = menu::AccessMode;
+            auto access = menu::Access();
+            bool sharing = access.mode != Mode::Off;
+            const auto setMode = [&](Mode mode) {
+                if (!menu::SetAccess(mode)) statusSink.SetStatus("WebMenu access unavailable.");
+                access = menu::Access();
+            };
+            if (ui::widgets::ToggleRow("local_web_menu", "WebMenu on trusted LAN", &sharing))
+                setMode(sharing ? Mode::Approval : Mode::Off);
+            if (access.mode != Mode::Off) {
+                bool requireCode = access.mode == Mode::Code;
+                if (ui::widgets::ToggleRow("local_web_code", "Require WebMenu code", &requireCode))
+                    setMode(requireCode ? Mode::Code : Mode::Approval);
+                if (access.mode == Mode::Code) {
+                    ImGui::Text("%s: %s", KEVQ_TR("WebMenu code"), access.code.c_str());
+                    if (ui::widgets::FullButton("New WebMenu code", 30.0f)) setMode(Mode::Code);
+                } else {
+                    ImGui::Text("%s: %zu", KEVQ_TR("Trusted browsers"), access.trusted);
+                    if (!access.challenge.empty()) {
+                        ImGui::TextWrapped("%s: %s", KEVQ_TR("Compare with the browser"), access.challenge.c_str());
+                        const bool approve = ui::widgets::Button(KEVQ_TR("Approve"), ImVec2(110, 30));
+                        ImGui::SameLine();
+                        const bool reject = ui::widgets::Button(KEVQ_TR("Reject"), ImVec2(110, 30));
+                        if ((approve || reject) && !menu::Decide(access.challenge, approve))
+                            statusSink.SetStatus("WebMenu access unavailable.");
+                    }
+                    if (access.trusted && ui::widgets::FullButton("Revoke all browsers", 30.0f))
+                        setMode(Mode::Approval);
+                }
+                ImGui::TextWrapped("%s", KEVQ_TR("HTTP is not encrypted. Turn off WebMenu to revoke access."));
+            }
+        }
 
     }
 
     ImGui::TextDisabled("%s", KEVQ_TR("Map Override"));
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     bool mapChanged = false;
-    const auto* selectedMap = radar::FindMapByName(state.webMapOverride);
-    const char* mapOverrideLabel = !state.webMapOverride[0] ? KEVQ_TR("Auto (Detect)") :
-        selectedMap ? selectedMap->displayName.c_str() : state.webMapOverride;
-    if (ImGui::BeginCombo("##map_override", mapOverrideLabel)) {
-        if (ImGui::Selectable(KEVQ_TR("Auto (Detect)"), !state.webMapOverride[0])) {
-            state.webMapOverride[0] = '\0';
+    auto& overrideName = g::webRadarMapOverride;
+    const auto* selectedMap = overrideName.empty() ? nullptr : radar::FindMapByName(overrideName);
+    const char* mapOverrideLabel = overrideName.empty() ? KEVQ_TR("Auto (Detect)") :
+        selectedMap ? selectedMap->displayName.c_str() : overrideName.c_str();
+    if (ui::widgets::BeginMenuList("##map_override", mapOverrideLabel)) {
+        if (ImGui::Selectable(KEVQ_TR("Auto (Detect)"), overrideName.empty()) && !overrideName.empty()) {
+            overrideName.clear();
             mapChanged = true;
         }
-        if (!state.webMapOverride[0]) ImGui::SetItemDefaultFocus();
+        if (overrideName.empty()) ImGui::SetItemDefaultFocus();
         for (const auto& map : radar::GetMapDefinitions()) {
-            const bool selected = _stricmp(state.webMapOverride, map.name.c_str()) == 0;
+            const bool selected = _stricmp(overrideName.c_str(), map.name.c_str()) == 0;
             ImGui::PushID(map.name.c_str());
-            if (ImGui::Selectable(map.displayName.c_str(), selected)) {
-                strncpy_s(state.webMapOverride, sizeof(state.webMapOverride), map.name.c_str(), _TRUNCATE);
+            if (ImGui::Selectable(map.displayName.c_str(), selected) && !selected) {
+                overrideName = map.name;
                 mapChanged = true;
             }
             if (selected)
@@ -271,7 +293,6 @@ void ui::tabs::webradar_sections::RenderConnectionSection(MenuState& state, cons
         ImGui::EndCombo();
     }
 
-    g::webRadarMapOverride = state.webMapOverride;
     if (mapChanged)
         webradar::ApplySettingsFromGlobals();
 
@@ -280,12 +301,12 @@ void ui::tabs::webradar_sections::RenderConnectionSection(MenuState& state, cons
     if (ui::widgets::CompactButton("Open LocalRadar", 170.0f, 34.0f))
         OpenRadarLink(localLink, statusSink, "Local WEBRadar opened.", "Cannot open Local WEBRadar.");
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    ContinueRowIfFits(150.0f);
     ImGui::BeginDisabled(webLink.empty());
     if (ui::widgets::CompactButton("Open WebRadar", 150.0f, 34.0f))
         OpenRadarLink(webLink, statusSink, "Remote WEBRadar opened.", "Cannot open remote WEBRadar.");
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    ContinueRowIfFits(180.0f);
     ImGui::BeginDisabled(webLink.empty());
     if (ui::widgets::CompactButton("Copy WebRadar link", 180.0f, 34.0f)) {
         ImGui::SetClipboardText(webLink.c_str());
@@ -294,39 +315,30 @@ void ui::tabs::webradar_sections::RenderConnectionSection(MenuState& state, cons
     ImGui::EndDisabled();
 }
 
-void ui::tabs::webradar_sections::RenderRemoteSection(MenuState& state, IStatusSink& statusSink)
+void ui::tabs::webradar_sections::RenderRemoteSection(IStatusSink& statusSink)
 {
-    SyncRemoteBuffers(state);
     FlushRemoteTaskStatus(statusSink);
 
     if (!g::webRadarRemoteSettingsOpen)
         return;
 
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
-    bool changed = false;
-    changed |= InputTextRow("Host / IP", "web_host", state.webRemoteHost, sizeof(state.webRemoteHost));
-    changed |= ui::widgets::CompactInputIntRowAt("web_port", "Web Port", &g::webRadarRemoteWebPort, kControlWidth, 120.0f);
-    changed |= ui::widgets::CompactInputIntRowAt("ssh_port", "SSH Port", &g::webRadarRemoteSshPort, kControlWidth, 120.0f);
-    changed |= InputTextRow("Login", "web_login", state.webRemoteLogin, sizeof(state.webRemoteLogin));
-    changed |= InputTextRow("Password", "web_password", state.webRemotePassword, sizeof(state.webRemotePassword), ImGuiInputTextFlags_Password);
-    changed |= InputTextRow("Remote Path", "web_remote_path", state.webRemotePath, sizeof(state.webRemotePath));
+    InputTextRow<128>("Host / IP", "web_host", g::webRadarRemoteHost);
+    ui::widgets::CompactInputIntRowAt("web_port", "Web Port", &g::webRadarRemoteWebPort, kControlWidth, 120.0f);
+    ui::widgets::CompactInputIntRowAt("ssh_port", "SSH Port", &g::webRadarRemoteSshPort, kControlWidth, 120.0f);
+    InputTextRow<64>("Login", "web_login", g::webRadarRemoteLogin);
+    InputTextRow<128>("Password", "web_password", g::webRadarRemotePassword, ImGuiInputTextFlags_Password);
+    InputTextRow<256>("Remote Path", "web_remote_path", g::webRadarRemotePath);
 
     g::webRadarRemoteWebPort = std::clamp(g::webRadarRemoteWebPort, 1, 65535);
     g::webRadarRemoteSshPort = std::clamp(g::webRadarRemoteSshPort, 1, 65535);
 
-    if (changed) {
-        ApplyRemoteBuffersToGlobals(state);
-        MarkRemoteSettingsDirty();
-    }
-    FlushRemoteSettingsIfIdle();
-
     ImGui::Dummy(ImVec2(0.0f, 6.0f));
     if (ui::widgets::CompactButton("Save", 100.0f, 32.0f)) {
-        ApplyRemoteBuffersToGlobals(state);
         SaveRemoteSettings();
         statusSink.SetStatus("Web settings saved.");
     }
-    ImGui::SameLine();
+    ContinueRowIfFits(140.0f);
     const bool taskRunning = s_remoteTaskRunning.load(std::memory_order_relaxed);
     ImGui::BeginDisabled(taskRunning);
     if (ui::widgets::CompactButton("Test Ping", 140.0f, 32.0f)) {
@@ -340,7 +352,7 @@ void ui::tabs::webradar_sections::RenderRemoteSection(MenuState& state, IStatusS
         });
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    ContinueRowIfFits(170.0f);
     ImGui::BeginDisabled(taskRunning);
     if (ui::widgets::CompactButton("Test Connection", 170.0f, 32.0f)) {
         const webradar::remote::Settings settings = webradar::remote::CaptureSettingsFromGlobals();
@@ -363,7 +375,7 @@ void ui::tabs::webradar_sections::RenderRemoteSection(MenuState& state, IStatusS
             return error.empty() ? std::string("WebRadar server is not ready.") : error;
         });
     }
-    ImGui::SameLine();
+    ContinueRowIfFits(180.0f);
     if (ui::widgets::CompactButton("Deploy Web Files", 180.0f, 32.0f)) {
         const webradar::remote::Settings settings = webradar::remote::CaptureSettingsFromGlobals();
         StartRemoteTask(statusSink, "Deploying WebRadar to VDS...", [settings] { // NOLINT(bugprone-exception-escape): RunRemoteTask contains callback exceptions.
@@ -387,35 +399,39 @@ void ui::tabs::webradar_sections::RenderQrSection(const std::string& localLink, 
     if (!g::webRadarQrOpen)
         return;
 
-    constexpr float kQrSize = 184.0f;
+    constexpr float kQrMaxSize = 184.0f;
     constexpr float kQrPadding = 12.0f;
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImVec4 childBg = style.Colors[ImGuiCol_ChildBg];
-    const ImVec4 border = style.Colors[ImGuiCol_Border];
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(childBg.x, childBg.y, childBg.z, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(border.x, border.y, border.z, 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kQrPadding, kQrPadding));
-    ImGui::BeginChild("##webradar_qr_panel", ImVec2(0.0f, kQrSize + kQrPadding * 2.0f + 28.0f), ImGuiChildFlags_Borders);
-    if (!localLink.empty()) {
-        ImGui::BeginGroup();
-        ImGui::TextDisabled("%s", KEVQ_TR("Local WebRadar"));
-        ui::menu_utils::RenderQrCode(localLink, kQrSize);
-        ImGui::EndGroup();
-    } else {
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 12.0f);
+    const float inner = ImGui::GetContentRegionAvail().x - 2.0f * (kQrPadding + style.ChildBorderSize);
+    const bool stacked = !webLink.empty() && inner < kQrMaxSize * 2.0f + 28.0f;
+    const float qrSize = std::clamp(inner, 1.0f, kQrMaxSize);
+    const float heading = ImGui::GetTextLineHeightWithSpacing();
+    const float extra = stacked ? heading + style.ItemSpacing.y + (localLink.empty() ? 0.0f : qrSize) : 0.0f;
+    const float height = heading + qrSize + extra + 2.0f * (kQrPadding + style.ChildBorderSize) + 4.0f;
+    if (ImGui::BeginChild("##webradar_qr_panel", ImVec2(0.0f, height), ImGuiChildFlags_Borders)) {
+        if (!localLink.empty()) {
+            ImGui::BeginGroup();
+            ImGui::TextDisabled("%s", KEVQ_TR("Local WebRadar"));
+            ui::menu_utils::RenderQrCode(localLink, qrSize);
+            ImGui::EndGroup();
+        } else {
             ImGui::TextDisabled("%s", KEVQ_TR("Local link not detected."));
-    }
-
-    if (!webLink.empty()) {
-        ImGui::SameLine(0.0f, 28.0f);
-        ImGui::BeginGroup();
-        ImGui::TextDisabled("%s", KEVQ_TR("WebRadar"));
-        ui::menu_utils::RenderQrCode(webLink, kQrSize);
-        ImGui::EndGroup();
+        }
+        if (!webLink.empty()) {
+            if (!stacked)
+                ImGui::SameLine(0.0f, 28.0f);
+            ImGui::BeginGroup();
+            ImGui::TextDisabled("%s", KEVQ_TR("WebRadar"));
+            ui::menu_utils::RenderQrCode(webLink, qrSize);
+            ImGui::EndGroup();
+        }
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
-    ImGui::PopStyleColor(2);
+    ImGui::PopStyleColor();
 }
 
 void ui::tabs::webradar_sections::RenderDebugSection(const webradar::RuntimeStats& runtimeStats, uint16_t effectivePort)
@@ -495,4 +511,9 @@ void ui::tabs::webradar_sections::RenderRemoteDebugSection(const webradar::remot
             ImGui::TextDisabled(
                 KEVQ_TR("Remote Error: %s"),
                 runtimeStats.lastError.c_str());
+}
+
+void ui::tabs::webradar_sections::ShutdownRemoteTasks()
+{
+    StopRemoteTaskThread();
 }

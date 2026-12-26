@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <array>
+#include <string>
 #include <system_error>
 
 namespace
@@ -14,7 +15,7 @@ namespace
 
         std::error_code ec;
         std::filesystem::create_directories(directory, ec);
-        return !ec || std::filesystem::exists(directory, ec);
+        return !ec && std::filesystem::is_directory(directory, ec) && !ec;
     }
 
     bool LooksLikeProjectRoot(const std::filesystem::path& directory)
@@ -48,11 +49,18 @@ namespace
 std::filesystem::path app::paths::GetExecutableDirectory()
 {
     static const std::filesystem::path kExecutableDirectory = []() -> std::filesystem::path {
-        wchar_t exePath[MAX_PATH] = {};
-        const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        if (len == 0 || len == MAX_PATH)
-            return {};
-        return std::filesystem::path(exePath).parent_path();
+        for (size_t capacity = 256; capacity <= 32768; capacity *= 2) {
+            std::wstring exePath(capacity, L'\0');
+            const DWORD len = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(capacity));
+            if (len == 0)
+                return {};
+            if (len < capacity) {
+                exePath.resize(len);
+                const auto directory = std::filesystem::path(exePath).parent_path();
+                return directory.is_absolute() ? directory : std::filesystem::path{};
+            }
+        }
+        return {};
     }();
 
     return kExecutableDirectory;
@@ -84,19 +92,30 @@ std::filesystem::path app::paths::GetRuntimeDataDirectory()
             return {};
 
         const auto dataDir = exeDir / "data";
-        EnsureDirectoryImpl(dataDir);
-        return dataDir;
+        return EnsureDirectoryImpl(dataDir) ? dataDir : std::filesystem::path{};
     }();
 
     return kDataDirectory;
 }
 
+std::filesystem::path app::paths::GetWebMenuAccessPath()
+{
+    std::array<wchar_t, 32768> buffer{};
+    const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (!size || size >= buffer.size()) return {};
+    const auto dir = std::filesystem::path(buffer.data()) / "KevqDMA";
+    if (!dir.is_absolute() || !EnsureDirectoryImpl(dir)) return {};
+    return dir / "webmenu-access.json";
+}
+
 std::filesystem::path app::paths::GetConfigDirectory()
 {
     static const std::filesystem::path kConfigDirectory = []() -> std::filesystem::path {
-        const auto directory = GetRuntimeDataDirectory() / "config";
-        EnsureDirectoryImpl(directory);
-        return directory;
+        const auto dataDirectory = GetRuntimeDataDirectory();
+        if (dataDirectory.empty())
+            return {};
+        const auto directory = dataDirectory / "config";
+        return EnsureDirectoryImpl(directory) ? directory : std::filesystem::path{};
     }();
 
     return kConfigDirectory;
@@ -105,9 +124,11 @@ std::filesystem::path app::paths::GetConfigDirectory()
 std::filesystem::path app::paths::GetOffsetsDirectory()
 {
     static const std::filesystem::path kOffsetsDirectory = []() -> std::filesystem::path {
-        const auto directory = GetRuntimeDataDirectory() / "offsets";
-        EnsureDirectoryImpl(directory);
-        return directory;
+        const auto dataDirectory = GetRuntimeDataDirectory();
+        if (dataDirectory.empty())
+            return {};
+        const auto directory = dataDirectory / "offsets";
+        return EnsureDirectoryImpl(directory) ? directory : std::filesystem::path{};
     }();
 
     return kOffsetsDirectory;
@@ -116,9 +137,11 @@ std::filesystem::path app::paths::GetOffsetsDirectory()
 std::filesystem::path app::paths::GetSettingsDirectory()
 {
     static const std::filesystem::path kSettingsDirectory = []() -> std::filesystem::path {
-        const auto directory = GetRuntimeDataDirectory() / "settings";
-        EnsureDirectoryImpl(directory);
-        return directory;
+        const auto dataDirectory = GetRuntimeDataDirectory();
+        if (dataDirectory.empty())
+            return {};
+        const auto directory = dataDirectory / "settings";
+        return EnsureDirectoryImpl(directory) ? directory : std::filesystem::path{};
     }();
 
     return kSettingsDirectory;
@@ -140,10 +163,10 @@ std::filesystem::path app::paths::ResolveWebRadarAssetDirectory()
         const auto projectRoot = FindProjectRoot();
 
         const std::array<std::filesystem::path, 4> candidates = {
-            exeDir / "assets" / "webradar",
-            exeDir / ".." / "assets" / "webradar",
-            exeDir / ".." / ".." / "assets" / "webradar",
-            projectRoot / "src" / "Features" / "WebRadar" / "Assets",
+            exeDir.empty() ? std::filesystem::path{} : exeDir / "assets" / "webradar",
+            exeDir.empty() ? std::filesystem::path{} : exeDir / ".." / "assets" / "webradar",
+            exeDir.empty() ? std::filesystem::path{} : exeDir / ".." / ".." / "assets" / "webradar",
+            projectRoot.empty() ? std::filesystem::path{} : projectRoot / "src" / "Features" / "WebRadar" / "Assets",
         };
 
         for (const auto& rawCandidate : candidates)

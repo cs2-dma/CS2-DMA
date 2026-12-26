@@ -20,7 +20,7 @@ if (g::radarSpectatorList &&
 
     if (visibleSpectatorCount > 0 || g::menuOpen) {
         ImGuiWindowFlags windowFlags =
-            ImGuiWindowFlags_NoDecoration |
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
             ImGuiWindowFlags_AlwaysAutoResize |
             ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoBackground;
@@ -35,7 +35,11 @@ if (g::radarSpectatorList &&
             ImVec2(g::radarSpectatorListX, g::radarSpectatorListY),
             forcePos ? ImGuiCond_Always : ImGuiCond_Once);
         s_spectatorPositionApplied = true;
-        ImGui::SetNextWindowSizeConstraints(ImVec2(284.0f, 0.0f), ImVec2(284.0f, 540.0f));
+        const auto* viewport = ImGui::GetMainViewport();
+        const float rowHeight = ImGui::GetTextLineHeight() + 9.0f;
+        const float availableHeight = (std::max)(3.0f * rowHeight,
+            viewport->WorkPos.y + viewport->WorkSize.y - g::radarSpectatorListY - 8.0f);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(284.0f, 0.0f), ImVec2(284.0f, availableHeight));
         ImGui::SetNextWindowBgAlpha(0.0f);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
@@ -136,21 +140,13 @@ if (g::radarSpectatorList &&
                         spectator.name[0] ? spectator.name : KEVQ_TR("Player"),
                         KEVQ_TR("You"));
                     textColor = IM_COL32(255, 170, 139, 255);
-                } else if (spectator.targetName[0]) {
+                } else {
                     std::snprintf(
                         label,
                         sizeof(label),
                         "%s  ->  %s",
                         spectator.name[0] ? spectator.name : KEVQ_TR("Player"),
-                        spectator.targetName);
-                } else {
-                    std::snprintf(
-                        label,
-                        sizeof(label),
-                        "%s  [%s]",
-                        spectator.name[0] ? spectator.name : KEVQ_TR("Player"),
-                        KEVQ_TR("Free camera"));
-                    textColor = IM_COL32(145, 157, 176, 195);
+                        spectator.targetName[0] ? spectator.targetName : KEVQ_TR("Player"));
                 }
                 drawSpectatorText(
                     spectatorDrawList,

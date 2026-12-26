@@ -1,6 +1,7 @@
 #include "Features/Target/target.h"
 
 #include "Features/ESP/esp.h"
+#include "Features/ESP/State/snapshot_ring.h"
 #include "Features/ESP/weapon_catalog.h"
 #include "Features/Target/physics_bvh.h"
 #include "Features/Target/target_ballistics.h"
@@ -1457,18 +1458,37 @@ namespace
 
         float damage = snapshot.localWeaponDamage;
         int penetrationCount = 4;
-        std::vector<target::physics::PenetrationSegment> segments;
+        const float maxTraceDistance =
+            (std::min)(snapshot.localWeaponRange, capsuleHit.distance + 1.0f);
         const Vector3 rayEnd = snapshot.localEyePos +
-            forward * snapshot.localWeaponRange;
-        const bool geometryAvailable =
-            target::physics::TracePenetrationSegments(
+            forward * maxTraceDistance;
+        static thread_local std::vector<target::physics::PenetrationSegment> segments;
+        target::physics::TraceResult directTrace;
+        bool geometryAvailable = false;
+        bool hasDirectClear = false;
+        if (!autowall) {
+            geometryAvailable = target::physics::TraceRay(
+                snapshot.mapKey,
+                snapshot.localEyePos,
+                rayEnd,
+                &directTrace);
+            if (geometryAvailable &&
+                directTrace.hit &&
+                directTrace.distance < capsuleHit.distance - 1.0f) {
+                evaluation.reason = target::FireBlockReason::WallBlocked;
+                return evaluation;
+            }
+            hasDirectClear = geometryAvailable;
+        } else {
+            geometryAvailable = target::physics::TracePenetrationSegments(
                 snapshot.mapKey,
                 snapshot.localEyePos,
                 rayEnd,
                 segments);
+        }
         bool penetrated = false;
         evaluation.reason = target::FireBlockReason::WallBlocked;
-        if (geometryAvailable) {
+        if (geometryAvailable && !hasDirectClear) {
             for (const target::physics::PenetrationSegment& segment : segments) {
                 if (segment.enterDistance >= capsuleHit.distance - 1.0f)
                     break;
@@ -4013,6 +4033,11 @@ namespace
             lastMoveY);
     }
 
+    esp::state::AtomicSlot<g::TargetSettings> s_targetSettingsSlots[3] = {};
+    std::atomic<int> s_publishedTargetSettingsIdx{-1};
+    std::mutex s_targetSettingsPublishMutex;
+    int s_nextTargetSettingsWriteIdx = 0;
+
     void RuntimeWorkerLoop()
     {
         auto nextTick = std::chrono::steady_clock::now();
@@ -4031,8 +4056,12 @@ namespace
             }
 
             g::TargetSettings settings;
-            {
-                std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
+            const auto settingsLease = esp::state::TryAcquirePublishedLease(
+                s_targetSettingsSlots, s_publishedTargetSettingsIdx);
+            if (settingsLease) {
+                settings = *settingsLease;
+            } else {
+                std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
                 settings = g::targetSettings;
             }
             const bool inputCaptured = target::policy::IsInputCaptureActive(
@@ -4080,11 +4109,32 @@ void target::DrawOverlay()
         return;
 
     {
-        std::lock_guard<std::mutex> lock(s_workerMutex);
-        s_viewportWidth = g::gameViewport.width;
-        s_viewportHeight = g::gameViewport.height;
+        std::lock_guard<std::mutex> publishLock(s_targetSettingsPublishMutex);
+        esp::state::TryPublishAtomicSlot(
+            s_targetSettingsSlots,
+            s_publishedTargetSettingsIdx,
+            s_nextTargetSettingsWriteIdx,
+            [&](g::TargetSettings& target) { target = g::targetSettings; });
     }
-    s_workerCondition.notify_one();
+    static float s_lastPublishedViewportW = -1.0f;
+    static float s_lastPublishedViewportH = -1.0f;
+    if (s_lastPublishedViewportW != g::gameViewport.width ||
+        s_lastPublishedViewportH != g::gameViewport.height) {
+        s_lastPublishedViewportW = g::gameViewport.width;
+        s_lastPublishedViewportH = g::gameViewport.height;
+        bool notifyWorker = false;
+        {
+            std::lock_guard<std::mutex> lock(s_workerMutex);
+            if (s_viewportWidth != g::gameViewport.width ||
+                s_viewportHeight != g::gameViewport.height) {
+                s_viewportWidth = g::gameViewport.width;
+                s_viewportHeight = g::gameViewport.height;
+                notifyWorker = true;
+            }
+        }
+        if (notifyWorker)
+            s_workerCondition.notify_one();
+    }
 
     if (!g::targetEnabled || !g::targetFovEnabled)
         return;

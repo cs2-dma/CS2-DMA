@@ -30,16 +30,6 @@ inline bool isValidWorldPos(const Vector3& v)
            (std::fabs(v.x) + std::fabs(v.y) + std::fabs(v.z) > 1.0f);
 }
 
-namespace esp::validation {
-    
-    
-
-    inline bool IsValidVelocity(const Vector3& value)
-    {
-        return IsFiniteVec(value) && value.Length() < 5000.0f;
-    }
-}
-
 inline ImFont* GetEspNameFont()
 {
     if (g::fontEspName)

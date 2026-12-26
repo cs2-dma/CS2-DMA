@@ -29,22 +29,37 @@ function readCatalog(fileName) {
 }
 
 function duplicateTranslationKeys(text) {
-    const keys = [];
-    const keyPattern = /^\s{4}"((?:\\.|[^"\\])*)"\s*:/gm;
-    for (const match of text.matchAll(keyPattern)) {
-        const decoded = decodeCppString(match[1]);
-        if (decoded !== null)
-            keys.push(decoded);
-    }
-
-    const seen = new Set();
+    const stack = [];
     const duplicates = new Set();
-    for (const key of keys) {
-        if (seen.has(key))
-            duplicates.add(key);
-        seen.add(key);
+    const tokens = [...text.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]:,]|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/g)];
+    for (let index = 0; index < tokens.length; ++index) {
+        const token = tokens[index][0];
+        if (token === '{') stack.push(new Set());
+        else if (token === '[') stack.push(null);
+        else if (token === '}' || token === ']') stack.pop();
+        else if (token.startsWith('"') && tokens[index + 1]?.[0] === ':') {
+            const key = JSON.parse(token);
+            const keys = stack.at(-1);
+            if (keys?.has(key)) duplicates.add(key);
+            keys?.add(key);
+        }
     }
     return [...duplicates];
+}
+
+function validRuntimeCatalog(text) {
+    if (Buffer.byteLength(text) > 2 * 1024 * 1024) return false;
+    let root;
+    try { root = JSON.parse(text); } catch { return false; }
+    const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    if (!object(root) || !object(root.translations) || duplicateTranslationKeys(text).length) return false;
+    const validStructure = (value, depth) => depth <= 8 &&
+        (value === null || typeof value !== 'object' || Object.entries(value).every(([key, child]) =>
+            !key.includes('\0') && validStructure(child, depth + 1)));
+    if (!validStructure(root, 0)) return false;
+    const translations = Object.entries(root.translations);
+    return translations.length > 0 && translations.every(([key, value]) => key.length > 0 &&
+        typeof value === 'string' && value.length > 0 && compatibleFormats(key, value));
 }
 
 function shouldSkip(relativePath) {
@@ -91,28 +106,55 @@ function normalizeDmaFormat(value) {
 }
 
 function printfSignature(value) {
-    const result = [];
-    const pattern =
-        /%(?:\d+\$)?[-+ #0']*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:I64|I32|hh|ll|[hljztL])?[diuoxXfFeEgGaAcspn]/g;
-    for (const match of value.matchAll(pattern)) {
-        if (match[0] !== '%%')
-            result.push(match[0].replace(/^%(?:\d+\$)?/, '%'));
+    let result = '';
+    const pattern = /%[-+ #0']*(\*|\d+)?(?:\.(\*|\d*))?(I64|I32|hh|ll|[hljztL])?([diuoxXfFeEgGaAcsp])/y;
+    for (let index = 0; index < value.length; ++index) {
+        if (value[index] !== '%') continue;
+        if (value[index + 1] === '%') { ++index; continue; }
+        pattern.lastIndex = index;
+        const match = pattern.exec(value);
+        if (!match) return null;
+        result += '|' + (match[1] === '*' ? '*' : '') + (match[2] === '*' ? '*' : '') + (match[3] || '') + match[4];
+        index = pattern.lastIndex - 1;
     }
-    return result.join('|');
+    return result;
 }
 
-function replacementCount(value) {
-    let count = 0;
+function formatSignature(value) {
+    const argumentsList = [];
+    let automatic = false, explicit = false, nextIndex = 0;
     for (let index = 0; index < value.length; ++index) {
-        if (value[index] !== '{')
-            continue;
-        if (value[index + 1] === '{') {
-            ++index;
-            continue;
+        if (value[index] !== '{' && value[index] !== '}') continue;
+        if (value[index + 1] === value[index]) { ++index; continue; }
+        if (value[index] === '}') return null;
+        const end = value.indexOf('}', index + 1);
+        if (end < 0) return null;
+        const body = value.slice(index + 1, end);
+        if (body.includes('{')) return null;
+        const colon = body.indexOf(':');
+        const argument = colon < 0 ? body : body.slice(0, colon);
+        const spec = colon < 0 ? '' : body.slice(colon + 1);
+        if (!/^(?:[^{}][<^>]|[<^>])?[+ -]?#?0?\d*(?:\.\d+)?L?[aAbBcdeEfFgGopsxX?]?$/.test(spec) || /[^\x20-\x7e]/.test(spec)) return null;
+        let id;
+        if (!argument) { automatic = true; id = nextIndex++; }
+        else {
+            explicit = true;
+            if (!/^(?:0|[1-9]\d*)$/.test(argument)) return null;
+            id = Number(argument);
         }
-        ++count;
+        if ((automatic && explicit) || id > 4096) return null;
+        argumentsList.push([id, spec]);
+        index = end;
     }
-    return count;
+    argumentsList.sort((a,b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+    return JSON.stringify(argumentsList);
+}
+
+function compatibleFormats(source, translation) {
+    if (typeof translation !== 'string' || source.includes('\0') || translation.includes('\0')) return false;
+    const a = printfSignature(source), b = printfSignature(translation);
+    const c = formatSignature(source), d = formatSignature(translation);
+    return a !== null && b !== null && c !== null && d !== null && a === b && c === d;
 }
 
 function collectCaseInsensitiveDuplicates(keys) {
@@ -150,6 +192,18 @@ for (const map of grenadeDatabase.maps ?? []) {
 
 const errors = [];
 const warnings = [];
+const contracts = JSON.parse(fs.readFileSync(path.join(projectRoot, 'tools/tests/fixtures/localization_contracts.json'), 'utf8'));
+for (const [source, translation, expected] of contracts) {
+    if (compatibleFormats(source, translation) !== expected)
+        errors.push(`Format contract failed: ${JSON.stringify(source)}`);
+}
+const catalogCases = JSON.parse(fs.readFileSync(path.join(projectRoot, 'tools/tests/fixtures/localization_catalogs.json'), 'utf8'));
+for (const [id, source, expected] of catalogCases) {
+    if (validRuntimeCatalog(source) !== expected)
+        errors.push(`Catalog contract failed: ${id}`);
+}
+if (!validRuntimeCatalog(englishCatalog.text)) errors.push('English catalog violates the runtime contract');
+if (!validRuntimeCatalog(chineseCatalog.text)) errors.push('Chinese catalog violates the runtime contract');
 const duplicateEnglish = duplicateTranslationKeys(englishCatalog.text);
 const duplicateChinese = duplicateTranslationKeys(chineseCatalog.text);
 if (duplicateEnglish.length)
@@ -185,8 +239,7 @@ for (const key of englishKeys) {
         errors.push(`Invalid English value: ${key}`);
     if (typeof chinese[key] !== 'string' || !chinese[key])
         errors.push(`Invalid zh-CN value: ${key}`);
-    if (printfSignature(key) !== printfSignature(chinese[key]) ||
-        replacementCount(key) !== replacementCount(chinese[key])) {
+    if (!compatibleFormats(key, english[key]) || !compatibleFormats(key, chinese[key])) {
         errors.push(`Incompatible format arguments: ${key}`);
     }
 }

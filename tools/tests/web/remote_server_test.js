@@ -6,7 +6,24 @@ const vm = require("node:vm");
 const {EventEmitter} = require("node:events");
 const sockets = [];
 const intervals = [];
+const scheduled = new Set();
 let now = 10000;
+function schedule(callback, delay) {
+  const item = {callback, due:now+delay, unref() {return this;}};
+  scheduled.add(item);
+  return item;
+}
+function advance(ms) {
+  const until = now+ms;
+  for (;;) {
+    const due = [...scheduled].filter(item=>item.due<=until).sort((a,b)=>a.due-b.due)[0];
+    if (!due) break;
+    scheduled.delete(due);
+    now = due.due;
+    due.callback();
+  }
+  now = until;
+}
 const server = new EventEmitter();
 server.listen = () => {};
 const routes = new Map();
@@ -26,8 +43,12 @@ class Wss extends EventEmitter {
 }
 class Clock extends Date {static now() {return now;}}
 const context = vm.createContext({URL,Buffer,console,Date:Clock,
+  performance:{now:()=>now},
   process:{env:{},pid:1}, __dirname:path.join(__dirname,"fixture"),
   setInterval(callback,ms) {intervals.push({callback,ms}); return {unref() {}};},
+  setTimeout: schedule,
+  setImmediate(callback) {return schedule(callback,0);},
+  clearTimeout(item) {scheduled.delete(item);},
   require(name) {
     if (name==="http") return {createServer:()=>server};
     if (name==="express") return express;
@@ -67,17 +88,25 @@ publisher.emit("message",Buffer.from("{invalid json"));
 assert.equal(getLive().seq,100);
 const viewer = new Socket();
 sockets[1].emit("connection",viewer);
-const broadcast = intervals.find(item=>item.ms<100).callback;
+assert.ok(intervals.every(item=>item.ms>=1000),"No polling timer while idle");
 viewer.bufferedAmount=70000;
 send(publisher,frame(101,1001));
-broadcast();
+advance(0);
 assert.equal(viewer.sent.length,1);
 viewer.bufferedAmount=0;
-broadcast();
+advance(100);
 assert.equal(JSON.parse(viewer.sent.at(-1)).seq,101,"Skipped viewer never received latest state");
 assert.equal(viewer.sent.length,2);
-broadcast();
+advance(20);
 assert.equal(viewer.sent.length,2,"Unchanged frames must not be resent");
+send(publisher,frame(102,1002));
+advance(0);
+assert.equal(JSON.parse(viewer.sent.at(-1)).seq,102,"An idle relay must dispatch in the current iteration");
+for (let seq=103;seq<=115;++seq) send(publisher,frame(seq,1000+seq));
+advance(16);
+assert.equal(JSON.parse(viewer.sent.at(-1)).seq,102,"Do not exceed the configured cadence");
+advance(1);
+assert.equal(JSON.parse(viewer.sent.at(-1)).seq,115,"Only the newest pending snapshot should be dispatched");
 
 const next = new Socket();
 sockets[0].emit("connection",next);
@@ -86,10 +115,9 @@ assert.equal(getLive().map,"aim_botz");
 send(publisher,{...frame(102,1002),map:"old_source"});
 assert.equal(getLive().map,"aim_botz","Retired publisher overwrote active stream");
 next.close();
-now += 2999;
+advance(2999);
 assert.equal(getLive().source_state,"live","Reconnect grace period lost valid data");
-now += 2;
-broadcast();
+advance(2);
 assert.equal(getLive().source_state,"stale");
 assert.equal(getLive().p.length,0);
 assert.equal(getLive().w.length,0);
@@ -114,10 +142,10 @@ response.destroy=()=>{response.destroyed=true;};
 routes.get("/api/stream")(request,response);
 response.writableNeedDrain=true;
 send(reconnect,frame(2,2003,"source-C"));
-broadcast();
+advance(17);
 assert.equal(response.writes.length,1);
 response.writableNeedDrain=false;
-broadcast();
+advance(100);
 assert.equal(response.writes.length,2);
 const heartbeat=intervals.find(item=>item.ms===15000).callback;
 heartbeat();

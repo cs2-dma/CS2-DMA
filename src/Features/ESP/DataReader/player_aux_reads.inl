@@ -1,26 +1,5 @@
     static uint64_t s_lastPlayerIdentityAuxUs = 0;
 
-    auto resolveHandleCached = [&](uint32_t handleValue) -> uintptr_t {
-        if (!isValidEntityHandle(handleValue) || !entityList)
-            return 0;
-        const uint32_t entityIndex = handleValue & kEntityHandleMask;
-        const uint32_t block = entityIndex >> 9;
-        const uint32_t slot = entityIndex & kEntitySlotMask;
-        if (block >= EntityBlockCache::kBlockCount)
-            return 0;
-        uintptr_t entry = s_entityBlockCache.Get(block);
-        if (!entry) {
-            if (readPointer(entityList + 0x10 + 8ull * static_cast<uintptr_t>(block), &entry))
-                s_entityBlockCache.Store(block, entry);
-        }
-        if (!entry)
-            return 0;
-        uintptr_t entity = 0;
-        readPointer(entry + static_cast<uintptr_t>(s_activeEntitySlotSize) * slot, &entity);
-        if (!isLikelyGamePointer(entity))
-            s_entityBlockCache.Invalidate(block);
-        return isLikelyGamePointer(entity) ? entity : 0;
-    };
     static uint64_t s_lastPlayerMoneyAuxUs = 0;
     static uint64_t s_lastPlayerDefuserAuxUs = 0;
     static uint64_t s_lastPlayerSpectatorAuxUs = 0;
@@ -35,20 +14,6 @@
             s_lastPlayerSpectatorAuxUs = 0;
         }
     }
-
-    auto isLocalPlayerIndex = [&](int idx) -> bool {
-        if (idx < 0 || idx >= 64) return false;
-        const bool isLocalByIndex =
-            localControllerMaskBit > 0 &&
-            localControllerMaskBit <= 64 &&
-            idx == (localControllerMaskBit - 1);
-        const bool isLocalByPawn =
-            (localPawn != 0 && pawns[idx] == localPawn) ||
-            (s_localPawn != 0 && pawns[idx] == s_localPawn);
-        const bool isLocalByController =
-            localController != 0 && controllers[idx] == localController;
-        return isLocalByIndex || isLocalByPawn || isLocalByController;
-    };
 
     const uint64_t playerAuxNowUs = TickNowUs();
     const bool wantsPlayerIdentityAux =
@@ -69,8 +34,9 @@
         ofs.CPlayer_ObserverServices_m_iObserverMode > 0 &&
         ofs.CPlayer_ObserverServices_m_hObserverTarget > 0;
     const bool wantsPlayerSpectatorAux =
-        wantsRadarSpectatorList &&
-        hasObserverOffsets;
+        wantsRadarSpectatorList && entityList && hasObserverOffsets &&
+        (ofs.CCSPlayerController_m_hObserverPawn > 0 ||
+         ofs.CBasePlayerController_m_hPawn > 0 || ofs.CCSPlayerController_m_hPlayerPawn > 0);
 
     const bool playerIdentityAuxDue =
         wantsPlayerIdentityAux &&
@@ -84,23 +50,17 @@
         wantsPlayerDefuserAux &&
         (s_lastPlayerDefuserAuxUs == 0 ||
          (playerAuxNowUs - s_lastPlayerDefuserAuxUs) >= esp::intervals::kPlayerDefuserAuxUs);
-    const bool playerSpectatorDue = 
+    const bool playerSpectatorAuxDue =
         wantsPlayerSpectatorAux &&
         (s_lastPlayerSpectatorAuxUs == 0 ||
          (playerAuxNowUs - s_lastPlayerSpectatorAuxUs) >= esp::intervals::kPlayerSpectatorAuxUs);
-    const bool playerSpectatorAuxDue = playerSpectatorDue;
-
     const bool anyPlayerAuxDue = playerIdentityAuxDue || playerMoneyAuxDue ||
         playerDefuserAuxDue || playerSpectatorAuxDue;
     deferredFairness.Observe(DeferredLane::Auxiliary, anyPlayerAuxDue, playerAuxNowUs);
-    _playerAuxActiveTick = anyPlayerAuxDue && !_playerHierarchyActiveTick &&
+    _playerAuxActiveTick = anyPlayerAuxDue && !_playerHierarchyActiveTick && !reservedWorldLane &&
         (forcedDeferredLane == DeferredLane::Auxiliary ||
             (forcedDeferredLane == DeferredLane::None && !prioritizeBoneLane));
     if (_playerAuxActiveTick) deferredFairness.Served(DeferredLane::Auxiliary);
-
-    auto markDynamicPawnsCached = [&]() {
-        memcpy(s_cachedDynamicPawns, pawns, sizeof(s_cachedDynamicPawns));
-    };
 
     
     
@@ -110,8 +70,12 @@
     
     if (_playerAuxActiveTick) {
         bool queuedPrimary = false;
+        DWORD nameReadBytes[64] = {}, pingReadBytes[64] = {};
+        DWORD moneyServiceReadBytes[64] = {}, itemServiceReadBytes[64] = {}, defuserReadBytes[64] = {};
         auto& moneyServiceRefreshMask = s_playerReadScratch.moneyServiceRefreshMask;
         auto& itemServiceRefreshMask = s_playerReadScratch.itemServiceRefreshMask;
+        memset(moneyServiceRefreshMask, 0, sizeof(moneyServiceRefreshMask));
+        memset(itemServiceRefreshMask, 0, sizeof(itemServiceRefreshMask));
 
         for (int i = 0; i < 64; ++i) {
             if (playerIdentityAuxDue && controllers[i]) {
@@ -120,7 +84,7 @@
                         handle,
                         controllers[i] + ofs.CBasePlayerController_m_iszPlayerName,
                         &names[i],
-                        sizeof(names[i]));
+                        sizeof(names[i]), &nameReadBytes[i]);
                     queuedPrimary = true;
                 }
                 if (webRadarDemandActive && ofs.CBasePlayerController_m_iPing > 0) {
@@ -128,7 +92,7 @@
                         handle,
                         controllers[i] + ofs.CBasePlayerController_m_iPing,
                         &pings[i],
-                        sizeof(uint32_t));
+                        sizeof(uint32_t), &pingReadBytes[i]);
                     queuedPrimary = true;
                 }
             }
@@ -140,7 +104,7 @@
                             handle,
                             controllers[i] + ofs.CCSPlayerController_m_pInGameMoneyServices,
                             &moneyServices[i],
-                            sizeof(uintptr_t));
+                            sizeof(uintptr_t), &moneyServiceReadBytes[i]);
                         moneyServiceRefreshMask[i] = true;
                         queuedPrimary = true;
                     }
@@ -155,13 +119,13 @@
             }
 
             if (playerDefuserAuxDue && pawns[i]) {
-                if (pawns[i] != s_cachedDynamicPawns[i] || !s_cachedItemServices[i]) {
+                if (pawns[i] != s_cachedItemServicePawns[i] || !s_cachedItemServices[i]) {
                     if (ofs.C_CSPlayerPawnBase_m_pItemServices > 0) {
                         mem.AddScatterReadRequest(
                             handle,
                             pawns[i] + ofs.C_CSPlayerPawnBase_m_pItemServices,
                             &itemServices[i],
-                            sizeof(uintptr_t));
+                            sizeof(uintptr_t), &itemServiceReadBytes[i]);
                         itemServiceRefreshMask[i] = true;
                         queuedPrimary = true;
                     }
@@ -171,7 +135,7 @@
                         handle,
                         s_cachedItemServices[i] + ofs.CCSPlayer_ItemServices_m_bHasDefuser,
                         &hasDefuserFlags[i],
-                        sizeof(uint8_t));
+                        sizeof(uint8_t), &defuserReadBytes[i]);
                     queuedPrimary = true;
                 }
             }
@@ -183,114 +147,80 @@
         if (queuedPrimary)
             primaryScatterOk = mem.ExecuteReadScatter(handle);
 
-        if (!primaryScatterOk) {
-            if (playerIdentityAuxDue) {
-                memcpy(names, s_cachedPlayerNames, sizeof(names));
-                memcpy(pings, s_cachedPlayerPings, sizeof(pings));
-            }
-            if (playerMoneyAuxDue) {
-                memcpy(moneyServices, s_cachedMoneyServices, sizeof(moneyServices));
-                memcpy(moneys, s_cachedPlayerMoneys, sizeof(moneys));
-            }
-            if (playerDefuserAuxDue) {
-                memcpy(itemServices, s_cachedItemServices, sizeof(itemServices));
-                memcpy(hasDefuserFlags, s_cachedHasDefuserFlags, sizeof(hasDefuserFlags));
-            }
+        if (!primaryScatterOk)
             logUpdateDataIssue("scatter_aux_primary", "player_aux_primary_scatter_failed");
-        } else {
+
+        bool queuedChainedRefresh = false;
+        for (int i = 0; i < 64; ++i) {
+            if (playerMoneyAuxDue && moneyServiceRefreshMask[i]) {
+                if (moneyServiceReadBytes[i] != sizeof(uintptr_t) || !isLikelyGamePointer(moneyServices[i]))
+                    moneyServices[i] = 0;
+                if (moneyServices[i] && ofs.CCSPlayerController_InGameMoneyServices_m_iAccount > 0) {
+                    mem.AddScatterReadRequest(handle,
+                        moneyServices[i] + ofs.CCSPlayerController_InGameMoneyServices_m_iAccount,
+                        &moneys[i], sizeof(int), &moneyBytesRead[i]);
+                    queuedChainedRefresh = true;
+                }
+            }
+            if (playerDefuserAuxDue && itemServiceRefreshMask[i]) {
+                if (itemServiceReadBytes[i] != sizeof(uintptr_t) || !isLikelyGamePointer(itemServices[i]))
+                    itemServices[i] = 0;
+                if (itemServices[i] && ofs.CCSPlayer_ItemServices_m_bHasDefuser > 0) {
+                    hasDefuserFlags[i] = esp::data::kInvalidPlayerFlagSample;
+                    mem.AddScatterReadRequest(handle,
+                        itemServices[i] + ofs.CCSPlayer_ItemServices_m_bHasDefuser,
+                        &hasDefuserFlags[i], sizeof(uint8_t), &defuserReadBytes[i]);
+                    queuedChainedRefresh = true;
+                }
+            }
+        }
+        if (queuedChainedRefresh && !mem.ExecuteReadScatter(handle))
+            logUpdateDataIssue("scatter_aux_chain", "player_aux_chained_refresh_failed");
+
+        for (int i = 0; i < 64; ++i) {
             if (playerIdentityAuxDue) {
-                for (int i = 0; i < 64; ++i)
-                    names[i][sizeof(names[i]) - 1u] = '\0';
-            }
-
-            
-            bool queuedChainedRefresh = false;
-
-
-            if (playerMoneyAuxDue) {
-                for (int i = 0; i < 64; ++i) {
-                    if (!moneyServiceRefreshMask[i])
-                        continue;
-                    if (!isLikelyGamePointer(moneyServices[i])) {
-                        moneyServices[i] = 0;
-                        continue;
-                    }
-                    if (ofs.CCSPlayerController_InGameMoneyServices_m_iAccount > 0) {
-                        mem.AddScatterReadRequest(
-                            handle,
-                            moneyServices[i] + ofs.CCSPlayerController_InGameMoneyServices_m_iAccount,
-                            &moneys[i],
-                            sizeof(int), &moneyBytesRead[i]);
-                        queuedChainedRefresh = true;
-                    }
+                const bool sameController = controllers[i] && controllers[i] == s_cachedIdentityControllers[i];
+                if (nameReadBytes[i] != sizeof(names[i]) || names[i][0] == '\0') {
+                    if (sameController) memcpy(names[i], s_cachedPlayerNames[i], sizeof(names[i]));
+                    else memset(names[i], 0, sizeof(names[i]));
                 }
-            }
-
-            if (playerDefuserAuxDue) {
-                for (int i = 0; i < 64; ++i) {
-                    if (!itemServiceRefreshMask[i])
-                        continue;
-                    if (!isLikelyGamePointer(itemServices[i])) {
-                        itemServices[i] = 0;
-                        continue;
-                    }
-                    if (ofs.CCSPlayer_ItemServices_m_bHasDefuser > 0) {
-                        hasDefuserFlags[i] = esp::data::kInvalidPlayerFlagSample;
-                        mem.AddScatterReadRequest(
-                            handle,
-                            itemServices[i] + ofs.CCSPlayer_ItemServices_m_bHasDefuser,
-                            &hasDefuserFlags[i],
-                            sizeof(uint8_t));
-                        queuedChainedRefresh = true;
-                    }
-                }
-            }
-
-
-            
-            if (queuedChainedRefresh) {
-                if (!mem.ExecuteReadScatter(handle)) {
-                    
-                    for (int i = 0; i < 64; ++i) {
-                        if (moneyServiceRefreshMask[i] && moneyServices[i]) {
-                            moneys[i] = s_cachedPlayerMoneys[i];
-                            moneyBytesRead[i] = 0;
-                        }
-                        if (itemServiceRefreshMask[i] && itemServices[i])
-                            hasDefuserFlags[i] = s_cachedHasDefuserFlags[i];
-                    }
-                    logUpdateDataIssue("scatter_aux_chain", "player_aux_chained_refresh_failed");
-                }
-            }
-
-            
-            if (playerIdentityAuxDue) {
-                memcpy(s_cachedPlayerNames, names, sizeof(s_cachedPlayerNames));
-                memcpy(s_cachedPlayerPings, pings, sizeof(s_cachedPlayerPings));
-                memcpy(s_cachedIdentityControllers, controllers, sizeof(s_cachedIdentityControllers));
+                names[i][sizeof(names[i]) - 1u] = '\0';
+                if (pingReadBytes[i] != sizeof(pings[i]) || pings[i] > 100000u)
+                    pings[i] = sameController ? s_cachedPlayerPings[i] : 0u;
             }
             if (playerMoneyAuxDue) {
-                memcpy(s_cachedMoneyControllers, controllers, sizeof(s_cachedMoneyControllers));
-                for (int i=0;i<64;++i) {
-                    if (moneyBytesRead[i]==sizeof(int) && moneys[i]>=0 && moneys[i]<=1000000)
-                        s_moneySampleUs[i]=playerAuxNowUs;
-                    else
-                        moneys[i]=s_cachedPlayerMoneys[i];
+                const bool sameController = controllers[i] && controllers[i] == s_cachedMoneyControllers[i];
+                if (moneyServiceRefreshMask[i] && moneyServiceReadBytes[i] != sizeof(uintptr_t))
+                    moneyServices[i] = sameController ? s_cachedMoneyServices[i] : 0;
+                if (moneyBytesRead[i] == sizeof(int) && moneys[i] >= 0 && moneys[i] <= 1000000)
+                    s_moneySampleUs[i] = playerAuxNowUs;
+                else {
+                    moneys[i] = sameController ? s_cachedPlayerMoneys[i] : 0;
+                    if (!sameController) s_moneySampleUs[i] = 0;
                 }
-                memcpy(s_cachedMoneyServices, moneyServices, sizeof(s_cachedMoneyServices));
-                memcpy(s_cachedPlayerMoneys, moneys, sizeof(s_cachedPlayerMoneys));
             }
             if (playerDefuserAuxDue) {
-                for (int i = 0; i < 64; ++i) {
-                    if (!esp::data::IsValidPlayerFlagSample(hasDefuserFlags[i]))
-                        hasDefuserFlags[i] = 0;
-                }
-                memcpy(s_cachedItemServices, itemServices, sizeof(s_cachedItemServices));
-                memcpy(s_cachedHasDefuserFlags, hasDefuserFlags, sizeof(s_cachedHasDefuserFlags));
+                const bool samePawn = pawns[i] && pawns[i] == s_cachedItemServicePawns[i];
+                if (itemServiceRefreshMask[i] && itemServiceReadBytes[i] != sizeof(uintptr_t))
+                    itemServices[i] = samePawn ? s_cachedItemServices[i] : 0;
+                if (defuserReadBytes[i] != sizeof(uint8_t) || !esp::data::IsValidPlayerFlagSample(hasDefuserFlags[i]))
+                    hasDefuserFlags[i] = samePawn && itemServices[i] ? s_cachedHasDefuserFlags[i] : 0;
             }
-            
-            if (playerDefuserAuxDue)
-                markDynamicPawnsCached();
+        }
+        if (playerIdentityAuxDue) {
+            memcpy(s_cachedPlayerNames, names, sizeof(s_cachedPlayerNames));
+            memcpy(s_cachedPlayerPings, pings, sizeof(s_cachedPlayerPings));
+            memcpy(s_cachedIdentityControllers, controllers, sizeof(s_cachedIdentityControllers));
+        }
+        if (playerMoneyAuxDue) {
+            memcpy(s_cachedMoneyControllers, controllers, sizeof(s_cachedMoneyControllers));
+            memcpy(s_cachedMoneyServices, moneyServices, sizeof(s_cachedMoneyServices));
+            memcpy(s_cachedPlayerMoneys, moneys, sizeof(s_cachedPlayerMoneys));
+        }
+        if (playerDefuserAuxDue) {
+            memcpy(s_cachedItemServicePawns, pawns, sizeof(s_cachedItemServicePawns));
+            memcpy(s_cachedItemServices, itemServices, sizeof(s_cachedItemServices));
+            memcpy(s_cachedHasDefuserFlags, hasDefuserFlags, sizeof(s_cachedHasDefuserFlags));
         }
 
         
@@ -299,26 +229,62 @@
         if (playerDefuserAuxDue)    s_lastPlayerDefuserAuxUs    = playerAuxNowUs;
     }
 
-    static esp::data::ObserverState observerStates[64] = {};
+    constexpr int kIndependentLocalObserver = 64;
+    static esp::data::ObserverState observerStates[65] = {};
     static uint64_t observerResetSerial = 0;
+    static bool observerDemandLastTick = false;
     const auto currentObserverSerial = s_sceneResetSerial.load(std::memory_order_relaxed);
-    if (observerResetSerial != currentObserverSerial || !wantsPlayerSpectatorAux) {
+    if (observerResetSerial != currentObserverSerial || observerDemandLastTick != wantsPlayerSpectatorAux) {
         observerResetSerial = currentObserverSerial;
         for (auto& state : observerStates)
             state = {};
+        s_lastPlayerSpectatorAuxUs = 0;
+        s_spectatorPollTimeUs.store(0, std::memory_order_relaxed);
+        s_spectatorPollStat.store(0, std::memory_order_relaxed);
     }
-    for (int i = 0; i < 64; ++i) {
-        const bool alive = coreReadPlausible[i] && healths[i] > 0 && lifeStates[i] == 0 && teams[i] != 1;
-        if (alive || !esp::data::IsObserverStateFresh(observerStates[i], controllers[i], playerAuxNowUs))
-            observerStates[i] = {};
+    observerDemandLastTick = wantsPlayerSpectatorAux;
+
+    int localIdx = -1;
+    const bool localDead = s_localIsDead || s_localTeam == 1;
+    const auto isAliveForObserver = [&](int i) {
+        return coreReadPlausible[i] && healths[i] > 0 && lifeStates[i] == 0 && teams[i] != 1;
+    };
+    if (wantsPlayerSpectatorAux) {
+        for (int i = 0; i < 64; ++i) {
+            if (localController != 0 && controllers[i] == localController) {
+                localIdx = i;
+                break;
+            }
+        }
+        if (localIdx < 0 && localController == 0) {
+            for (int i = 0; i < 64; ++i) {
+                if (localPawn && localPawn == pawns[i] && controllers[i]) {
+                    localIdx = i;
+                    break;
+                }
+            }
+            if (localIdx < 0 && localControllerMaskBit > 0 && localControllerMaskBit <= 64 &&
+                controllers[localControllerMaskBit - 1] && (!localPawn || localDead))
+                localIdx = localControllerMaskBit - 1;
+        }
+        for (int i = 0; i < 64; ++i) {
+            if ((isAliveForObserver(i) && !(localDead && i == localIdx)) ||
+                !esp::data::IsObserverStateFresh(observerStates[i], controllers[i], playerAuxNowUs))
+                observerStates[i] = {};
+        }
+        if (localIdx >= 0 || !localDead ||
+            !esp::data::IsObserverStateFresh(observerStates[kIndependentLocalObserver], localController, playerAuxNowUs))
+            observerStates[kIndependentLocalObserver] = {};
     }
     if (_playerAuxActiveTick && playerSpectatorAuxDue) {
-        esp::data::ObserverSample samples[64] = {};
+        const auto observerReadStartUs = TickNowUs();
+        esp::data::ObserverSample samples[65]{};
         for (int i = 0; i < 64; ++i) {
-            const bool alive = coreReadPlausible[i] && healths[i] > 0 && lifeStates[i] == 0 && teams[i] != 1;
-            if (!alive)
+            if (!isAliveForObserver(i) || (localDead && i == localIdx))
                 samples[i].controller = controllers[i];
         }
+        if (localDead && localIdx < 0)
+            samples[kIndependentLocalObserver].controller = localController;
         const esp::data::ObserverOffsets observerOffsets = {
             ofs.CCSPlayerController_m_hObserverPawn, ofs.CBasePlayerController_m_hPawn,
             ofs.CCSPlayerController_m_hPlayerPawn, ofs.C_BasePlayerPawn_m_pObserverServices,
@@ -328,61 +294,122 @@
             [&](uintptr_t address, void* destination, size_t bytes, esp::data::ObserverReadBytes* completed) {
                 mem.AddScatterReadRequest(handle, address, destination, bytes, completed);
             }, [&]() { return mem.ExecuteReadScatter(handle); },
-            resolveHandleCached, isLikelyGamePointer);
-        for (int i = 0; i < 64; ++i)
+            [&](auto& candidates) {
+                constexpr auto blockCount = EntityBlockCache::kBlockCount;
+                uintptr_t blocks[blockCount] = {};
+                DWORD blockBytes[blockCount] = {};
+                bool blockQueued[blockCount] = {};
+                bool queuedBlocks = false;
+                for (const auto& row : candidates) {
+                    for (const auto& candidate : row) {
+                        if (!candidate.handle)
+                            continue;
+                        const auto block = (candidate.handle & kEntityHandleMask) >> 9;
+                        if (block >= blockCount || blockQueued[block] || blocks[block])
+                            continue;
+                        const auto cached = s_entityBlockCache.Get(block);
+                        if (isLikelyGamePointer(cached)) {
+                            blocks[block] = cached;
+                        } else {
+                            mem.AddScatterReadRequest(handle, entityList + 0x10u + 8ull * block,
+                                &blocks[block], sizeof(uintptr_t), &blockBytes[block]);
+                            blockQueued[block] = queuedBlocks = true;
+                        }
+                    }
+                }
+                if (queuedBlocks)
+                    mem.ExecuteReadScatter(handle);
+                for (uint32_t block = 0; block < blockCount; ++block) {
+                    if (!blockQueued[block])
+                        continue;
+                    if (blockBytes[block] == sizeof(uintptr_t) && isLikelyGamePointer(blocks[block]))
+                        s_entityBlockCache.Store(block, blocks[block]);
+                    else
+                        blocks[block] = 0;
+                }
+                bool queuedPawns = false;
+                for (auto& row : candidates) {
+                    for (auto& candidate : row) {
+                        if (!candidate.handle)
+                            continue;
+                        const auto index = candidate.handle & kEntityHandleMask;
+                        const auto block = index >> 9;
+                        if (block >= blockCount || !blocks[block])
+                            continue;
+                        mem.AddScatterReadRequest(handle,
+                            blocks[block] + static_cast<uintptr_t>(s_activeEntitySlotSize) * (index & kEntitySlotMask),
+                            &candidate.pawn, sizeof(candidate.pawn), &candidate.pawnBytes);
+                        queuedPawns = true;
+                    }
+                }
+                if (queuedPawns)
+                    mem.ExecuteReadScatter(handle);
+                for (const auto& row : candidates) {
+                    for (const auto& candidate : row) {
+                        const auto block = (candidate.handle & kEntityHandleMask) >> 9;
+                        if (candidate.handle && block < blockCount && blocks[block] &&
+                            candidate.pawnBytes != sizeof(uintptr_t))
+                            s_entityBlockCache.Invalidate(block);
+                    }
+                }
+            }, isLikelyGamePointer);
+        uint32_t candidateCount = 0, resolvedCount = 0, heldCount = 0;
+        for (int i = 0; i <= kIndependentLocalObserver; ++i) {
             esp::data::CommitObserverSample(observerStates[i], samples[i], playerAuxNowUs);
+            if (!samples[i].controller)
+                continue;
+            ++candidateCount;
+            resolvedCount += samples[i].resolved;
+            heldCount += !samples[i].resolved && observerStates[i].sampleUs != 0;
+        }
+        const uint64_t observerReadEndUs = TickNowUs();
+        s_spectatorPollStat.store((observerReadEndUs - observerReadStartUs) << 24 |
+            (static_cast<uint64_t>(heldCount) << 16) | (static_cast<uint64_t>(resolvedCount) << 8) | candidateCount,
+            std::memory_order_relaxed);
+        s_spectatorPollTimeUs.store(observerReadEndUs, std::memory_order_relaxed);
         s_lastPlayerSpectatorAuxUs = playerAuxNowUs;
     }
 
     auto& resolvedSpectators = s_playerReadScratch.resolvedSpectators;
     int resolvedSpectatorCount = 0;
     if (wantsPlayerSpectatorAux) {
-        int localIdx = -1;
-        for (int i = 0; i < 64; ++i) {
-            if (isLocalPlayerIndex(i)) {
-                localIdx = i;
-                break;
-            }
-        }
-        const bool localDead = s_localIsDead || s_localTeam == 1;
-        uint32_t watchedHandle = localControllerPawnHandle;
-        if (localIdx >= 0) {
-            watchedHandle = localDead
-                ? (esp::data::IsFollowingObserver(observerStates[localIdx].mode)
-                    ? observerStates[localIdx].target : 0u)
-                : pawnHandles[localIdx];
-        } else if (localDead) {
-            watchedHandle = 0u;
-        }
+        const auto& localObserver = observerStates[localIdx >= 0 ? localIdx : kIndependentLocalObserver];
+        const auto watchedHandle = esp::data::SelectWatchedObserverHandle(localDead, &localObserver,
+            localIdx >= 0 ? pawnHandles[localIdx] : 0u, localControllerPawnHandle);
         if (esp::data::IsObserverHandle(watchedHandle)) {
+            const auto currentName = [&](int i) {
+                return controllers[i] && controllers[i] == s_cachedIdentityControllers[i] ? s_cachedPlayerNames[i] : "";
+            };
+            const char* targetName = !localDead ? s_localName : "";
+            if (localDead) {
+                for (int j = 0; j < 64; ++j) {
+                    if (pawnHandles[j] == watchedHandle && controllers[j]) {
+                        targetName = currentName(j);
+                        break;
+                    }
+                }
+            }
             for (int i = 0; i < 64; ++i) {
                 const auto& state = observerStates[i];
-                if (isLocalPlayerIndex(i) ||
+                if (i == localIdx || (localController != 0 && controllers[i] == localController) ||
                     !esp::data::IsObserverStateFresh(state, controllers[i], playerAuxNowUs) ||
                     !esp::data::IsFollowingObserver(state.mode) || state.target != watchedHandle)
                     continue;
                 auto& out = resolvedSpectators[resolvedSpectatorCount++];
                 out = {};
                 out.valid = true;
-                const char* name = names[i][0] ? names[i] : s_cachedPlayerNames[i];
+                const char* name = currentName(i);
                 if (name[0])
                     strncpy_s(out.name, sizeof(out.name), name, _TRUNCATE);
                 else
                     std::snprintf(out.name, sizeof(out.name), "Player %d", i + 1);
                 out.targetIsLocal = !localDead;
-                const char* targetName = !localDead ? s_localName : nullptr;
-                if (localDead) {
-                    for (int j = 0; j < 64; ++j) {
-                        if (pawns[j] && pawnHandles[j] == watchedHandle) {
-                            targetName = names[j][0] ? names[j] : s_cachedPlayerNames[j];
-                            break;
-                        }
-                    }
-                }
-                if (targetName && targetName[0])
+                if (targetName[0])
                     strncpy_s(out.targetName, sizeof(out.targetName), targetName, _TRUNCATE);
             }
         }
     }
     s_spectatorCount = resolvedSpectatorCount;
-    memcpy(s_spectators, resolvedSpectators, sizeof(s_spectators));
+    if (resolvedSpectatorCount > 0)
+        memcpy(s_spectators, resolvedSpectators, sizeof(s_spectators[0]) * resolvedSpectatorCount);
+    s_spectatorPanelStat.store(wantsPlayerSpectatorAux ? resolvedSpectatorCount + 1u : 0u, std::memory_order_relaxed);

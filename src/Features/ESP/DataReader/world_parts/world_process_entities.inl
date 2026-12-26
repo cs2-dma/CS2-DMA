@@ -1,6 +1,5 @@
         if (worldScanOk && worldPositionsOk) {
         worldScanCommitted = true;
-        int unknownUtilityProbeCount = 0;
         static thread_local int16_t s_worldPawnOwnerBySlot[kMaxTrackedWorldEntities + 1];
         static thread_local int16_t s_worldControllerOwnerBySlot[65];
         const bool needsOwnerPlayerMaps =
@@ -37,6 +36,18 @@
             }
 
             const uint16_t rawItemId = worldItemDefs[idx];
+            const auto exactClass = static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]);
+            if (exactClass == esp::data::WorldEntityClass::PlantedC4) {
+                if (worldEntityReadComplete[idx]) {
+                    worldScanPlantedC4Entity = ent;
+                    s_worldEntityRefs[idx] = ent;
+                    s_worldEntityItemIds[idx] = 0;
+                    s_worldEntitySubclassIds[idx] = worldSubclassIds[idx];
+                    s_worldEntityClassKinds[idx] = worldClassKinds[idx];
+                    refreshTrackedWorldIndex(idx);
+                }
+                continue;
+            }
             Vector3 pos = worldPositions[idx];
             if (rawItemId == kWeaponC4Id &&
                 esp::data::IsWorldFieldReadComplete(
@@ -57,7 +68,6 @@
 
             const uint16_t itemId = normalizeWorldItemId(rawItemId);
             const uint32_t subclassId = worldSubclassIds[idx];
-            const auto exactClass = static_cast<esp::data::WorldEntityClass>(worldClassKinds[idx]);
             if (s_worldEntityRefs[idx] != ent || s_worldEntityItemIds[idx] != itemId || s_worldEntitySubclassIds[idx] != subclassId) {
                 s_worldEntityRefs[idx] = ent;
                 s_worldEntityItemIds[idx] = itemId;
@@ -109,7 +119,9 @@
             const bool posNonOrigin = isValidWorldPos(pos);
             const bool discoveryShardActive =
                 (worldDiscoveryShardCount <= 1u) ||
-                (static_cast<uint32_t>(idx - esp::data::kFirstWorldEntitySlot) % worldDiscoveryShardCount) == activeWorldDiscoveryShard;
+                esp::data::IsSlotInWorldDiscoveryShard(
+                    idx, esp::data::kFirstWorldEntitySlot, worldLimit,
+                    activeWorldDiscoveryShard, worldDiscoveryShardCount);
             // Sharding throttles discovery, not already tracked objects. Applying
             // it to every refresh made existing item markers blink on dense maps.
             const bool droppedItemDiscoveryAllowed = esp::data::ShouldProcessDroppedItem(
@@ -117,6 +129,7 @@
                 s_worldEntityChangedFlags[idx] == 0u && s_worldTrackedIndexPos[idx] != 0u);
             const bool droppedItemCandidate =
                 wantsDroppedItemMarkers &&
+                (worldDomainDroppedItemsDue || s_worldEntityChangedFlags[idx] != 0u) &&
                 !warmupWorldScan &&
                 knownDroppedItem &&
                 itemId < 1200 &&

@@ -391,8 +391,13 @@ namespace
                     client, "48 89 15 ?? ?? ?? ?? 48 89 42", 3, result));
                 AddResolved(result, "dwLocalPlayerController", ResolveRipPattern(
                     client, "48 8B 05 ?? ?? ?? ?? 41 89 BE", 3, result));
-                AddResolved(result, "dwPlantedC4", ResolveRipPattern(
-                    client, "48 8B 1D ?? ?? ?? ?? 45 32 F6", 3, result));
+                const auto plantedDuplicateCount = result.duplicatePatterns;
+                auto plantedC4 = ResolveRipPattern(client,
+                    runtime_offsets::resolver_policy::kPlantedC4Pattern, 3, result);
+                if (!plantedC4 && result.duplicatePatterns == plantedDuplicateCount)
+                    plantedC4 = ResolveRipPattern(client,
+                        runtime_offsets::resolver_policy::kLegacyPlantedC4Pattern, 3, result);
+                AddResolved(result, "dwPlantedC4", plantedC4);
                 AddResolved(result, "dwViewMatrix", ResolveRipPattern(
                     client, "48 8D 0D ?? ?? ?? ?? 48 C1 E0 06", 3, result));
                 AddResolved(result, "dwWeaponC4", ResolveRipPattern(

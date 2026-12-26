@@ -213,7 +213,8 @@ namespace
         const ULONG flags =
             GAA_FLAG_SKIP_ANYCAST |
             GAA_FLAG_SKIP_MULTICAST |
-            GAA_FLAG_SKIP_DNS_SERVER;
+            GAA_FLAG_SKIP_DNS_SERVER |
+            GAA_FLAG_INCLUDE_GATEWAYS;
 
         IP_ADAPTER_ADDRESSES* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
         ULONG result = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &bufferLength);
@@ -226,16 +227,25 @@ namespace
             return {};
         }
 
-        std::unordered_set<std::string> seen;
-        std::vector<std::string> addresses;
+        struct Candidate {
+            bool lanWithGateway;
+            ULONG metric;
+            std::string ip;
+        };
+        std::vector<Candidate> candidates;
         char textBuffer[INET_ADDRSTRLEN] = {};
 
         for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-            if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+            if (adapter->OperStatus != IfOperStatusUp ||
+                adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter->IfType == IF_TYPE_TUNNEL)
                 continue;
+            const bool lanWithGateway = adapter->FirstGatewayAddress &&
+                (adapter->IfType == IF_TYPE_ETHERNET_CSMACD || adapter->IfType == IF_TYPE_IEEE80211);
 
             for (auto* address = adapter->FirstUnicastAddress; address != nullptr; address = address->Next) {
                 if (!address->Address.lpSockaddr || address->Address.lpSockaddr->sa_family != AF_INET)
+                    continue;
+                if (address->DadState != IpDadStatePreferred && address->DadState != IpDadStateDeprecated)
                     continue;
 
                 auto* ipv4 = reinterpret_cast<sockaddr_in*>(address->Address.lpSockaddr);
@@ -243,16 +253,21 @@ namespace
                     continue;
 
                 const std::string ip = textBuffer;
-                if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0)
+                if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0 || ip == "0.0.0.0")
                     continue;
-                if (!seen.insert(ip).second)
-                    continue;
-
-                addresses.push_back(ip);
+                candidates.push_back({lanWithGateway, adapter->Ipv4Metric, ip});
             }
         }
 
-        std::sort(addresses.begin(), addresses.end());
+        std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.lanWithGateway != b.lanWithGateway) return a.lanWithGateway;
+            return a.metric < b.metric;
+        });
+        std::unordered_set<std::string> seen;
+        std::vector<std::string> addresses;
+        for (auto& candidate : candidates) {
+            if (seen.insert(candidate.ip).second) addresses.push_back(std::move(candidate.ip));
+        }
         return addresses;
     }
 
@@ -267,16 +282,22 @@ namespace
                 s_lanAddressCache = s_lanAddressRefresh.get();
                 s_lanAddressCacheUntil = s_lanAddressCache.empty()
                     ? now + std::chrono::seconds(2)
-                    : std::chrono::steady_clock::time_point::max();
+                    : now + std::chrono::seconds(5);
             } catch (...) {
+                s_lanAddressCache.clear();
                 s_lanAddressCacheUntil = now + std::chrono::seconds(2);
             }
             s_lanAddressRefreshRunning = false;
         }
 
         if (!s_lanAddressRefreshRunning && now >= s_lanAddressCacheUntil) {
-            s_lanAddressRefresh = std::async(std::launch::async, QueryLanIpv4Addresses);
-            s_lanAddressRefreshRunning = true;
+            try {
+                s_lanAddressRefresh = std::async(std::launch::async, QueryLanIpv4Addresses);
+                s_lanAddressRefreshRunning = true;
+            } catch (...) {
+                s_lanAddressCache.clear();
+                s_lanAddressCacheUntil = now + std::chrono::seconds(2);
+            }
         }
 
         return s_lanAddressCache;
@@ -327,6 +348,11 @@ std::string ui::menu_utils::FormatUnixMs(uint64_t ms)
 bool ui::menu_utils::RenderQrCode(const std::string& text, float size)
 {
     if (text.empty() || size <= 0.0f) {
+        ImGui::Dummy(ImVec2(size, size));
+        return false;
+    }
+
+    if (!ImGui::IsRectVisible(ImVec2(size, size))) {
         ImGui::Dummy(ImVec2(size, size));
         return false;
     }

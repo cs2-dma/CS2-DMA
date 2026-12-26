@@ -2,6 +2,8 @@
         DWORD inventoryCountBytesRead[64] = {};
         DWORD inventoryArrayBytesRead[64] = {};
         DWORD inventoryHandleBytesRead[64][kMaxInventoryWeapons] = {};
+        DWORD flashbangBytesRead[64] = {};
+        uint16_t flashbangSamples[64] = {};
         const bool fullInventoryNeedsAllPlayers =
             webRadarDemandActive || wantsNoKnifeInventoryData;
         const int fullInventoryCandidateCount = inventoryPlayerSlotCount;
@@ -26,7 +28,7 @@
                 const int inventorySlotCount = getInventorySlotCount(i);
                 for (int slot = 0; slot < inventorySlotCount; ++slot) {
                     if (inventoryWeaponIds[i][slot] == kWeaponC4Id ||
-                        inventoryWeapons[i][slot] == weaponC4Entity) {
+                        (weaponC4Entity != 0 && inventoryWeapons[i][slot] == weaponC4Entity)) {
                         inventoryHasBombBySlot[i] = true;
                         break;
                     }
@@ -54,7 +56,7 @@
                         ofs.C_EconEntity_m_AttributeManager +
                         ofs.C_AttributeContainer_m_Item +
                         ofs.C_EconItemView_m_iItemDefinitionIndex;
-                    mem.AddScatterReadRequest(
+                    queueInventoryRead(
                         handle,
                         itemDefAddress,
                         &inventoryWeaponIds[i][slot],
@@ -85,18 +87,27 @@
             const int i = inventoryPlayerSlots[inventorySlotIdx];
             if (!weaponServices[i] || ofs.CPlayer_WeaponServices_m_hMyWeapons <= 0)
                 continue;
-            mem.AddScatterReadRequest(
+            queueInventoryRead(
                 handle,
                 weaponServices[i] + ofs.CPlayer_WeaponServices_m_hMyWeapons,
                 &inventoryWeaponCounts[i],
                 sizeof(int),
                 &inventoryCountBytesRead[i]);
-            mem.AddScatterReadRequest(
+            queueInventoryRead(
                 handle,
                 weaponServices[i] + ofs.CPlayer_WeaponServices_m_hMyWeapons + 0x8,
                 &inventoryWeaponHandleArrays[i],
                 sizeof(uintptr_t),
                 &inventoryArrayBytesRead[i]);
+            if (webRadarDemandActive && ofs.CPlayer_WeaponServices_m_iAmmo > 0) {
+                queueInventoryRead(
+                    handle,
+                    weaponServices[i] + ofs.CPlayer_WeaponServices_m_iAmmo +
+                        esp::data::FlashbangStock::kAmmoIndex * sizeof(uint16_t),
+                    &flashbangSamples[i],
+                    sizeof(uint16_t),
+                    &flashbangBytesRead[i]);
+            }
             queuedInventoryHandleReads = true;
         }
         for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
@@ -105,7 +116,7 @@
                 continue;
             const int cachedSlotCount = std::clamp(s_cachedInvCounts[i], 0, kMaxInventoryWeapons);
             for (int slot = 0; slot < cachedSlotCount; ++slot) {
-                mem.AddScatterReadRequest(
+                queueInventoryRead(
                     handle,
                     s_cachedInvHandleArrays[i] + static_cast<uintptr_t>(slot) * sizeof(uint32_t),
                     &inventoryWeaponHandles[i][slot],
@@ -115,7 +126,7 @@
             queuedInventoryHandleReads = true;
         }
         if (queuedInventoryHandleReads) {
-            if (!mem.ExecuteReadScatter(handle)) {
+            if (!executeInventoryReads(handle)) {
                 fullInventoryReadFailed = true;
                 inventoryHandleFailures = 1;
                 memcpy(inventoryWeaponCounts, s_cachedInvCounts, sizeof(inventoryWeaponCounts));
@@ -127,6 +138,21 @@
                 memcpy(inventoryHasBombBySlot, s_cachedInventoryHasBombResolved, sizeof(inventoryHasBombBySlot));
                 logUpdateDataIssue("scatter_12_inv", "inventory_handles_failed_using_cached");
             } else {
+                for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
+                    const int i = inventoryPlayerSlots[inventorySlotIdx];
+                    if (flashbangBytesRead[i] == sizeof(uint16_t) &&
+                        flashbangSamples[i] <= esp::data::FlashbangStock::kMaxCount) {
+                        s_flashbangStock[i] = {
+                            pawns[i], weaponServices[i], pawnHandles[i], inventoryNowUs, flashbangSamples[i]
+                        };
+                    }
+                    if (inventoryCountBytesRead[i] != sizeof(int) ||
+                        inventoryArrayBytesRead[i] != sizeof(uintptr_t)) {
+                        inventoryWeaponCounts[i] = s_cachedInvCounts[i];
+                        inventoryWeaponHandleArrays[i] = s_cachedInvHandleArrays[i];
+                        inventoryCountBytesRead[i] = inventoryArrayBytesRead[i] = 0;
+                    }
+                }
                 for (uintptr_t& handleArray : inventoryWeaponHandleArrays) {
                     if (!isLikelyGamePointer(handleArray))
                         handleArray = 0;
@@ -148,26 +174,36 @@
                 }
 
                 bool arraysChanged = false;
+                bool inventoryArrayChanged[64] = {};
                 for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
                     const int i = inventoryPlayerSlots[inventorySlotIdx];
                     if (inventoryWeaponHandleArrays[i] != s_cachedInvHandleArrays[i] ||
                         inventoryWeaponCounts[i] != s_cachedInvCounts[i]) {
                         arraysChanged = true;
-                        break;
+                        inventoryArrayChanged[i] = true;
+                    }
+                    const bool newArray = inventoryWeaponHandleArrays[i] != s_cachedInvHandleArrays[i];
+                    const int retainedCount = newArray ? 0 : std::min(
+                        getInventorySlotCount(i), std::clamp(s_cachedInvCounts[i], 0, kMaxInventoryWeapons));
+                    for (int slot = retainedCount; slot < kMaxInventoryWeapons; ++slot) {
+                        inventoryWeaponHandles[i][slot] = 0;
+                        inventoryWeaponEntries[i][slot] = 0;
+                        inventoryWeapons[i][slot] = 0;
+                        inventoryWeaponIds[i][slot] = 0;
+                        inventoryHandleBytesRead[i][slot] = 0;
                     }
                 }
 
                 if (arraysChanged) {
-                    memcpy(inventoryWeaponHandles, s_cachedInventoryWeaponHandlesResolved, sizeof(inventoryWeaponHandles));
                     bool queuedFreshHandleReads = false;
                     for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
                         const int i = inventoryPlayerSlots[inventorySlotIdx];
                         const int inventorySlotCount = getInventorySlotCount(i);
-                        if (!inventoryWeaponHandleArrays[i] || inventorySlotCount <= 0)
+                        if (!inventoryArrayChanged[i] || !inventoryWeaponHandleArrays[i] || inventorySlotCount <= 0)
                             continue;
                         for (int slot = 0; slot < inventorySlotCount; ++slot) {
                             inventoryHandleBytesRead[i][slot] = 0;
-                            mem.AddScatterReadRequest(
+                            queueInventoryRead(
                                 handle,
                                 inventoryWeaponHandleArrays[i] + static_cast<uintptr_t>(slot) * sizeof(uint32_t),
                                 &inventoryWeaponHandles[i][slot],
@@ -176,9 +212,11 @@
                             queuedFreshHandleReads = true;
                         }
                     }
-                    if (queuedFreshHandleReads && !mem.ExecuteReadScatter(handle)) {
+                    if (queuedFreshHandleReads && !executeInventoryReads(handle)) {
                         fullInventoryReadFailed = true;
                         inventoryHandleFailures = 1;
+                        memcpy(inventoryWeaponCounts, s_cachedInvCounts, sizeof(inventoryWeaponCounts));
+                        memcpy(inventoryWeaponHandleArrays, s_cachedInvHandleArrays, sizeof(inventoryWeaponHandleArrays));
                         memcpy(inventoryWeaponHandles, s_cachedInventoryWeaponHandlesResolved, sizeof(inventoryWeaponHandles));
                         memcpy(inventoryWeaponEntries, s_cachedInventoryWeaponEntries, sizeof(inventoryWeaponEntries));
                         memcpy(inventoryWeapons, s_cachedInventoryWeaponsResolved, sizeof(inventoryWeapons));
@@ -205,12 +243,6 @@
                         }
                     }
                 }
-                for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
-                    const int i = inventoryPlayerSlots[inventorySlotIdx];
-                    s_cachedInvHandleArrays[i] = inventoryWeaponHandleArrays[i];
-                    s_cachedInvCounts[i] = inventoryWeaponCounts[i];
-                }
-
                 if (inventoryHandlesChanged) {
                 for (int inventorySlotIdx = 0;
                      inventorySlotIdx < inventoryPlayerSlotCount;
@@ -251,7 +283,7 @@
                     if (!missingEntityBlocks[block])
                         continue;
                     s_entityBlockCache.Invalidate(block);
-                    mem.AddScatterReadRequest(
+                    queueInventoryRead(
                         handle,
                         entityList + 0x10 + 8 * block,
                         &s_entityBlockCache.blocks[block],
@@ -271,7 +303,7 @@
                             continue;
                         }
                         const uint32_t handleSlot = weaponHandle & kEntitySlotMask;
-                        mem.AddScatterReadRequest(
+                        queueInventoryRead(
                             handle,
                             inventoryWeaponEntries[i][slot] +
                                 s_activeEntitySlotSize * handleSlot,
@@ -285,7 +317,7 @@
                         true))
                     queuedInventoryEntryReads = true;
                 if (queuedInventoryEntryReads) {
-                    if (!mem.ExecuteReadScatter(handle)) {
+                    if (!executeInventoryReads(handle)) {
                         fullInventoryReadFailed = true;
                         weaponEntryFailures = std::max(weaponEntryFailures, 1);
                         memcpy(inventoryWeaponEntries, s_cachedInventoryWeaponEntries, sizeof(inventoryWeaponEntries));
@@ -333,8 +365,6 @@
 
                         bool inventoryEntityRefreshFailed = false;
                         if (inventoryEntriesChanged) {
-                            
-                            memcpy(inventoryWeapons, s_cachedInventoryWeaponsResolved, sizeof(inventoryWeapons));
                             bool queuedInventoryEntityRefresh = false;
                             for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
                                 const int i = inventoryPlayerSlots[inventorySlotIdx];
@@ -344,7 +374,7 @@
                                     if (!isValidEntityHandle(weaponHandle) || !inventoryWeaponEntries[i][slot])
                                         continue;
                                     const uint32_t handleSlot = weaponHandle & kEntitySlotMask;
-                                    mem.AddScatterReadRequest(
+                                    queueInventoryRead(
                                         handle,
                                         inventoryWeaponEntries[i][slot] + s_activeEntitySlotSize * handleSlot,
                                         &inventoryWeapons[i][slot],
@@ -352,7 +382,7 @@
                                     queuedInventoryEntityRefresh = true;
                                 }
                             }
-                            if (queuedInventoryEntityRefresh && !mem.ExecuteReadScatter(handle)) {
+                            if (queuedInventoryEntityRefresh && !executeInventoryReads(handle)) {
                                 fullInventoryReadFailed = true;
                                 inventoryEntityRefreshFailed = true;
                                 weaponEntityFailures = std::max(weaponEntityFailures, 1);
@@ -416,19 +446,12 @@
                             }
                         }
 
-                        for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx) {
-                            const int i = inventoryPlayerSlots[inventorySlotIdx];
-                            memcpy(s_cachedInventoryWeaponEntries[i], inventoryWeaponEntries[i], sizeof(s_cachedInventoryWeaponEntries[i]));
-                            memcpy(s_cachedInventoryWeaponsResolved[i], inventoryWeapons[i], sizeof(s_cachedInventoryWeaponsResolved[i]));
-                        }
-
-                        
                         if (inventoryEntitiesChanged) {
                             const bool queuedInventoryMetaReads =
                                 queueInventoryWeaponMetadata(
                                     inventoryWeapons,
                                     true);
-                            if (queuedInventoryMetaReads && !mem.ExecuteReadScatter(handle)) {
+                            if (queuedInventoryMetaReads && !executeInventoryReads(handle)) {
                                 fullInventoryReadFailed = true;
                                 weaponMetaFailures = std::max(weaponMetaFailures, 1);
                                 memcpy(inventoryWeaponIds, s_cachedInventoryWeaponIdsResolved, sizeof(inventoryWeaponIds));
@@ -456,24 +479,17 @@
 
                         recomputeInventoryBombOwnership();
 
-                        for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx)
-                            storeInventoryFullSlotToCache(inventoryPlayerSlots[inventorySlotIdx]);
-                        if (inventoryEntitiesChanged)
+                        if (inventoryEntitiesChanged && !fullInventoryReadFailed)
                             s_lastInventoryMetaRefreshUs = inventoryNowUs;
                         }
                     }
                 } else {
                     recomputeInventoryBombOwnership();
-                    for (int inventorySlotIdx = 0;
-                         inventorySlotIdx < inventoryPlayerSlotCount;
-                         ++inventorySlotIdx) {
-                        storeInventoryFullSlotToCache(
-                            inventoryPlayerSlots[inventorySlotIdx]);
-                    }
                 }
                 }
 
                 const bool inventoryMetaRetryDue =
+                    !fullInventoryReadFailed &&
                     !inventoryHandlesChanged &&
                     esp::data::IsInventoryMetadataRetryDue(
                         wantsEspBombInfo ||
@@ -488,16 +504,27 @@
                         queueInventoryWeaponMetadata(
                             s_cachedInventoryWeaponsResolved,
                             true);
-                    if (queuedMetaOnlyReads && mem.ExecuteReadScatter(handle)) {
+                    if (queuedMetaOnlyReads && executeInventoryReads(handle)) {
                         recomputeInventoryBombOwnership();
-                        for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx)
-                            storeInventoryFullSlotToCache(inventoryPlayerSlots[inventorySlotIdx]);
                         s_lastInventoryMetaRefreshUs = inventoryNowUs;
+                    } else if (queuedMetaOnlyReads) {
+                        fullInventoryReadFailed = true;
+                        weaponMetaFailures = std::max(weaponMetaFailures, 1);
                     }
                 }
             }
         }
-        if (!fullInventoryReadFailed) {
+        if (fullInventoryReadFailed) {
+            memcpy(inventoryWeaponCounts, s_cachedInvCounts, sizeof(inventoryWeaponCounts));
+            memcpy(inventoryWeaponHandleArrays, s_cachedInvHandleArrays, sizeof(inventoryWeaponHandleArrays));
+            memcpy(inventoryWeaponHandles, s_cachedInventoryWeaponHandlesResolved, sizeof(inventoryWeaponHandles));
+            memcpy(inventoryWeaponEntries, s_cachedInventoryWeaponEntries, sizeof(inventoryWeaponEntries));
+            memcpy(inventoryWeapons, s_cachedInventoryWeaponsResolved, sizeof(inventoryWeapons));
+            memcpy(inventoryWeaponIds, s_cachedInventoryWeaponIdsResolved, sizeof(inventoryWeaponIds));
+            memcpy(inventoryHasBombBySlot, s_cachedInventoryHasBombResolved, sizeof(inventoryHasBombBySlot));
+        } else {
+            for (int inventorySlotIdx = 0; inventorySlotIdx < inventoryPlayerSlotCount; ++inventorySlotIdx)
+                storeInventoryFullSlotToCache(inventoryPlayerSlots[inventorySlotIdx]);
             fullInventoryC4CoverageComplete = inventoryPlayerSlotCount > 0;
             for (int inventorySlotIdx = 0;
                  inventorySlotIdx < inventoryPlayerSlotCount;

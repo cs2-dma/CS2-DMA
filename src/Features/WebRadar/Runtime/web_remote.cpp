@@ -9,6 +9,7 @@
 #include "app/Core/build_info.h"
 #include "app/Core/text_utils.h"
 #include "app/Platform/file_replace.h"
+#include "app/Platform/user_secret.h"
 #include <Windows.h>
 #include <bcrypt.h>
 
@@ -47,6 +48,12 @@ namespace
     using app::text::Trim;
     using webradar::runtime::Base64Encode;
     using webradar::runtime::SendAll;
+    std::mutex remoteSettingsFileMutex;
+
+    constexpr std::string_view kCheckRemoteNode =
+        "command -v npm >/dev/null 2>&1 && "
+        "/usr/bin/node -e \"if (![24,26].includes(Number(process.versions.node.split('.')[0]))) process.exit(1)\" "
+        "|| { echo 'Install Node.js 24 or 26 LTS at /usr/bin/node and npm before deploying.'; exit 19; }; ";
 
     uint64_t UnixNowMs()
     {
@@ -70,13 +77,39 @@ namespace
     std::filesystem::path BuildSettingsPath(std::string_view profileName)
     {
         (void)profileName;
-        return app::paths::GetConfigDirectory() / "WebRadarConfig.json";
+        const auto directory = app::paths::GetConfigDirectory();
+        return directory.empty() ? std::filesystem::path{} : directory / "WebRadarConfig.json";
     }
 
     std::filesystem::path BuildLegacySettingsPath(std::string_view profileName)
     {
-        return app::paths::GetConfigDirectory() /
-               (SanitizeLegacyWebProfileName(profileName) + ".web.json");
+        const auto directory = app::paths::GetConfigDirectory();
+        return directory.empty() ? std::filesystem::path{} :
+            directory / (SanitizeLegacyWebProfileName(profileName) + ".web.json");
+    }
+
+    bool WriteRemoteSettingsJson(const std::filesystem::path& path, const nlohmann::ordered_json& root)
+    {
+        std::error_code ec;
+        return app::platform::WriteFileAtomically(path, root.dump(4), ec);
+    }
+
+    enum class RemoteSettingsRead { Valid, Missing, Unusable };
+
+    RemoteSettingsRead ReadRemoteSettingsJson(const std::filesystem::path& path, nlohmann::ordered_json& root)
+    {
+        std::string text;
+        std::error_code ec;
+        if (!app::platform::ReadFileBounded(path, 64u * 1024u, text, ec)) {
+            return ec == std::errc::no_such_file_or_directory
+                ? RemoteSettingsRead::Missing : RemoteSettingsRead::Unusable;
+        }
+        bool tooDeep = false;
+        root = nlohmann::ordered_json::parse(text, [&](int depth, auto, auto&) {
+            tooDeep = tooDeep || depth > 16;
+            return !tooDeep;
+        }, false);
+        return root.is_object() && !tooDeep ? RemoteSettingsRead::Valid : RemoteSettingsRead::Unusable;
     }
 
     bool IsConfigured(const webradar::remote::Settings& settings)
@@ -322,7 +355,9 @@ namespace
             reinterpret_cast<const unsigned char*>(hash), 32);
         while (!fingerprint.empty() && fingerprint.back() == '=') fingerprint.pop_back();
         const std::string endpoint = ToLowerAscii(Trim(settings.host)) + ":" + std::to_string(settings.sshPort);
-        const auto path = app::paths::GetSettingsDirectory() / "ssh_known_hosts.json";
+        const auto settingsDirectory = app::paths::GetSettingsDirectory();
+        if (settingsDirectory.empty()) return fail("SSH trust store is unavailable; password was not sent.");
+        const auto path = settingsDirectory / "ssh_known_hosts.json";
         nlohmann::json trusted = nlohmann::json::object();
         std::ifstream input(path, std::ios::binary);
         if (input.is_open()) {
@@ -341,16 +376,7 @@ namespace
             return fail("SSH server key was not trusted; password was not sent.");
         trusted[endpoint] = fingerprint;
         std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        auto temporary = path;
-        temporary += ".tmp";
-        {
-            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            output << trusted.dump(2);
-            output.flush();
-            if (!output.good()) return fail("Cannot save SSH server identity; password was not sent.");
-        }
-        return app::platform::ReplaceFileWithTemp(temporary, path, ec) ||
+        return app::platform::WriteFileAtomically(path, trusted.dump(2), ec) ||
             fail("Cannot commit SSH server identity; password was not sent.");
     }
 
@@ -416,7 +442,7 @@ namespace
 
             if (!VerifySshHost(session_, settings, outError)) return false;
             const std::string login = Trim(settings.login);
-            const std::string password = settings.password;
+            const std::string& password = settings.password;
             const int auth = libssh2_userauth_password_ex(
                 session_,
                 login.c_str(),
@@ -924,7 +950,6 @@ namespace
                             app::diagnostics::WriteFallbackError(
                                 "Remote WebRadar connection cleanup failed");
                         }
-                        WSACleanup();
                         Sleep(500);
                     }
                 });
@@ -962,10 +987,9 @@ namespace
             bool disabled = false;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                settings_ = settings;
-                settings_.host = Trim(settings_.host);
-                settings_.webPort = std::clamp(settings_.webPort, 1, 65535);
-                settings_.sshPort = std::clamp(settings_.sshPort, 1, 65535);
+                settings_.enabled = settings.enabled;
+                settings_.host = Trim(settings.host);
+                settings_.webPort = std::clamp(settings.webPort, 1, 65535);
                 stats_.enabled = settings_.enabled;
                 stats_.configured = IsConfigured(settings_);
                 disabled = !settings_.enabled;
@@ -1107,10 +1131,21 @@ namespace
 
         void Loop()
         {
-            WSADATA wsa = {};
-            const int startupResult = WSAStartup(MAKEWORD(2, 2), &wsa);
-            if (startupResult != 0) {
-                SetError("Winsock initialization failed: " + std::to_string(startupResult));
+            struct WsaScope final {
+                int startupResult = 0;
+                explicit WsaScope() noexcept
+                {
+                    WSADATA wsa = {};
+                    startupResult = WSAStartup(MAKEWORD(2, 2), &wsa);
+                }
+                ~WsaScope() noexcept
+                {
+                    if (startupResult == 0)
+                        WSACleanup();
+                }
+            } wsaScope;
+            if (wsaScope.startupResult != 0) {
+                SetError("Winsock initialization failed: " + std::to_string(wsaScope.startupResult));
                 return;
             }
 
@@ -1177,7 +1212,6 @@ namespace
             }
 
             CloseConnection();
-            WSACleanup();
         }
 
     private:
@@ -1199,25 +1233,19 @@ namespace
         return sender;
     }
 
-    const char* RemoteServerJs()
+    bool WriteDeployResource(const char* resourceName, const std::filesystem::path& path)
     {
-        static const std::string script = [] {
-            const HMODULE module = GetModuleHandleW(nullptr);
-            const HRSRC resource = FindResourceA(module, "REMOTE_SERVER_JS", MAKEINTRESOURCEA(10));
-            if (!resource) return std::string{};
-            const HGLOBAL loaded = LoadResource(module, resource);
-            if (!loaded) return std::string{};
-            const char* data = static_cast<const char*>(LockResource(loaded));
-            return data ? std::string(data, SizeofResource(module, resource)) : std::string{};
-        }();
-        return script.c_str();
-    }
-
-    const char* PackageJson()
-    {
-        return R"JSON({"name":"kevqdma-webradar-server","version":")JSON"
-            KEVQDMA_VERSION_STRING
-            R"JSON(","private":true,"main":"server.js","scripts":{"start":"node server.js"},"dependencies":{"express":"5.3.0","ws":"8.22.0"},"engines":{"node":">=18"}})JSON";
+        const HMODULE module = GetModuleHandleW(nullptr);
+        const HRSRC resource = FindResourceA(module, resourceName, MAKEINTRESOURCEA(10));
+        const HGLOBAL loaded = resource ? LoadResource(module, resource) : nullptr;
+        const auto* data = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+        const DWORD size = resource ? SizeofResource(module, resource) : 0;
+        if (!data || size == 0) return false;
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        if (!file) return false;
+        file.write(data, static_cast<std::streamsize>(size));
+        file.close();
+        return static_cast<bool>(file);
     }
 
     struct ResourceExportContext {
@@ -1322,7 +1350,7 @@ namespace webradar::remote
         return Sender().HasDemand();
     }
 
-    Settings CaptureSettingsFromGlobals()
+    Settings CaptureSettingsFromGlobals(bool includePassword)
     {
         std::lock_guard<std::recursive_mutex> lock(g::settingsMutex);
         Settings settings;
@@ -1331,7 +1359,8 @@ namespace webradar::remote
         settings.webPort = g::webRadarRemoteWebPort;
         settings.sshPort = g::webRadarRemoteSshPort;
         settings.login = g::webRadarRemoteLogin;
-        settings.password = g::webRadarRemotePassword;
+        if (includePassword)
+            settings.password = g::webRadarRemotePassword;
         settings.remotePath = g::webRadarRemotePath;
         return settings;
     }
@@ -1344,22 +1373,44 @@ namespace webradar::remote
         g::webRadarRemoteWebPort = settings.webPort;
         g::webRadarRemoteSshPort = settings.sshPort;
         g::webRadarRemoteLogin = settings.login;
-        g::webRadarRemotePassword = settings.password;
+        g::SetWebRadarRemotePassword(settings.password);
         g::webRadarRemotePath = settings.remotePath;
     }
 
     bool LoadSettings(std::string_view profileName)
     {
         Settings settings;
-        auto path = BuildSettingsPath(profileName);
-        const auto legacyPath = BuildLegacySettingsPath(profileName);
-        if (!std::filesystem::exists(path) && std::filesystem::exists(legacyPath))
-            path = legacyPath;
-        std::ifstream file(path, std::ios::binary);
-        if (file.is_open()) {
-            nlohmann::json root = nlohmann::json::parse(file, nullptr, false);
-            if (!root.is_discarded() && root.is_object()) {
-                ParseSettingsJson(root, settings);
+        {
+            std::lock_guard lock(remoteSettingsFileMutex);
+            auto path = BuildSettingsPath(profileName);
+            const auto legacyPath = BuildLegacySettingsPath(profileName);
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec) && !ec && std::filesystem::exists(legacyPath, ec))
+                path = legacyPath;
+            app::platform::FileTransactionLock transaction(path);
+            nlohmann::ordered_json root;
+            const auto read = transaction ? ReadRemoteSettingsJson(path, root) : RemoteSettingsRead::Unusable;
+            if (read == RemoteSettingsRead::Unusable) {
+                app::diagnostics::WriteFallbackError("WebRadar settings unreadable; existing settings were not changed.");
+                return false;
+            }
+            if (read == RemoteSettingsRead::Valid) {
+                ParseSettingsJson(nlohmann::json(root), settings);
+                if (const auto secret = root.find("PasswordProtected"); secret != root.end()) {
+                    settings.password.clear();
+                    if (secret->is_string())
+                        settings.password = app::platform::UnprotectUserSecret(
+                            secret->get_ref<const std::string&>()).value_or(std::string{});
+                } else if (const auto old = root.find("Password");
+                    old != root.end() && old->is_string() &&
+                    old->get_ref<const std::string&>().size() <= app::platform::kMaximumUserSecretBytes) {
+                    if (auto secretValue = app::platform::ProtectUserSecret(settings.password)) {
+                        root.erase("Password");
+                        root["PasswordProtected"] = std::move(*secretValue);
+                        if (!WriteRemoteSettingsJson(path, root))
+                            app::diagnostics::WriteFallbackError("Could not migrate WebRadar SSH password.");
+                    }
+                }
             }
         }
 
@@ -1374,31 +1425,31 @@ namespace webradar::remote
         return true;
     }
 
-    bool SaveSettings(std::string_view profileName, const Settings& settings)
+    bool SaveProtectedSettings(std::string_view profileName, const Settings& settings,
+        std::string_view protectedPassword)
     {
+        std::lock_guard lock(remoteSettingsFileMutex);
         const auto path = BuildSettingsPath(profileName);
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        nlohmann::ordered_json root;
+        app::platform::FileTransactionLock transaction(path);
+        if (!transaction)
+            return false;
+        nlohmann::ordered_json root = nlohmann::ordered_json::object();
+        if (ReadRemoteSettingsJson(path, root) == RemoteSettingsRead::Unusable)
+            return false;
+        if (protectedPassword.empty()) {
+            if (const auto old = root.find("PasswordProtected"); old != root.end() &&
+                (!old->is_string() || !app::platform::UnprotectUserSecret(old->get_ref<const std::string&>())))
+                return false;
+        }
         root["EnableWeb"] = settings.enabled;
         root["Host"] = settings.host;
         root["WebPort"] = std::clamp(settings.webPort, 1, 65535);
         root["SshPort"] = std::clamp(settings.sshPort, 1, 65535);
         root["Login"] = settings.login;
-        root["Password"] = settings.password;
+        root["PasswordProtected"] = protectedPassword;
+        root.erase("Password");
         root["RemotePath"] = settings.remotePath;
-        auto temporary = path;
-        temporary += ".tmp";
-        {
-            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-            if (!file.is_open())
-                return false;
-            file << root.dump(4);
-            file.flush();
-            if (!file.good())
-                return false;
-        }
-        return app::platform::ReplaceFileWithTemp(temporary, path, ec);
+        return WriteRemoteSettingsJson(path, root);
     }
 
     bool TestPing(const Settings& settings, int* outMs, std::string* outError)
@@ -1473,10 +1524,9 @@ namespace webradar::remote
             << "test -d \"$ROOT\" || { echo 'missing remote directory'; exit 10; }; "
             << "test -f \"$ROOT/server.js\" || { echo 'missing server.js'; exit 11; }; "
             << "test -f \"$ROOT/package.json\" || { echo 'missing package.json'; exit 12; }; "
+            << "test -f \"$ROOT/package-lock.json\" || { echo 'missing package-lock.json; redeploy the current package'; exit 12; }; "
             << "test -f \"$ROOT/public/index.html\" || { echo 'missing public/index.html'; exit 13; }; "
-            << "command -v node >/dev/null 2>&1 || { echo 'node is not installed'; exit 14; }; "
-            << "command -v npm >/dev/null 2>&1 || { echo 'npm is not installed'; exit 15; }; "
-            << "node -e \"if (Number(process.versions.node.split('.')[0]) < 18) process.exit(1)\" || { echo 'Node.js 18 or newer is required'; exit 19; }; "
+            << kCheckRemoteNode
             << "test -d \"$ROOT/node_modules/express\" || { echo 'missing express dependency'; exit 16; }; "
             << "test -d \"$ROOT/node_modules/ws\" || { echo 'missing ws dependency'; exit 17; }; "
             << "systemctl is-active --quiet kevqdma-webradar || { systemctl --no-pager --lines=20 status kevqdma-webradar 2>&1; exit 18; }; "
@@ -1504,12 +1554,28 @@ namespace webradar::remote
     bool ExportDeployPackage(const Settings& settings, std::filesystem::path* outPath, std::string* outError)
     {
         (void)settings;
-        const auto deployRoot = app::paths::GetRuntimeDataDirectory() / "webradar_web_deploy";
+        const auto dataRoot = app::paths::GetRuntimeDataDirectory();
+        if (dataRoot.empty() || !dataRoot.is_absolute()) {
+            if (outError) *outError = "Runtime data directory is unavailable.";
+            return false;
+        }
+        const auto deployRoot = dataRoot / "webradar_web_deploy";
         const auto publicDir = deployRoot / "public";
         const auto assetDir = app::paths::ResolveWebRadarAssetDirectory();
 
         std::error_code ec;
+        const auto resolvedData = std::filesystem::weakly_canonical(dataRoot, ec);
+        if (ec) return false;
+        const auto resolvedDeploy = std::filesystem::weakly_canonical(deployRoot, ec);
+        if (ec || resolvedDeploy.parent_path() != resolvedData || resolvedDeploy.filename() != L"webradar_web_deploy") {
+            if (outError) *outError = "Deploy directory is outside the runtime data directory.";
+            return false;
+        }
         std::filesystem::remove_all(deployRoot, ec);
+        if (ec) {
+            if (outError) *outError = "Cannot reset deploy directory.";
+            return false;
+        }
         ec.clear();
         std::filesystem::create_directories(publicDir, ec);
         if (ec) {
@@ -1536,28 +1602,11 @@ namespace webradar::remote
             }
         }
 
-        {
-            std::ofstream serverFile(deployRoot / "server.js", std::ios::binary | std::ios::trunc);
-            if (!serverFile.is_open()) {
-                if (outError)
-                    *outError = "Cannot write server.js.";
-                return false;
-            }
-            const char* serverSource = RemoteServerJs();
-            if (!serverSource || !*serverSource) {
-                if (outError) *outError = "Embedded WebRadar server is unavailable.";
-                return false;
-            }
-            serverFile << serverSource;
-        }
-        {
-            std::ofstream packageFile(deployRoot / "package.json", std::ios::binary | std::ios::trunc);
-            if (!packageFile.is_open()) {
-                if (outError)
-                    *outError = "Cannot write package.json.";
-                return false;
-            }
-            packageFile << PackageJson();
+        if (!WriteDeployResource("REMOTE_SERVER_JS", deployRoot / "server.js") ||
+            !WriteDeployResource("REMOTE_PACKAGE_JSON", deployRoot / "package.json") ||
+            !WriteDeployResource("REMOTE_PACKAGE_LOCK", deployRoot / "package-lock.json")) {
+            if (outError) *outError = "Cannot export embedded WebRadar server package.";
+            return false;
         }
 
         if (outPath)
@@ -1608,6 +1657,9 @@ namespace webradar::remote
         ReportDeployProgress(progress, "Deploy: connecting to VDS by SSH...");
         if (!ssh.Connect(settings, 20000, outError))
             return false;
+        if (!RunSshCommand(ssh, std::string(kCheckRemoteNode) + "node --version; npm --version",
+                nullptr, outError, 30000))
+            return false;
 
         const std::string stagingPath = remotePath + "/.deploy_tmp";
         ReportDeployProgress(progress, "Deploy: preparing remote directory...");
@@ -1626,6 +1678,13 @@ namespace webradar::remote
         if (!SftpUploadDirectory(ssh, deployRoot, stagingPath, outError))
             return false;
 
+        ReportDeployProgress(progress, "Deploy: installing locked dependencies in staging...");
+        const std::string installNpm = "set -e; cd " + ShellQuote(stagingPath) +
+            "; npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error; /usr/bin/node --check server.js";
+        libssh2_session_set_timeout(ssh.Get(), 180000);
+        if (!RunSshCommand(ssh, installNpm, nullptr, outError, 180000))
+            return false;
+
         ReportDeployProgress(progress, "Deploy: replacing WebRadar files...");
         std::ostringstream replaceRemote;
         replaceRemote
@@ -1634,25 +1693,23 @@ namespace webradar::remote
             << "TMP=" << ShellQuote(stagingPath) << "; "
             << "BACKUP=\"$ROOT/.deploy_backup\"; "
             << "rollback() { "
-            << "rm -rf \"$ROOT/public\" \"$ROOT/server.js\" \"$ROOT/package.json\"; "
-            << "if [ -d \"$BACKUP/public\" ]; then mv \"$BACKUP/public\" \"$ROOT/public\"; fi; "
-            << "if [ -f \"$BACKUP/server.js\" ]; then mv \"$BACKUP/server.js\" \"$ROOT/server.js\"; fi; "
-            << "if [ -f \"$BACKUP/package.json\" ]; then mv \"$BACKUP/package.json\" \"$ROOT/package.json\"; fi; "
+            << "for file in public server.js package.json package-lock.json node_modules; do "
+            << "if [ -e \"$BACKUP/$file\" ]; then rm -rf \"$ROOT/$file\"; mv \"$BACKUP/$file\" \"$ROOT/$file\"; "
+            << "elif [ ! -e \"$TMP/$file\" ]; then rm -rf \"$ROOT/$file\"; fi; done; "
             << "rm -rf \"$TMP\" \"$BACKUP\"; "
             << "}; "
             << "test -f \"$TMP/server.js\"; "
             << "test -f \"$TMP/package.json\"; "
+            << "test -f \"$TMP/package-lock.json\"; "
+            << "test -d \"$TMP/node_modules\"; "
             << "test -f \"$TMP/public/index.html\"; "
             << "rm -rf \"$BACKUP\"; "
             << "mkdir -p \"$BACKUP\"; "
-            << "if [ -d \"$ROOT/public\" ]; then mv \"$ROOT/public\" \"$BACKUP/public\"; fi; "
-            << "if [ -f \"$ROOT/server.js\" ]; then mv \"$ROOT/server.js\" \"$BACKUP/server.js\"; fi; "
-            << "if [ -f \"$ROOT/package.json\" ]; then mv \"$ROOT/package.json\" \"$BACKUP/package.json\"; fi; "
             << "trap 'rollback' ERR; "
-            << "rm -f \"$ROOT/README_DEPLOY.txt\"; "
-            << "mv \"$TMP/public\" \"$ROOT/public\"; "
-            << "mv \"$TMP/server.js\" \"$ROOT/server.js\"; "
-            << "mv \"$TMP/package.json\" \"$ROOT/package.json\"; "
+            << "for file in public server.js package.json package-lock.json node_modules; do "
+            << "if [ -e \"$ROOT/$file\" ]; then mv \"$ROOT/$file\" \"$BACKUP/$file\"; fi; done; "
+            << "for file in public server.js package.json package-lock.json node_modules; do "
+            << "mv \"$TMP/$file\" \"$ROOT/$file\"; done; "
             << "trap - ERR; "
             << "rm -rf \"$BACKUP\" \"$TMP\"";
         if (!RunSshCommand(ssh, replaceRemote.str(), nullptr, outError, 30000))
@@ -1695,31 +1752,6 @@ namespace webradar::remote
             "[Install]",
             "WantedBy=multi-user.target"
         };
-
-        std::ostringstream installSystem;
-        installSystem
-            << "set -e; "
-            << "if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then "
-            << "export DEBIAN_FRONTEND=noninteractive; "
-            << "apt-get update -y; "
-            << "apt-get install -y nodejs npm; "
-            << "fi; "
-            << "node -e \"if (Number(process.versions.node.split('.')[0]) < 18) process.exit(1)\" || { echo 'Node.js 18 or newer is required'; exit 19; }; "
-            << "node --version; npm --version";
-
-        ReportDeployProgress(progress, "Deploy: installing Node.js/npm if missing...");
-        libssh2_session_set_timeout(ssh.Get(), 300000);
-        if (!RunSshCommand(ssh, installSystem.str(), nullptr, outError, 300000))
-            return false;
-
-        ReportDeployProgress(progress, "Deploy: installing WebRadar npm dependencies...");
-        std::ostringstream installNpm;
-        installNpm
-            << "set -e; "
-            << "cd " << ShellQuote(remotePath) << "; "
-            << "npm install --omit=dev --no-audit --no-fund --loglevel=error";
-        if (!RunSshCommand(ssh, installNpm.str(), nullptr, outError, 180000))
-            return false;
 
         std::ostringstream installService;
         installService

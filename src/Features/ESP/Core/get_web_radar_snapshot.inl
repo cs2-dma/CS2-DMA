@@ -1,21 +1,51 @@
+#include "Features/ESP/DataReader/world_marker_policy.h"
+
 bool esp::GetWebRadarSnapshot(WebRadarSnapshot* outSnapshot)
 {
     if (!outSnapshot)
         return false;
 
-    static thread_local EntitySnapshot snap;
-    if (!ReadCurrentSnapshot(snap))
-        return false;
-
-    const uint64_t localNowUs = TickNowUs();
     WebRadarSnapshot& snapshot = *outSnapshot;
     static const WebRadarSnapshot emptySnapshot;
     snapshot = emptySnapshot;
     snapshot.localPos = {NAN, NAN, NAN};
-    snapshot.captureTickMs = localNowUs / 1000u;
-    if (!state::IsSceneSnapshotFresh(snap.sceneSerial,
-        s_sceneResetSerial.load(std::memory_order_relaxed), snap.captureTimeUs, localNowUs))
+    snapshot.captureTickMs = TickNowUs() / 1000u;
+    snapshot.sceneSerial = s_sceneResetSerial.load(std::memory_order_relaxed);
+    static thread_local state::SnapshotLease<EntitySnapshot> s_heldLease;
+    if (s_engineMenu.load(std::memory_order_relaxed) ||
+        !s_engineInGame.load(std::memory_order_relaxed)) {
+        s_heldLease.Reset();
         return true;
+    }
+
+    if (auto freshLease = AcquireCurrentSnapshotLease()) {
+        s_heldLease = std::move(freshLease);
+    } else if (!s_heldLease || !state::IsSceneSnapshotFresh(
+                   s_heldLease->sceneSerial,
+                   s_sceneResetSerial.load(std::memory_order_relaxed),
+                   s_heldLease->captureTimeUs,
+                   TickNowUs(),
+                   state::kPresentationReadGapHoldUs)) {
+        s_heldLease.Reset();
+        snapshot.sceneState = WebRadarSceneState::Stale;
+        snapshot.sceneSerial = s_sceneResetSerial.load(std::memory_order_relaxed);
+        return true;
+    }
+    const EntitySnapshot& snap = *s_heldLease;
+
+    CameraFrame cameraFrame = {};
+    const bool hasCameraFrame = ReadCameraFrame(cameraFrame);
+    const uint64_t localNowUs = TickNowUs();
+    snapshot.captureTickMs = localNowUs / 1000u;
+    snapshot.sceneSerial = s_sceneResetSerial.load(std::memory_order_relaxed);
+    if (s_engineMenu.load(std::memory_order_relaxed) ||
+        !s_engineInGame.load(std::memory_order_relaxed))
+        return true;
+    snapshot.sceneState = WebRadarSceneState::Stale;
+    if (!state::IsSceneSnapshotFresh(snap.sceneSerial,
+        snapshot.sceneSerial, snap.captureTimeUs, localNowUs))
+        return true;
+    snapshot.sceneState = WebRadarSceneState::Active;
 
     const bool currentScene = snap.sceneSerial == s_sceneResetSerial.load(std::memory_order_relaxed);
     uint64_t localSampleUs = snap.localPosUpdatedAtUs;
@@ -24,8 +54,6 @@ bool esp::GetWebRadarSnapshot(WebRadarSnapshot* outSnapshot)
         snap.localPosValid, localSampleUs, localNowUs, kLiveCameraFreshnessUs);
     Vector3 effectiveLocalPos = localFresh ? snap.localPos : Vector3{NAN, NAN, NAN};
     {
-        CameraFrame cameraFrame = {};
-        const bool hasCameraFrame = ReadCameraFrame(cameraFrame);
         const bool liveLocalPosFresh =
             currentScene && hasCameraFrame && state::ShouldApplyCameraLocalPosition(
                 cameraFrame.sceneSerial, snap.sceneSerial,
@@ -62,7 +90,7 @@ bool esp::GetWebRadarSnapshot(WebRadarSnapshot* outSnapshot)
         for (size_t i = 0; i < snapshot.players.size(); ++i) {
             auto& player = snapshot.players[i];
             if (!sceneMatches || !player.valid || player.pawn == 0 ||
-                !isValidWorldPos(player.position) ||
+                (player.health > 0 && !isValidWorldPos(player.position)) ||
                 (player.team != 2 && player.team != 3) ||
                 !esp::render::IsWebRadarCoreSampleFresh(
                     player.coreUpdatedAtUs, nowUs, player.health, bulkRecovery)) {
@@ -71,6 +99,8 @@ bool esp::GetWebRadarSnapshot(WebRadarSnapshot* outSnapshot)
             }
             player.health = std::clamp(player.health, 0, 100);
             player.armor = std::clamp(player.armor, 0, 100);
+            if (!isValidWorldPos(player.position))
+                player.position = {NAN, NAN, NAN};
             if (player.staleFrames > 0 &&
                 esp::render::ShouldRecordDrawEvent(nowUs, lastHoldEventUs[i])) {
                 lastHoldEventUs[i] = nowUs;
@@ -115,25 +145,17 @@ bool esp::GetWebRadarSnapshot(WebRadarSnapshot* outSnapshot)
     snapshot.bomb.currentGameTime = snap.bombState.currentGameTime;
 
     
-    bool wantsWorldMarkers = false;
-    {
-        std::lock_guard<std::recursive_mutex> settingsLock(g::settingsMutex);
-        wantsWorldMarkers = g::espWorld;
-    }
+    const bool wantsWorldMarkers = GetPublishedEspWorldEnabled();
 
     {
         const uint64_t nowUs = TickNowUs();
         snapshot.worldMarkerCount = 0;
-        if (!wantsWorldMarkers) {
-            return true;
-        }
-        const int sourceMarkerCount = std::clamp(
-            snap.worldMarkerCount, 0, static_cast<int>(std::size(snap.worldMarkers)));
+        const int sourceMarkerCount = wantsWorldMarkers ? std::clamp(
+            snap.worldMarkerCount, 0, static_cast<int>(std::size(snap.worldMarkers))) : 0;
         for (int i = 0; i < sourceMarkerCount && snapshot.worldMarkerCount < WebRadarSnapshot::kMaxWorldMarkers; ++i) {
             const auto& wm = snap.worldMarkers[i];
-            if (!wm.valid || !isValidWorldPos(wm.position))
-                continue;
-            if (wm.expiresUs > 0 && wm.expiresUs <= nowUs)
+            if (!isValidWorldPos(wm.position) || !esp::data::IsWorldMarkerLifetimeValid(
+                    wm.valid, wm.sourceSampleUs, wm.expiresUs, nowUs))
                 continue;
             
             if (wm.type == WorldMarkerType::DroppedWeapon ||
@@ -151,5 +173,15 @@ bool esp::GetWebRadarSnapshot(WebRadarSnapshot* outSnapshot)
         }
     }
 
+    const uint64_t finalScene = s_sceneResetSerial.load(std::memory_order_relaxed);
+    const bool sceneIdle = s_engineMenu.load(std::memory_order_relaxed) ||
+        !s_engineInGame.load(std::memory_order_relaxed);
+    if (snapshot.sceneSerial != finalScene || sceneIdle) {
+        snapshot = emptySnapshot;
+        snapshot.localPos = {NAN, NAN, NAN};
+        snapshot.captureTickMs = TickNowUs() / 1000u;
+        snapshot.sceneSerial = finalScene;
+        snapshot.sceneState = sceneIdle ? WebRadarSceneState::Idle : WebRadarSceneState::Stale;
+    }
     return true;
 }

@@ -63,10 +63,8 @@ namespace
 
     void SetControlRowTooltip(const char* id, const char* text)
     {
-        const ImVec2 itemMin = ImGui::GetItemRectMin();
-        const ImVec2 itemMax = ImGui::GetItemRectMax();
-        const ImVec2 rowMin(itemMin.x, itemMin.y - 50.0f);
-        const ImVec2 rowMax(itemMax.x, itemMin.y - 8.0f);
+        const ImVec2 rowMin = ImGui::GetItemRectMin();
+        const ImVec2 rowMax = ImGui::GetItemRectMax();
 #if defined(KEVQ_UI_SMOKE_TESTS)
         s_testTooltipRows.push_back({id, ImVec4(rowMin.x, rowMin.y, rowMax.x, rowMax.y),
             (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) != 0});
@@ -97,19 +95,19 @@ namespace
 #if defined(KEVQ_UI_SMOKE_TESTS)
         ImGui::SetNextItemOpen(s_testTuningOpen, ImGuiCond_Always);
 #endif
-        return ImGui::CollapsingHeader(KEVQ_TR(label));
+        return ui::widgets::Disclosure(KEVQ_TR(label));
     }
 
     bool RenderChoiceRow(const char* id, const char* label, int& selected,
         const char* const* choices, int count)
     {
         const auto row = ui::widgets::BeginControlRow(id, label,
-            std::max(320.0f, ImGui::GetContentRegionAvail().x - 2.0f), 42.0f, false, 225);
+            std::max(320.0f, ImGui::GetContentRegionAvail().x - 2.0f), 42.0f, false, 225, 170.f);
         ImGui::SetCursorScreenPos(ImVec2(row.max.x - 162.0f, row.min.y + 7.0f));
         ImGui::SetNextItemWidth(150.0f);
         bool changed = false;
         ImGui::PushID(id);
-        if (ImGui::BeginCombo("##value", KEVQ_TR(choices[std::clamp(selected, 0, count - 1)]))) {
+        if (ui::widgets::BeginMenuList("##value", KEVQ_TR(choices[std::clamp(selected, 0, count - 1)]))) {
             for (int i = 0; i < count; ++i) {
                 if (ImGui::Selectable(KEVQ_TR(choices[i]), selected == i)) { selected = i; changed = true; }
                 if (selected == i) ImGui::SetItemDefaultFocus();
@@ -123,13 +121,13 @@ namespace
 
     void RenderSettingsPages(const char* id, int& selected, const char* const* labels, int count)
     {
-        if (!ImGui::BeginTabBar(id, ImGuiTabBarFlags_FittingPolicyScroll)) return;
+        if (!ui::widgets::BeginPanelTabs(id, ImGuiTabBarFlags_FittingPolicyScroll)) return;
         for (int i = 0; i < count; ++i) {
             ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
 #if defined(KEVQ_UI_SMOKE_TESTS)
             if (i == s_testSettingsPage) flags |= ImGuiTabItemFlags_SetSelected;
 #endif
-            if (ImGui::BeginTabItem(KEVQ_TR(labels[i]), nullptr, flags)) {
+            if (ui::widgets::BeginPanelTab(KEVQ_TR(labels[i]), flags)) {
                 selected = i;
                 ImGui::EndTabItem();
             }
@@ -176,65 +174,8 @@ namespace
             kRowHeight,
             active,
             active ? 255 : 210);
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        (void)ui::icons::DrawCentered(
-            drawList,
-            g::fontUiIcons,
-            icon,
-            ImVec2(row.min.x + 14.0f, row.min.y + 15.0f),
-            20.0f,
-            18.0f,
-            ui::widgets::ColorU32(174, 196, 225, 238));
-        drawList->AddText(
-            ImVec2(
-                row.min.x + 48.0f,
-                row.min.y + (row.height - ImGui::GetFontSize()) * 0.5f),
-            ui::widgets::ColorU32(226, 234, 246, active ? 255 : 210),
-            app::localization::Get(label));
-
-        ImGui::SetCursorScreenPos(ImVec2(
-            row.max.x - (showSettings ? 88.0f : 50.0f),
-            row.min.y + 15.0f));
-        ui::widgets::ToggleSwitch("toggle", enabled);
-
-        bool settingsClicked = false;
-        if (showSettings) {
-            ImGui::SetCursorScreenPos(ImVec2(row.max.x - 38.0f, row.min.y + 12.0f));
-            ImGui::InvisibleButton("##settings", ImVec2(26.0f, 26.0f));
-            settingsClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-            const bool hovered = ImGui::IsItemHovered();
-            if (hovered)
-                ImGui::SetItemTooltip("%s", KEVQ_TR("Feature settings"));
-            const ImVec2 min = ImGui::GetItemRectMin();
-            const ImVec2 max = ImGui::GetItemRectMax();
-            if (selected || hovered) {
-                drawList->AddRectFilled(
-                    min,
-                    max,
-                    selected
-                        ? ui::widgets::ColorU32(17, 45, 83, 235)
-                        : ui::widgets::ColorU32(15, 27, 42, 225),
-                    7.0f);
-                drawList->AddRect(
-                    min,
-                    max,
-                    selected
-                        ? ui::widgets::ColorU32(65, 132, 238, 205)
-                        : ui::widgets::ColorU32(72, 91, 116, 145),
-                    7.0f,
-                    0,
-                    0.8f);
-            }
-            (void)ui::icons::DrawCentered(
-                drawList,
-                g::fontUiIcons,
-                ui::icons::Icon::Sliders,
-                min,
-                max.x - min.x,
-                15.0f,
-                ui::widgets::ColorU32(174, 196, 225, 235));
-        }
-
+        const bool settingsClicked = ui::widgets::FeatureControls(
+            row, label, enabled, icon, g::fontUiIcons, selected, showSettings);
         ui::widgets::EndControlRow(row);
         ImGui::PopID();
         if (settingsClicked) {
@@ -257,14 +198,14 @@ namespace
             std::max(320.0f, ImGui::GetContentRegionAvail().x - 2.0f),
             42.0f,
             false,
-            225);
+            225, 170.f);
         ImGui::SetCursorScreenPos(ImVec2(row.max.x - 162.0f, row.min.y + 7.0f));
         bool capturing = s_keyCaptureId == id;
         const std::string current = capturing
             ? KEVQ_TR("Press a key...")
             : key_names::ToDisplayName(*key);
         const std::string buttonLabel = current + "###capture";
-        if (ImGui::Button(buttonLabel.c_str(), ImVec2(150.0f, 28.0f))) {
+        if (ui::widgets::Button(buttonLabel.c_str(), ImVec2(150.0f, 28.0f))) {
             s_keyCaptureId = id;
             g::targetKeyCaptureUntilMs.store(GetTickCount64() + 15000, std::memory_order_release);
             s_keyCapture.Begin(app::input::ReadControlKeySnapshot());
@@ -296,10 +237,10 @@ namespace
             std::max(320.0f, ImGui::GetContentRegionAvail().x - 2.0f),
             42.0f,
             false,
-            225);
+            225, 170.f);
         ImGui::SetCursorScreenPos(ImVec2(row.max.x - 162.0f, row.min.y + 7.0f));
         ImGui::SetNextItemWidth(150.0f);
-        if (ImGui::BeginCombo("##mode", KEVQ_TR(kModes[*mode]))) {
+        if (ui::widgets::BeginMenuList("##mode", KEVQ_TR(kModes[*mode]))) {
             for (int index = 0; index < 2; ++index) {
                 const bool selected = index == *mode;
                 if (ImGui::Selectable(KEVQ_TR(kModes[index]), selected))
@@ -331,10 +272,10 @@ namespace
             std::max(320.0f, ImGui::GetContentRegionAvail().x - 2.0f),
             42.0f,
             false,
-            225);
+            225, 170.f);
         ImGui::SetCursorScreenPos(ImVec2(row.max.x - 162.0f, row.min.y + 7.0f));
         ImGui::SetNextItemWidth(150.0f);
-        if (ImGui::BeginCombo("##point", KEVQ_TR(kPoints[selected]))) {
+        if (ui::widgets::BeginMenuList("##point", KEVQ_TR(kPoints[selected]))) {
             for (int i = 0; i < static_cast<int>(std::size(kPoints)); ++i) {
                 const bool isSelected = i == selected;
                 if (ImGui::Selectable(KEVQ_TR(kPoints[i]), isSelected))
@@ -373,10 +314,10 @@ namespace
             std::max(320.0f, ImGui::GetContentRegionAvail().x - 2.0f),
             42.0f,
             false,
-            225);
+            225, 170.f);
         ImGui::SetCursorScreenPos(ImVec2(row.max.x - 162.0f, row.min.y + 7.0f));
         ImGui::SetNextItemWidth(150.0f);
-        if (ImGui::BeginCombo(
+        if (ui::widgets::BeginMenuList(
                 "##weapon_profile",
                 preview.c_str())) {
             if (ImGui::Selectable(KEVQ_TR("Current weapon"), s_followWeaponProfile)) {
@@ -421,7 +362,7 @@ namespace
         ImGui::TextDisabled("Manual intent estimated=%u | assistance gain %.2f",
             runtime.aimMove.inputIntentEstimated, runtime.aimMove.assistanceGain);
         ImGui::Dummy(ImVec2(0.0f, 3.0f));
-        const ImVec4 readyColor(0.28f, 0.85f, 0.42f, 1.0f);
+        const ImVec4 readyColor(0.86f, 0.86f, 0.88f, 1.0f);
         const ImVec4 waitingColor(0.95f, 0.72f, 0.25f, 1.0f);
         const ImVec4 unavailableColor(0.96f, 0.36f, 0.31f, 1.0f);
         if (runtime.pausedByMenu) {
@@ -441,7 +382,7 @@ namespace
         if (inputReady) {
             ImGui::TextColored(
                 !aimKey.available ? unavailableColor :
-                    (aimPressed ? readyColor : ImVec4(0.65f, 0.72f, 0.82f, 1.0f)),
+                    (aimPressed ? readyColor : ImVec4(0.68f, 0.68f, 0.70f, 1.0f)),
                 "%s",
                 KEVQ_TR(!aimKey.available ? "Activation key unavailable" :
                     (aimPressed ? "Pressed" : "Released")));
@@ -483,7 +424,7 @@ namespace
             static_cast<unsigned long long>(input.moveReplacements),
             static_cast<unsigned long long>(input.moveCancellations),
             static_cast<unsigned long long>(input.moveExpirations));
-        if (ImGui::SmallButton(KEVQ_TR("Copy input diagnostics"))) {
+        if (ui::widgets::Button(KEVQ_TR("Copy input diagnostics"), {0,0})) {
             char text[4096] = {};
             const auto nowMs = GetTickCount64();
             const auto sampleAgeMs = input.physicalInputUpdatedAtMs != 0 &&
@@ -495,7 +436,7 @@ namespace
             const auto pollAgeMs = input.inputMonitorPollAtMs != 0 && nowMs >= input.inputMonitorPollAtMs
                 ? static_cast<long long>(nowMs - input.inputMonitorPollAtMs) : -1LL;
             std::snprintf(text, sizeof(text),
-                "build=%s version=%s device=%s state=%u error=%u system=%u endpoint=%s\n"
+                "build=%s version=%s device=%s state=%u error=%u system=%u endpoint=%s baud=%u\n"
                 "primary ready=%u pid=%u failures=%u samples=%llu resolving=%u attempts=%llu unreadable_pages=%llu fresh=%u age_ms=%lld\n"
                 "aim key=%d raw=%u/%u device=%u/%u primary=%u/%u active=%u mode=%s\n"
                 "trigger key=%d raw=%u/%u device=%u/%u primary=%u/%u active=%u mode=%s\n"
@@ -515,7 +456,7 @@ namespace
                 "target_work last_us=%llu peak_us=%llu samples=%llu over_budget=%llu budget_us=7812 window_us=%llu\n",
                 app::build_info::DisplayStamp().c_str(), app::build_info::VersionTag().c_str(),
                 app::input::DeviceKindLabel(input.selected), static_cast<unsigned>(input.state),
-                static_cast<unsigned>(input.error), input.systemError, input.port.c_str(),
+                static_cast<unsigned>(input.error), input.systemError, input.port.c_str(), input.serialBaudRate,
                 primaryKeyboard.ready, primaryKeyboard.sourcePid, primaryKeyboard.consecutiveReadFailures,
                 static_cast<unsigned long long>(primaryKeyboard.publishGeneration),
                 primaryKeyboard.resolving, static_cast<unsigned long long>(primaryKeyboard.resolveAttempts),
@@ -688,10 +629,10 @@ namespace
     {
         const auto runtime = target::GetRuntimeStatus();
         const ImVec4 waitingColor(0.9f, 0.73f, 0.35f, 1.0f);
-        const ImVec4 readyColor(0.45f, 0.85f, 0.6f, 1.0f);
+        const ImVec4 readyColor(0.86f, 0.86f, 0.88f, 1.0f);
         const ImVec4 unavailableColor(0.95f, 0.45f, 0.4f, 1.0f);
         const char* runtimeText = "Ready";
-        ImVec4 runtimeColor = ImVec4(0.65f, 0.72f, 0.82f, 1.0f);
+        ImVec4 runtimeColor = ImVec4(0.68f, 0.68f, 0.70f, 1.0f);
         if (runtime.pausedByMenu) {
             runtimeText = "Paused while assigning a key";
             runtimeColor = waitingColor;
@@ -740,7 +681,7 @@ namespace
 #if defined(KEVQ_UI_SMOKE_TESTS)
         ImGui::SetNextItemOpen(s_testDiagnosticsOpen, ImGuiCond_Always);
 #endif
-        if (ImGui::CollapsingHeader(KEVQ_TR("Debug")))
+        if (ui::widgets::Disclosure(KEVQ_TR("Debug")))
             RenderRuntimeDiagnostics();
     }
 
@@ -772,8 +713,9 @@ namespace
             ImVec2(std::min(compact ? 390.0f : 360.0f, maxWidth), 120.0f),
             ImVec2(std::min(compact ? 560.0f : 1040.0f, maxWidth),
                 std::max(120.0f, std::min(compact ? 720.0f : 680.0f, available.y - 24.0f))));
+        const ui::widgets::PanelStyle style;
         bool open = true;
-        if (ImGui::Begin(
+        if (ui::widgets::BeginPanel(
                 windowTitle,
                 &open,
                 ImGuiWindowFlags_NoCollapse | (compact ? ImGuiWindowFlags_AlwaysAutoResize : ImGuiWindowFlags_HorizontalScrollbar))) {
@@ -848,11 +790,6 @@ namespace ui::tabs::testing {
     }
 }
 #endif
-
-const char* ui::tabs::TargetTab::Label() const
-{
-    return "Target";
-}
 
 void ui::tabs::TargetTab::CancelKeyCapture() noexcept
 {

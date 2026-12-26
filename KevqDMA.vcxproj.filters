@@ -400,6 +400,9 @@
     <ClCompile Include="src\Features\WebRadar\Runtime\embedded_assets.cpp">
       <Filter>Source Files\Features\WebRadar\Runtime</Filter>
     </ClCompile>
+    <ClCompile Include="src\Features\WebRadar\Runtime\diagnostics_endpoint.cpp">
+      <Filter>Source Files\Features\WebRadar\Runtime</Filter>
+    </ClCompile>
     <ClCompile Include="src\Features\WebRadar\Runtime\runtime_utils.cpp">
       <Filter>Source Files\Features\WebRadar\Runtime</Filter>
     </ClCompile>
@@ -483,6 +486,9 @@
     </ClCompile>
     <ClCompile Include="src\vendor\libssh2\src\version.c">
       <Filter>Source Files\vendor\libssh2</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Features\WebRadar\Runtime\web_menu.cpp">
+      <Filter>Source Files\Features\WebRadar\Runtime</Filter>
     </ClCompile>
     <ClCompile Include="src\Features\WebRadar\Runtime\webradar.cpp">
       <Filter>Source Files\Features\WebRadar\Runtime</Filter>
@@ -630,13 +636,22 @@
     <ClInclude Include="include\app\Platform\overlay.h">
       <Filter>Header Files\app\Platform</Filter>
     </ClInclude>
+    <ClInclude Include="include\app\Platform\font_files.h">
+      <Filter>Header Files\app\Platform</Filter>
+    </ClInclude>
     <ClInclude Include="include\app\Platform\graphics_recovery.h">
       <Filter>Header Files\app\Platform</Filter>
     </ClInclude>
     <ClInclude Include="include\app\Platform\win_handle.h">
       <Filter>Header Files\app\Platform</Filter>
     </ClInclude>
+    <ClInclude Include="include\app\Platform\window_wait.h">
+      <Filter>Header Files\app\Platform</Filter>
+    </ClInclude>
     <ClInclude Include="include\app\UI\MenuShell\menu_controller.h">
+      <Filter>Header Files\app\UI\MenuShell</Filter>
+    </ClInclude>
+    <ClInclude Include="include\app\UI\MenuShell\menu_metrics.h">
       <Filter>Header Files\app\UI\MenuShell</Filter>
     </ClInclude>
     <ClInclude Include="include\app\UI\MenuShell\menu_state.h">
@@ -745,6 +760,9 @@
     <ClInclude Include="include\Features\ESP\Diagnostics\narrow_debug.h">
       <Filter>Header Files\Features\ESP\Diagnostics</Filter>
     </ClInclude>
+    <ClInclude Include="include\Features\ESP\Diagnostics\world_timing.h">
+      <Filter>Header Files\Features\ESP\Diagnostics</Filter>
+    </ClInclude>
     <ClInclude Include="include\Features\ESP\Recovery\dma_recovery_policy.h">
       <Filter>Header Files\Features\ESP\Recovery</Filter>
     </ClInclude>
@@ -802,6 +820,9 @@
     <ClInclude Include="include\Features\ESP\State\snapshot_ring.h">
       <Filter>Header Files\Features\ESP</Filter>
     </ClInclude>
+    <ClInclude Include="include\Features\ESP\Worker\hdr_histogram.h">
+      <Filter>Header Files\Features\ESP</Filter>
+    </ClInclude>
     <ClInclude Include="include\Features\ESP\Worker\worker_policy.h">
       <Filter>Header Files\Features\ESP</Filter>
     </ClInclude>
@@ -847,6 +868,9 @@
     <ClInclude Include="include\Features\Radar\UI\radar_tab.h">
       <Filter>Header Files\Features\Radar\UI</Filter>
     </ClInclude>
+    <ClInclude Include="include\Features\Settings\UI\debug_metric_animation.h">
+      <Filter>Header Files\Features\Settings\UI</Filter>
+    </ClInclude>
     <ClInclude Include="include\Features\Settings\UI\settings_sections.h">
       <Filter>Header Files\Features\Settings\UI</Filter>
     </ClInclude>
@@ -865,6 +889,9 @@
     <ClInclude Include="include\Features\WebRadar\runtime_utils.h">
       <Filter>Header Files\Features\WebRadar</Filter>
     </ClInclude>
+    <ClInclude Include="include\app\Platform\user_secret.h">
+      <Filter>Header Files\app\Platform</Filter>
+    </ClInclude>
     <ClInclude Include="include\Features\WebRadar\UI\webradar_sections.h">
       <Filter>Header Files\Features\WebRadar\UI</Filter>
     </ClInclude>
@@ -872,6 +899,12 @@
       <Filter>Header Files\Features\WebRadar\UI</Filter>
     </ClInclude>
     <ClInclude Include="include\Features\WebRadar\web_remote.h">
+      <Filter>Header Files\Features\WebRadar</Filter>
+    </ClInclude>
+    <ClInclude Include="include\Features\WebRadar\diagnostics_endpoint.h">
+      <Filter>Header Files\Features\WebRadar</Filter>
+    </ClInclude>
+    <ClInclude Include="include\Features\WebRadar\web_menu.h">
       <Filter>Header Files\Features\WebRadar</Filter>
     </ClInclude>
     <ClInclude Include="include\Features\WebRadar\webradar.h">
@@ -1165,6 +1198,12 @@
     <None Include="src\assets\fonts\bootstrap-icons.ttf">
       <Filter>Resource Files\assets\fonts</Filter>
     </None>
+    <None Include="src\assets\fonts\lucide-menu.ttf">
+      <Filter>Resource Files\assets\fonts</Filter>
+    </None>
+    <None Include="src\assets\fonts\lucide-menu.LICENSE">
+      <Filter>Resource Files\assets\fonts</Filter>
+    </None>
     <None Include="src\assets\locales\en.json">
       <Filter>Resource Files\assets\locales</Filter>
     </None>
@@ -1183,8 +1222,12 @@
     <ClInclude Include="src\vendor\DMALibrary\Memory\ProcessProbePolicy.h" />
     <None Include="src\vendor\DMALibrary\vendor-lock.json" />
     <None Include="src\Features\WebRadar\Assets\remote\server.js"><Filter>Resource Files\Features\WebRadar\Assets</Filter></None>
+    <None Include="src\Features\WebRadar\Assets\remote\package.json"><Filter>Resource Files\Features\WebRadar\Assets</Filter></None>
+    <None Include="src\Features\WebRadar\Assets\remote\package-lock.json"><Filter>Resource Files\Features\WebRadar\Assets</Filter></None>
     <None Include="src\Features\WebRadar\Assets\maps.json"><Filter>Resource Files\Features\WebRadar\Assets</Filter></None>
     <None Include="src\Features\WebRadar\Assets\map-sources.json"><Filter>Resource Files\Features\WebRadar\Assets</Filter></None>
+    <None Include="src\Features\WebRadar\Assets\webmenu.js"><Filter>Resource Files\Features\WebRadar\Assets</Filter></None>
+    <None Include="src\Features\WebRadar\Assets\webmenu.css"><Filter>Resource Files\Features\WebRadar\Assets</Filter></None>
     <None Include="tools\dependencies\verify_dma.ps1" />
   </ItemGroup>
 </Project>

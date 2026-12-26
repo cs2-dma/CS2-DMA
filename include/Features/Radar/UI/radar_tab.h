@@ -3,9 +3,8 @@
 #include "app/UI/MenuShell/tab_page.h"
 
 namespace ui::tabs {
-class RadarTab final : public ui::ITabPage {
+class RadarTab final {
 public:
-    const char* Label() const override;
-    void Render(MenuState& state, IStatusSink& statusSink) override;
+    static void Render(MenuState& state, IStatusSink& statusSink);
 };
 }

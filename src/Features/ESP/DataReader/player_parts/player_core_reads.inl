@@ -2,13 +2,16 @@
     constexpr uint64_t kCoreTeamRefreshIntervalUs = 100000;
     constexpr uint64_t kCoreArmorRefreshIntervalUs = 16667;
     constexpr uint64_t kPlayerEyeAnglesRefreshIntervalUs = 8333;
+    constexpr uint64_t kPlayerFlagsRefreshIntervalUs = 16667;
     static uint64_t s_lastPlayerEyeAnglesReadUs = 0;
+    static uint64_t s_lastPlayerFlagsReadUs = 0;
     static uint64_t s_dynamicCadenceResetSerial = 0;
     const uint64_t dynamicCadenceResetSerial =
         s_sceneResetSerial.load(std::memory_order_relaxed);
     if (s_dynamicCadenceResetSerial != dynamicCadenceResetSerial) {
         s_dynamicCadenceResetSerial = dynamicCadenceResetSerial;
         s_lastPlayerEyeAnglesReadUs = 0;
+        s_lastPlayerFlagsReadUs = 0;
     }
     auto dynamicCadenceDue = [&](bool requested, uint64_t lastReadUs, uint64_t intervalUs) {
         return requested &&
@@ -16,8 +19,12 @@
                 coreNowUs < lastReadUs ||
                 (coreNowUs - lastReadUs) >= intervalUs);
     };
-    const bool readPlayerFlagsThisTick =
+    const bool wantsAnyPlayerFlag =
         wantsFastScopedFlag || wantsFastDefusingFlag || wantsFastBlindFlag;
+    const bool readPlayerFlagsThisTick = dynamicCadenceDue(
+        wantsAnyPlayerFlag,
+        s_lastPlayerFlagsReadUs,
+        kPlayerFlagsRefreshIntervalUs);
     const bool readEyeAnglesThisTick = dynamicCadenceDue(
         wantsFastEyeAngles,
         s_lastPlayerEyeAnglesReadUs,
@@ -161,10 +168,10 @@
         return coreStateLooksPlausible(idx);
     };
     auto& coreTeamReadsQueued = s_playerReadScratch.coreTeamReadsQueued;
-    auto coreReadCompleted = [&](int idx) -> bool {
+    auto coreReadMissingFields = [&](int idx) -> uint16_t {
         if (idx < 0 || idx >= 64)
-            return false;
-        return esp::data::IsPlayerCoreReadComplete({
+            return 31u;
+        return esp::data::PlayerCoreMissingFields({
             coreHealthBytesRead[idx],
             coreArmorBytesRead[idx],
             coreLifeStateBytesRead[idx],
@@ -173,6 +180,7 @@
             coreTeamBytesRead[idx],
         });
     };
+    auto coreReadCompleted = [&](int idx) { return coreReadMissingFields(idx) == 0u; };
     auto markCoreReadResult = [&](int idx) {
         if (idx < 0 || idx >= 64)
             return;
@@ -352,11 +360,13 @@
                 &coreVelocityBytesRead[i]);
         }
     };
-    auto queueCorePlayerReads = [&]() {
+    auto queueCorePlayerReads = [&](bool onlyIncomplete) {
+        bool queued = false;
         for (int resolvedIdx = 0; resolvedIdx < playerResolvedSlotCount; ++resolvedIdx) {
             const int i = playerResolvedSlots[resolvedIdx];
-            if (!pawns[i])
+            if (!pawns[i] || (onlyIncomplete && coreReadPlausible[i]))
                 continue;
+            queued = true;
             queuedCorePlayerReads = true;
             queueMandatoryCoreReads(i, coreNowUs, wantsTargetVelocity);
 
@@ -416,10 +426,13 @@
                     &spottedMaskBytesRead[i]);
             }
         }
+        return queued;
     };
-    queueCorePlayerReads();
+    queueCorePlayerReads(false);
     if (queuedCorePlayerReads && readEyeAnglesThisTick)
         s_lastPlayerEyeAnglesReadUs = coreNowUs;
+    if (queuedCorePlayerReads && readPlayerFlagsThisTick)
+        s_lastPlayerFlagsReadUs = coreNowUs;
 
     static bool s_coreReadUnstable[64] = {};
     static uintptr_t s_coreReadStabilityPawn[64] = {};
@@ -498,33 +511,40 @@
         !queuedCorePlayerReads || mem.ExecuteReadScatter(handle);
 
 
-    if (coreScatterOk && queuedCorePlayerReads)
+    if (queuedCorePlayerReads)
         applyCoreBatchResults();
 
     if (!coreScatterOk) {
         playersCoreHadFailure = true;
         logUpdateDataIssue("scatter_10", "advanced_player_batch_failed_retry_core");
-        memset(velocities, 0, sizeof(velocities));
-
-        queueCorePlayerReads();
-
-         const bool retryCoreScatterOk = mem.ExecuteReadScatter(handle);
-         if (!retryCoreScatterOk) {
-            memset(healths, 0, sizeof(healths));
-            memset(armors, 0, sizeof(armors));
-            memset(lifeStates, 0, sizeof(lifeStates));
-            memset(positions, 0, sizeof(positions));
-            memcpy(teams, s_cachedCoreTeams, sizeof(teams));
-
+        const bool queuedRetryCore = queueCorePlayerReads(true);
+        const bool retryCoreScatterOk = !queuedRetryCore || mem.ExecuteReadScatter(handle);
+        if (queuedRetryCore)
+            applyCoreBatchResults();
+        if (!retryCoreScatterOk) {
             bool recoveredAnyCorePlayer = false;
-            for (int resolvedIdx = 0; resolvedIdx < playerResolvedSlotCount; ++resolvedIdx) {
+            static int s_coreFallbackCursor = 0;
+            constexpr int kMaxPerSlotCoreFallbacksPerTick = 4;
+            int coreFallbacksRemaining = kMaxPerSlotCoreFallbacksPerTick;
+            for (int offset = 0; offset < playerResolvedSlotCount; ++offset) {
+                const int resolvedIdx = (s_coreFallbackCursor + offset) % playerResolvedSlotCount;
                 const int i = playerResolvedSlots[resolvedIdx];
                 if (!pawns[i])
                     continue;
+                if (coreReadPlausible[i]) {
+                    recoveredAnyCorePlayer = true;
+                    continue;
+                }
                 if (!isLikelyGamePointer(pawns[i])) {
                     markCoreAvailability(i, false);
                     continue;
                 }
+                if (coreFallbacksRemaining <= 0) {
+                    markCoreAvailability(i, false);
+                    continue;
+                }
+                --coreFallbacksRemaining;
+                s_coreFallbackCursor = (resolvedIdx + 1) % playerResolvedSlotCount;
 
                 int healthValue = 0;
                 int armorValue = armors[i];
@@ -625,9 +645,14 @@
                         &spottedMaskBytesReadVal);
                 }
 
-                if (!mem.ExecuteReadScatter(handle)) {
-                    markCoreAvailability(i, false);
-                    continue;
+                mem.ExecuteReadScatter(handle);
+                if (healthBytesRead == sizeof(healthValue) && lifeStateBytesRead == sizeof(lifeStateValue) &&
+                    healthValue >= 0 && healthValue <= 500 && lifeStateValue <= 2) {
+                    healths[i] = healthValue;
+                    lifeStates[i] = lifeStateValue;
+                    coreHealthBytesRead[i] = healthBytesRead;
+                    coreLifeStateBytesRead[i] = lifeStateBytesRead;
+                    coreVitalReadsQueued[i] = false;
                 }
 
                 const bool requiredReadsComplete =
@@ -722,8 +747,6 @@
             playersCoreHardFailure = !recoveredAnyCorePlayer && !localCoreEvidence;
             if (!recoveredAnyCorePlayer && !localCoreEvidence)
                 logUpdateDataIssue("scatter_10_core", "player_core_state_unavailable_using_cached_snapshot");
-        } else {
-            applyCoreBatchResults();
         }
     }
     static esp::data::PlayerFlagFilterState s_scopedFlagFilters[64] = {};

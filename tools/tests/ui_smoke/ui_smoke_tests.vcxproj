@@ -46,23 +46,31 @@
       <Optimization>MaxSpeed</Optimization>
     </ClCompile>
     <Link>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
       <SubSystem>Console</SubSystem>
       <AdditionalDependencies>d3d11.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="ui_smoke_tests.cpp" />
+    <ClCompile Include="..\..\..\src\Features\ESP\esp_renderer.cpp" />
     <ClCompile Include="..\..\..\src\app\Bootstrap\version_update.cpp" />
     <ClCompile Include="..\..\..\src\app\Config\project_paths.cpp" />
     <ClCompile Include="..\..\..\src\app\Localization\localization.cpp" />
     <ClCompile Include="..\..\..\src\app\Platform\console_text.cpp" />
     <ClCompile Include="..\..\..\src\app\UI\MenuShell\ui_icons.cpp" />
     <ClCompile Include="..\..\..\src\app\UI\MenuShell\menu_utils.cpp" />
+    <ClCompile Include="..\..\..\src\app\UI\MenuShell\menu_controller.cpp" />
     <ClCompile Include="..\..\..\src\Features\ESP\UI\esp_sections.cpp" />
     <ClCompile Include="..\..\..\src\Features\ESP\UI\esp_tab.cpp" />
     <ClCompile Include="..\..\..\src\Features\ESP\UI\esp_preview.cpp" />
     <ClCompile Include="..\..\..\src\Features\ESP\weapon_catalog.cpp" />
     <ClCompile Include="..\..\..\src\Features\Radar\UI\radar_sections.cpp" />
+    <ClCompile Include="..\..\..\src\Features\Radar\UI\radar_tab.cpp" />
+    <ClCompile Include="..\..\..\src\Features\Settings\UI\settings_tab.cpp" />
+    <ClCompile Include="..\..\..\src\Features\WebRadar\UI\webradar_tab.cpp" />
+    <ClCompile Include="..\..\..\src\Features\WebRadar\UI\webradar_sections.cpp" />
+    <ClCompile Include="..\..\..\src\Features\Settings\UI\settings_sections.cpp" />
     <ClCompile Include="..\..\..\src\Features\Target\UI\target_tab.cpp" />
     <ClCompile Include="..\..\..\src\Features\World\grenade_helper.cpp" />
     <ClCompile Include="..\..\..\src\Features\World\UI\world_tab.cpp" />

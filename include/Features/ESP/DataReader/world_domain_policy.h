@@ -20,6 +20,7 @@ namespace esp::data
         MolotovProjectile,
         FlashProjectile,
         DroppedWeapon,
+        PlantedC4,
     };
 
     enum class WorldOwnerEvidence : uint8_t
@@ -29,13 +30,108 @@ namespace esp::data
         Dropped,
     };
 
-    inline constexpr int kFirstWorldEntitySlot = 64;
+    inline constexpr int kFirstWorldEntitySlot = 1;
+    inline constexpr uintptr_t kWorldSlotPageBytes = 4096u;
+    inline constexpr unsigned kMinDenseWorldSlots = 8u;
+
+    struct WorldSlotPageSpan {
+        uintptr_t first = 0;
+        uintptr_t last = 0;
+        unsigned count = 0;
+
+        void Include(uintptr_t address) noexcept
+        {
+            first = count == 0 ? address : (std::min)(first, address);
+            last = (std::max)(last, address);
+            ++count;
+        }
+
+        size_t Size() const noexcept
+        {
+            if (count < kMinDenseWorldSlots || !app::memory_address::IsLikelyGamePointer(first) ||
+                !app::memory_address::IsLikelyGamePointer(last) ||
+                first / kWorldSlotPageBytes != last / kWorldSlotPageBytes)
+                return 0;
+            return static_cast<size_t>(last - first) + sizeof(uintptr_t);
+        }
+    };
+
+    struct WorldReadReservation {
+        uint64_t issuedUs = 0;
+        uint64_t sceneSerial = 0;
+
+        void Request(uint64_t scene, uint64_t nowUs) noexcept
+        {
+            sceneSerial = scene;
+            issuedUs = nowUs;
+        }
+
+        bool Consume(uint64_t scene, uint64_t nowUs) noexcept
+        {
+            const bool valid = issuedUs != 0 && sceneSerial == scene &&
+                nowUs >= issuedUs && nowUs - issuedUs <= 16000u;
+            issuedUs = 0;
+            return valid;
+        }
+    };
+
+    enum WorldReadScheduleCounter : size_t {
+        WorldPageSpans, WorldSlotsCollapsed, WorldSlotsRetried, WorldYieldedToOptional,
+        WorldReservedScans, WorldUrgentCollisions, WorldScheduleCounterCount
+    };
+
+    inline int ExpandHighestEntityIndexForAllocatedBlocks(
+        int rawHighestEntityIndex,
+        int highestAllocatedBlockIndex,
+        int maxTrackedEntityIndex) noexcept
+    {
+        if (rawHighestEntityIndex < 64 ||
+            highestAllocatedBlockIndex < 0 ||
+            maxTrackedEntityIndex < kFirstWorldEntitySlot) {
+            return rawHighestEntityIndex;
+        }
+        const int blockCeiling = (std::min)(
+            (highestAllocatedBlockIndex + 1) * 512 - 1,
+            maxTrackedEntityIndex);
+        return (std::max)(rawHighestEntityIndex, blockCeiling);
+    }
 
     inline uint32_t NextWorldDiscoveryShard(uint32_t activeShard, uint32_t shardCount,
         bool discoveryPerformed) noexcept
     {
         if (shardCount <= 1u) return 0;
         return (activeShard % shardCount + (discoveryPerformed ? 1u : 0u)) % shardCount;
+    }
+
+    struct WorldDiscoveryRange {
+        int first = 0;
+        int last = -1;
+    };
+
+    inline constexpr WorldDiscoveryRange ResolveWorldDiscoveryRange(
+        int firstSlot, int lastSlot, uint32_t activeShard, uint32_t shardCount) noexcept
+    {
+        if (lastSlot < firstSlot)
+            return {};
+        if (shardCount <= 1u)
+            return {firstSlot, lastSlot};
+        const uint32_t shard = activeShard % shardCount;
+        const uint32_t total = static_cast<uint32_t>(lastSlot - firstSlot + 1);
+        const uint32_t startOffset = (total * shard) / shardCount;
+        const uint32_t endOffset = (total * (shard + 1u)) / shardCount;
+        if (startOffset >= endOffset)
+            return {};
+        return {
+            firstSlot + static_cast<int>(startOffset),
+            firstSlot + static_cast<int>(endOffset) - 1
+        };
+    }
+
+    inline constexpr bool IsSlotInWorldDiscoveryShard(
+        int idx, int firstSlot, int lastSlot, uint32_t activeShard, uint32_t shardCount) noexcept
+    {
+        const auto range = ResolveWorldDiscoveryRange(firstSlot, lastSlot, activeShard, shardCount);
+        return idx >= range.first && idx <= range.last;
     }
 
     inline bool ShouldReadWorldItemDefinition(
@@ -108,6 +204,8 @@ namespace esp::data
     inline uint16_t CanonicalWorldItemId(uint16_t rawItemId, WorldEntityClass entityClass,
         uint16_t designerItemId = 0) noexcept
     {
+        if (entityClass == WorldEntityClass::PlantedC4)
+            return 0;
         // Inferno/projectiles are not C_EconEntity. Bytes at an item-definition
         // offset can be fire positions or other unrelated payload.
         const uint16_t utilityId = UtilityItemIdFromWorldClass(entityClass);
@@ -146,7 +244,7 @@ namespace esp::data
         bool knownUtilitySubclass,
         bool hasUtilityHistory) noexcept
     {
-        if (wantsBomb && isBombItem)
+        if (wantsBomb && (isBombItem || entityClass == WorldEntityClass::PlantedC4))
             return true;
         if (wantsDroppedItems && isDroppedItem &&
             entityClass == WorldEntityClass::DroppedWeapon)
@@ -197,9 +295,20 @@ namespace esp::data
         return false;
     }
 
+    inline bool IsUnspecifiedFireDesignerName(std::string_view name) noexcept
+    {
+        return name.empty() || WorldClassNameEquals(name, "entity") ||
+            WorldClassNameEquals(name, "baseentity") || WorldClassNameEquals(name, "c_baseentity") ||
+            WorldClassNameEquals(name, "base_model_entity") || WorldClassNameEquals(name, "c_basemodelentity");
+    }
+
     inline WorldEntityClass ClassifyWorldDesignerName(
         std::string_view designerName) noexcept
     {
+        if (WorldClassNameEquals(designerName, "planted_c4") ||
+            WorldClassNameEquals(designerName, "c_plantedc4") ||
+            WorldClassNameEquals(designerName, "cplantedc4"))
+            return WorldEntityClass::PlantedC4;
         // Designer names are normally exact lowercase strings. Some builds and
         // schema readers expose a decorated class name instead, so accept only
         // bounded, grenade-specific substrings as a compatibility fallback.
@@ -222,6 +331,7 @@ namespace esp::data
             WorldClassNameContains(designerName, "flashbangprojectile"))
             return WorldEntityClass::FlashProjectile;
         if (WorldClassNameEquals(designerName, "inferno") ||
+            WorldClassNameEquals(designerName, "cinferno") ||
             WorldClassNameContains(designerName, "c_inferno"))
             return WorldEntityClass::Inferno;
         if (designerName.size() > 7u &&
@@ -245,6 +355,7 @@ namespace esp::data
     inline constexpr uint64_t kWorldScanSceneSettleUs = 2000000u;
     inline constexpr uint64_t kWorldBombRescueSceneSettleUs = 300000u;
     inline constexpr uint64_t kWorldBombFullDiscoverySafetyUs = 250000u;
+    inline constexpr uint64_t kWorldUrgentBombDiscoveryIntervalUs = 30000u;
     inline constexpr uint64_t kWorldOwnerEvidenceHoldUs = 250000u;
 
     inline bool IsWorldOwnerEvidenceFresh(
@@ -314,6 +425,23 @@ namespace esp::data
                (urgentBombRescueDue ||
                 !higherPriorityLaneActive ||
                 maximumDeferralElapsed);
+    }
+
+    inline constexpr bool IsWorldScanDue(uint64_t lastUs, uint64_t nowUs, uint64_t intervalUs) noexcept
+    {
+        return lastUs == 0 || nowUs < lastUs || nowUs - lastUs >= intervalUs;
+    }
+
+    inline constexpr bool ShouldRunBombDiscovery(bool needed, bool urgent,
+        uint64_t lastAttemptUs, uint64_t nowUs) noexcept
+    {
+        return needed && IsWorldScanDue(lastAttemptUs, nowUs, urgent ?
+            kWorldUrgentBombDiscoveryIntervalUs : kWorldBombFullDiscoverySafetyUs);
+    }
+
+    inline constexpr uint64_t WorldDiscoverySliceIntervalUs(uint64_t intervalUs, uint32_t shards) noexcept
+    {
+        return shards <= 1u ? intervalUs : (intervalUs + shards - 1u) / shards;
     }
 
     inline bool ShouldForceBombWorldDiscovery(

@@ -60,7 +60,6 @@
         auto clearResolvedBoneSlot = [&](int i) {
             hasBoneData[i] = false;
             boneSampleTimeUs[i] = 0;
-            sceneNodes[i] = 0;
             for (int b = 0; b < esp::kPlayerStoredBoneCount; ++b) {
                 allBones[i][b] = {};
             }
@@ -82,7 +81,6 @@
             boneSampleTimeUs[i] = committed.bonesUpdatedAtUs;
             if (committed.boneAnchorValid)
                 poseAnchors[i] = {committed.pawn, committed.bonesUpdatedAtUs, committed.boneAnchorPosition};
-            sceneNodes[i] = s_cachedSceneNodes[i];
             for (int b = 0; b < esp::kPlayerStoredBoneCount; ++b)
                 allBones[i][b] = committed.bones[b];
             hasHitboxData[i] = committed.hasHitboxes;
@@ -186,8 +184,13 @@
             }
         };
         auto readHitboxValue = [&](uintptr_t address, void* output, size_t size) {
-            return address != 0 && output != nullptr && size != 0 &&
-                mem.Read(address, output, size);
+            if (address == 0 || output == nullptr || size == 0)
+                return false;
+            if constexpr (requires { mem.ReadCached(address, output, size); }) {
+                return mem.ReadCached(address, output, size);
+            } else {
+                return mem.Read(address, output, size);
+            }
         };
         int modelQueriesRemaining = 1;
         auto queryHitboxDefinitions = [&](int slot, uintptr_t sceneNode, uintptr_t modelHandle) -> bool {
@@ -198,6 +201,20 @@
                 s_cachedHitboxModelHandles[slot] == modelHandle &&
                 s_cachedHitboxDefinitionCounts[slot] > 0) {
                 return true;
+            }
+            for (int other = 0; other < 64; ++other) {
+                if (other != slot &&
+                    s_cachedHitboxModelHandles[other] == modelHandle &&
+                    s_cachedHitboxDefinitionCounts[other] > 0) {
+                    s_cachedHitboxSceneNodes[slot] = sceneNode;
+                    s_cachedHitboxModelHandles[slot] = modelHandle;
+                    s_cachedHitboxDefinitionCounts[slot] = s_cachedHitboxDefinitionCounts[other];
+                    memcpy(
+                        s_cachedHitboxDefinitions[slot],
+                        s_cachedHitboxDefinitions[other],
+                        sizeof(s_cachedHitboxDefinitions[slot]));
+                    return true;
+                }
             }
             if (s_lastHitboxDefinitionQueryUs[slot] != 0 &&
                 boneSubsystemNowUs >= s_lastHitboxDefinitionQueryUs[slot] &&
@@ -225,23 +242,33 @@
                 return false;
             }
 
+            // Coalesce contiguous hitbox header (count at +0x28, array ptr at +0x30).
+            std::array<std::byte, 16u> hitboxHeader = {};
             int count = 0;
-            if (!readHitboxValue(hitboxData + 0x28u, &count, sizeof(count)) ||
-                count <= 0 || count > esp::kMaximumPlayerHitboxes ||
-                !readHitboxValue(hitboxData + 0x30u, &hitboxArray, sizeof(hitboxArray)) ||
+            if (!readHitboxValue(hitboxData + 0x28u, hitboxHeader.data(), hitboxHeader.size()))
+                return false;
+            memcpy(&count, hitboxHeader.data(), sizeof(count));
+            memcpy(&hitboxArray, hitboxHeader.data() + 8u, sizeof(hitboxArray));
+            if (count <= 0 || count > esp::kMaximumPlayerHitboxes ||
                 !isLikelyGamePointer(hitboxArray)) {
                 return false;
             }
 
+            // Coalesce 4 model remap fields (+0x220..+0x2F8) into a single cached block read.
+            constexpr size_t kModelRemapBase = 0x220u;
+            constexpr size_t kModelRemapSpan = (0x2F0u - kModelRemapBase) + sizeof(uintptr_t);
+            std::array<std::byte, kModelRemapSpan> modelRemapBlock = {};
+            if (!readHitboxValue(model + kModelRemapBase, modelRemapBlock.data(), modelRemapBlock.size()))
+                return false;
             int remapCount = 0;
             uintptr_t remapTable = 0;
             uintptr_t meshA = 0;
             uintptr_t meshB = 0;
-            if (!readHitboxValue(model + 0x220u, &remapCount, sizeof(remapCount)) ||
-                !readHitboxValue(model + 0x228u, &remapTable, sizeof(remapTable)) ||
-                !readHitboxValue(model + 0x240u, &meshA, sizeof(meshA)) ||
-                !readHitboxValue(model + 0x2F0u, &meshB, sizeof(meshB)) ||
-                remapCount <= 0 || remapCount > 4096 ||
+            memcpy(&remapCount, modelRemapBlock.data() + (0x220u - kModelRemapBase), sizeof(remapCount));
+            memcpy(&remapTable, modelRemapBlock.data() + (0x228u - kModelRemapBase), sizeof(remapTable));
+            memcpy(&meshA, modelRemapBlock.data() + (0x240u - kModelRemapBase), sizeof(meshA));
+            memcpy(&meshB, modelRemapBlock.data() + (0x2F0u - kModelRemapBase), sizeof(meshB));
+            if (remapCount <= 0 || remapCount > 4096 ||
                 !isLikelyGamePointer(remapTable) ||
                 !isLikelyGamePointer(meshA) || !isLikelyGamePointer(meshB)) {
                 return false;
@@ -251,23 +278,38 @@
             std::array<int16_t, 512> remap = {};
             uint16_t offsetA = 0;
             uint16_t offsetB = 0;
-            if (!readHitboxValue(
-                    remapTable,
-                    remap.data(),
-                    static_cast<size_t>(remapToRead) * sizeof(int16_t)) ||
-                !readHitboxValue(meshA, &offsetA, sizeof(offsetA)) ||
-                !readHitboxValue(meshB, &offsetB, sizeof(offsetB))) {
-                return false;
-            }
-
             constexpr size_t kHitboxStride = 0x70u;
             std::array<std::byte,
                 esp::kMaximumPlayerHitboxes * kHitboxStride> raw = {};
-            if (!readHitboxValue(
-                    hitboxArray,
-                    raw.data(),
-                    static_cast<size_t>(count) * kHitboxStride)) {
-                return false;
+            const size_t remapBytes = static_cast<size_t>(remapToRead) * sizeof(int16_t);
+            const size_t rawBytes = static_cast<size_t>(count) * kHitboxStride;
+
+            bool payloadReadOk = false;
+            [&](auto& memRef) {
+                if constexpr (requires { memRef.CreateScatterHandle(true); }) {
+                    if (auto cachedHandle = memRef.CreateScatterHandle(true)) {
+                        DWORD remapGot = 0, aGot = 0, bGot = 0, rawGot = 0;
+                        memRef.AddScatterReadRequest(cachedHandle, remapTable, remap.data(), remapBytes, &remapGot);
+                        memRef.AddScatterReadRequest(cachedHandle, meshA, &offsetA, sizeof(offsetA), &aGot);
+                        memRef.AddScatterReadRequest(cachedHandle, meshB, &offsetB, sizeof(offsetB), &bGot);
+                        memRef.AddScatterReadRequest(cachedHandle, hitboxArray, raw.data(), rawBytes, &rawGot);
+                        const bool batchOk = memRef.ExecuteReadScatter(cachedHandle);
+                        memRef.CloseScatterHandle(cachedHandle);
+                        payloadReadOk = batchOk &&
+                            remapGot == remapBytes &&
+                            aGot == sizeof(offsetA) &&
+                            bGot == sizeof(offsetB) &&
+                            rawGot == rawBytes;
+                    }
+                }
+            }(mem);
+            if (!payloadReadOk) {
+                if (!readHitboxValue(remapTable, remap.data(), remapBytes) ||
+                    !readHitboxValue(meshA, &offsetA, sizeof(offsetA)) ||
+                    !readHitboxValue(meshB, &offsetB, sizeof(offsetB)) ||
+                    !readHitboxValue(hitboxArray, raw.data(), rawBytes)) {
+                    return false;
+                }
             }
 
             CachedHitboxDefinition resolved[esp::kMaximumPlayerHitboxes] = {};
@@ -385,7 +427,8 @@
             // Core commit precedes this lane: s_players already contains THIS
             // frame. Comparing it to healths/positions could never see a respawn.
             if (esp::data::HasBoneCoreDiscontinuity(s_prevPlayers[i], pawns[i],
-                    pawnHandles[i], healths[i], lifeStates[i], positions[i])) {
+                    pawnHandles[i], healths[i], lifeStates[i], positions[i],
+                    coreReadPlausible[i])) {
                 clearBoneCacheSlot(i);
                 poseAnchors[i] = {};
                 s_perSlotBoneStaleStreak[i] = 0;
@@ -511,7 +554,8 @@
             for (int idx = 0; idx < eligibleBoneSlotCount; ++idx) {
                 const int slot = eligibleBoneSlots[idx];
                 rejected = rejected || s_poseRejected[slot] ||
-                    esp::data::IsBoneServiceOverdue(boneSampleTimeUs[slot], boneSubsystemNowUs);
+                    (boneSampleTimeUs[slot] != 0 &&
+                     esp::data::IsBoneServiceOverdue(boneSampleTimeUs[slot], boneSubsystemNowUs));
             }
             if (rejected)
                 MarkSubsystemDegraded(RuntimeSubsystem::Bones, boneSubsystemNowUs);
@@ -526,6 +570,8 @@
             DWORD poseModelBytesRead[64] = {};
             bool bonePointerValidationDue[64] = {};
             bool bonePointerValidationSucceeded[64] = {};
+            bool sceneNodeReusedCache[64] = {};
+            bool boneArrayReusedCache[64] = {};
             int sceneNodeFailures = 0;
             int boneArrayFailures = 0;
             int boneReadFailures = 0;
@@ -550,7 +596,11 @@
                 poseModelBytesRead[slot] = 0;
                 poseModelHandles[slot] = 0;
                 if (isLikelyGamePointer(poseSceneNode)) {
-                    mem.AddScatterReadRequest(handle, poseSceneNode + 0x200u,
+                    const uintptr_t modelHandleOffset =
+                        ofs.CSkeletonInstance_m_modelState > 0
+                            ? static_cast<uintptr_t>(ofs.CSkeletonInstance_m_modelState) + 0xA0u
+                            : 0x200u;
+                    mem.AddScatterReadRequest(handle, poseSceneNode + modelHandleOffset,
                         &poseModelHandles[slot], sizeof(uintptr_t), &poseModelBytesRead[slot]);
                 }
                 if (isLikelyGamePointer(poseSceneNode) && ofs.CGameSceneNode_m_vecAbsOrigin > 0) {
@@ -596,8 +646,12 @@
                         validationDue,
                         cacheReady,
                         stablePointerValidationBudget);
-                if (!bonePointerValidationDue[i])
+                if (!bonePointerValidationDue[i]) {
+                    bonePointerValidationSucceeded[i] =
+                        isLikelyGamePointer(sceneNodes[i]) &&
+                        isLikelyGamePointer(boneArrays[i]);
                     continue;
+                }
                 sceneNodes[i] = 0;
                 boneArrays[i] = 0;
                 if (!pawns[i])
@@ -640,24 +694,14 @@
                 }
             }
 
-            bool pointerScatterSucceeded = true;
             if (queuedBonePointerReads && !mem.ExecuteReadScatter(handle)) {
-                pointerScatterSucceeded = false;
                 sceneNodeFailures = 1;
                 boneArrayFailures = 1;
-                for (int scanIdx = 0; scanIdx < boneScanSlotCount; ++scanIdx) {
-                    const int i = boneScanSlots[scanIdx];
-                    if (!bonePointerValidationDue[i])
-                        continue;
-                    sceneNodes[i] = s_cachedSceneNodes[i];
-                    boneArrays[i] = s_cachedBoneArrays[i];
-                    prefetchedBonePose[i] = false;
-                }
                 logUpdateDataIssue(
                     "scatter_16_pointer",
                     "optional_failed_bone_pointer_validation_using_cached");
             }
-            if (pointerScatterSucceeded) {
+            {
                 for (int scanIdx = 0;
                      scanIdx < boneScanSlotCount;
                      ++scanIdx) {
@@ -712,8 +756,10 @@
                         esp::data::SelectSceneNodeHoldStreak(boneBulkRecovery);
                     if (esp::data::ShouldReuseCachedPointerOnZero(
                             s_sceneNodeZeroStreak[i],
-                            sceneNodeHoldStreak))
+                            sceneNodeHoldStreak)) {
                         sceneNodes[i] = s_cachedSceneNodes[i];
+                        sceneNodeReusedCache[i] = true;
+                    }
                 } else if (sceneNodes[i]) {
                     s_sceneNodeZeroStreak[i] = 0;
                 }
@@ -750,15 +796,9 @@
                 }
                 if (queuedSceneNodeRefresh && !mem.ExecuteReadScatter(handle)) {
                     boneArrayFailures = 1;
-                    for (int scanIdx = 0; scanIdx < boneScanSlotCount; ++scanIdx) {
-                        const int i = boneScanSlots[scanIdx];
-                        if (sceneNodeDirty[i]) {
-                            boneArrays[i] = 0;
-                            bonePointerValidationSucceeded[i] = false;
-                        }
-                    }
                     logUpdateDataIssue("scatter_16_refresh", "optional_failed_scene_node_bone_array_refresh");
-                } else if (queuedSceneNodeRefresh) {
+                }
+                if (queuedSceneNodeRefresh) {
                     for (int scanIdx = 0; scanIdx < boneScanSlotCount; ++scanIdx) {
                         const int i = boneScanSlots[scanIdx];
                         if (sceneNodeDirty[i] &&
@@ -771,6 +811,7 @@
                                 ++boneArrayFailures;
                             }
                             bonePointerValidationSucceeded[i] =
+                                esp::data::IsBonePointerReadComplete(sceneNodeBytesRead[i]) &&
                                 boneArrayReadComplete &&
                                 isLikelyGamePointer(sceneNodes[i]) &&
                                 isLikelyGamePointer(boneArrays[i]);
@@ -797,10 +838,19 @@
                         esp::data::SelectBoneArrayHoldStreak(baBulkRecovery);
                     if (esp::data::ShouldReuseCachedPointerOnZero(
                             s_boneArrayZeroStreak[i],
-                            boneArrayHoldStreak))
+                            boneArrayHoldStreak)) {
                         boneArrays[i] = s_cachedBoneArrays[i];
+                        boneArrayReusedCache[i] = true;
+                    }
                 } else if (boneArrays[i]) {
                     s_boneArrayZeroStreak[i] = 0;
+                }
+                if (!bonePointerValidationSucceeded[i] &&
+                    !sceneNodeDirty[i] &&
+                    (sceneNodeReusedCache[i] || boneArrayReusedCache[i]) &&
+                    isLikelyGamePointer(sceneNodes[i]) &&
+                    isLikelyGamePointer(boneArrays[i])) {
+                    bonePointerValidationSucceeded[i] = true;
                 }
             }
 
@@ -811,7 +861,6 @@
                     continue;
                 const bool prefetchedPoseStillValid =
                     prefetchedBonePose[i] &&
-                    pointerScatterSucceeded &&
                     !sceneNodeDirty[i] &&
                     boneArrays[i] == s_cachedBoneArrays[i] &&
                     esp::data::IsBonePoseReadComplete(poseBytesRead[i]);
@@ -821,19 +870,9 @@
                 if (queueBonePositionRanges(i, boneArrays[i], sceneNodes[i]))
                     queuedBonePoseReads = true;
             }
-            bool finalPoseScatterSucceeded = true;
             if (queuedBonePoseReads) {
                 if (!mem.ExecuteReadScatter(handle)) {
-                    finalPoseScatterSucceeded = false;
                     boneReadFailures = 1;
-                    for (int scanIdx = 0;
-                         scanIdx < boneScanSlotCount;
-                         ++scanIdx) {
-                        const int i = boneScanSlots[scanIdx];
-                        if (!prefetchedBonePose[i] &&
-                            !restoreCommittedBoneSlot(i))
-                            clearResolvedBoneSlot(i);
-                    }
                     logUpdateDataIssue(
                         "scatter_17_pose",
                         "optional_failed_bone_positions_using_committed");
@@ -846,8 +885,6 @@
                 const bool poseReadComplete =
                     boneArrays[i] &&
                     bonePointerValidationSucceeded[i] &&
-                    (prefetchedBonePose[i] ||
-                     finalPoseScatterSucceeded) &&
                     esp::data::IsBonePoseReadComplete(poseBytesRead[i]);
                 if (poseReadComplete) {
                     hasBoneData[i] = true;

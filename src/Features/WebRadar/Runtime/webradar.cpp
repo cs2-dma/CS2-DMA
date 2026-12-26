@@ -1,16 +1,21 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "Features/WebRadar/webradar.h"
+#include "Features/WebRadar/web_menu.h"
+#include "Features/WebRadar/diagnostics_endpoint.h"
 #include "Features/WebRadar/embedded_assets.h"
 #include "Features/WebRadar/web_remote.h"
 #include "Features/WebRadar/runtime_utils.h"
 #include "Features/Radar/map_registry.h"
 #include "Features/ESP/weapon_catalog.h"
 #include "app/Core/globals.h"
+#include "app/Core/build_info.h"
 #include "app/Core/fallback_log.h"
 #include "app/Core/text_utils.h"
 #include "app/Config/project_paths.h"
+#include "app/Config/config.h"
 #include "app/Localization/localization.h"
+#include "Game/Offsets/runtime_offsets.h"
 #include <Windows.h>
 #include <bcrypt.h>
 
@@ -52,6 +57,7 @@ namespace
     {
         std::string method;
         std::string path;
+        std::string version;
         std::unordered_map<std::string, std::string> query;
         std::unordered_map<std::string, std::string> headers;
 
@@ -65,6 +71,12 @@ namespace
     bool IsValidWorldVec(const Vector3& v)
     {
         return IsFiniteVec(v) && (std::abs(v.x) > 1.0f || std::abs(v.y) > 1.0f);
+    }
+
+    bool HasPlayerRosterData(const esp::WebRadarPlayerData& player)
+    {
+        return player.valid && (player.team == 2 || player.team == 3) &&
+            (IsFiniteVec(player.position) || player.health <= 0);
     }
 
     struct LegacyBombJsonState
@@ -177,6 +189,10 @@ namespace
 
     void AppendJsonVec3(std::string& out, const Vector3& v)
     {
+        if (!IsFiniteVec(v)) {
+            out += "null";
+            return;
+        }
         out.push_back('[');
         AppendJsonFloat(out, v.x);
         out.push_back(',');
@@ -316,33 +332,6 @@ namespace
         return result;
     }
 
-    bool ReadHttpRequest(SOCKET client, std::string* outRequest)
-    {
-        if (!outRequest)
-            return false;
-
-        
-        DWORD recvTimeout = 5000; 
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout));
-
-        std::string request;
-        request.reserve(2048);
-        std::array<char, 2048> buffer = {};
-
-        while (request.find("\r\n\r\n") == std::string::npos && request.size() < kMaxHttpRequestSize) {
-            const int received = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
-            if (received <= 0)
-                return false;
-            request.append(buffer.data(), static_cast<size_t>(received));
-        }
-
-        if (request.find("\r\n\r\n") == std::string::npos)
-            return false;
-
-        *outRequest = std::move(request);
-        return true;
-    }
-
     HttpRequest ParseHttpRequest(const std::string& rawRequest)
     {
         HttpRequest request;
@@ -359,6 +348,7 @@ namespace
 
         request.method.assign(firstLine.substr(0, methodSep));
         const std::string_view target = firstLine.substr(methodSep + 1, pathSep - methodSep - 1);
+        request.version.assign(app::text::Trim(firstLine.substr(pathSep + 1)));
         const size_t querySep = target.find('?');
         request.path.assign(querySep == std::string::npos ? target : target.substr(0, querySep));
         if (request.path.empty())
@@ -406,6 +396,8 @@ namespace
     {
         switch (statusCode) {
         case 200: return "OK";
+        case 202: return "Accepted";
+        case 409: return "Conflict";
         case 400: return "Bad Request";
         case 403: return "Forbidden";
         case 404: return "Not Found";
@@ -415,11 +407,48 @@ namespace
         }
     }
 
-    bool SendHttpResponseEx(
-        SOCKET socketHandle,
+    menu::Reply HandleWebMenu(SOCKET socketHandle, const HttpRequest& request)
+    {
+        const auto header = [&](const char* name) -> std::string_view {
+            const auto it = request.headers.find(name);
+            return it == request.headers.end() ? std::string_view{} : std::string_view(it->second);
+        };
+        if (request.method != "POST") return {405, "{}"};
+        if (!request.query.empty() || request.headers.contains("transfer-encoding") ||
+            (request.headers.contains("content-length") && header("content-length") != "0"))
+            return {400, "{}"};
+        sockaddr_in local{}, peer{};
+        int len = sizeof(local);
+        if (getsockname(socketHandle, reinterpret_cast<sockaddr*>(&local), &len) ||
+            getpeername(socketHandle, reinterpret_cast<sockaddr*>(&peer), &len) ||
+            local.sin_family != AF_INET || peer.sin_family != AF_INET) return {403, "{}"};
+
+        char ip[INET_ADDRSTRLEN]{};
+        if (!inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip))) return {403, "{}"};
+        const bool loopback = (ntohl(peer.sin_addr.s_addr) >> 24) == 127u &&
+            (ntohl(local.sin_addr.s_addr) >> 24) == 127u;
+        const auto port = std::format(":{}", ntohs(local.sin_port));
+        const auto host = header("host");
+        if ((host != ip + port && !(loopback && host == "localhost" + port)) ||
+            header("origin") != std::format("http://{}", host) ||
+            (request.headers.contains("sec-fetch-site") && header("sec-fetch-site") != "same-origin") ||
+            header("x-webmenu").empty()) return {403, "{}"};
+        return menu::Request(loopback, header("x-webmenu-code"), header("x-webmenu"), header("x-webmenu-browser"));
+    }
+
+    std::string LocalViewer(std::string_view page)
+    {
+        std::string html(page);
+        const auto end = html.rfind("</body>");
+        if (end != std::string::npos)
+            html.insert(end, R"(<link rel="stylesheet" href="/webmenu.css"><script src="/webmenu.js"></script>)");
+        return html;
+    }
+
+    std::string BuildHttpResponseWire(
         int statusCode,
         const char* contentType,
-        const std::string& body,
+        std::string_view body,
         const char* cacheControl,
         bool keepAlive,
         const std::string& accessControlOrigin = std::string("*"))
@@ -435,11 +464,14 @@ namespace
                 "Access-Control-Allow-Origin: {}\r\n"
                 "Vary: Origin\r\n",
                 accessControlOrigin);
-        const std::string header = std::format(
+        const char* keepAliveHeader = keepAlive ? "Keep-Alive: timeout=15, max=128\r\n" : "";
+        std::string wire = std::format(
             "HTTP/1.1 {} {}\r\n"
             "Connection: {}\r\n"
             "{}"
+            "{}"
             "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: SAMEORIGIN\r\n"
             "Cache-Control: {}\r\n"
             "{}"
             "Content-Type: {}\r\n"
@@ -447,22 +479,18 @@ namespace
             statusCode,
             HttpStatusText(statusCode),
             keepAlive ? "keep-alive" : "close",
+            keepAliveHeader,
             corsHeader,
             cacheControlValue,
             noCacheCompatHeaders,
             contentType ? contentType : "application/octet-stream",
             body.size());
-
-        return SendAll(socketHandle, header.data(), header.size()) &&
-            SendAll(socketHandle, body.data(), body.size());
+        wire.reserve(wire.size() + body.size());
+        wire.append(body.data(), body.size());
+        return wire;
     }
 
-    bool SendHttpResponse(SOCKET socketHandle, int statusCode, const char* contentType, const std::string& body)
-    {
-        return SendHttpResponseEx(socketHandle, statusCode, contentType, body, "no-store", false);
-    }
-
-    bool SendSseHeaders(SOCKET socketHandle, const std::string& accessControlOrigin = std::string("*"))
+    std::string BuildSseHeadersWire(const std::string& accessControlOrigin = std::string("*"))
     {
         const std::string corsHeader = accessControlOrigin.empty()
             ? std::string()
@@ -470,7 +498,7 @@ namespace
                 "Access-Control-Allow-Origin: {}\r\n"
                 "Vary: Origin\r\n",
                 accessControlOrigin);
-        const std::string header = std::format(
+        return std::format(
             "HTTP/1.1 200 OK\r\n"
             "Connection: keep-alive\r\n"
             "Cache-Control: no-store\r\n"
@@ -479,19 +507,21 @@ namespace
             "Content-Type: text/event-stream\r\n"
             "X-Accel-Buffering: no\r\n\r\n",
             corsHeader);
-        return SendAll(socketHandle, header.data(), header.size());
     }
 
-    bool SendSseEvent(SOCKET socketHandle, const char* eventName, const std::string& body)
+    std::string BuildSseEventWire(const char* eventName, std::string_view body)
     {
         std::string payload;
         payload.reserve(body.size() + 48);
-        if (eventName && *eventName != '\0')
-            payload += std::string("event: ") + eventName + "\n";
+        if (eventName && *eventName != '\0') {
+            payload += "event: ";
+            payload += eventName;
+            payload += "\n";
+        }
         payload += "data: ";
-        payload += body;
+        payload.append(body.data(), body.size());
         payload += "\n\n";
-        return SendAll(socketHandle, payload.data(), payload.size());
+        return payload;
     }
 
     std::string ResolveAllowedOrigin(
@@ -652,11 +682,19 @@ namespace
             }
         }
 
-        if (!SendAll(socketHandle, reinterpret_cast<const char*>(header.data()), headerSize))
-            return false;
         if (payloadSize == 0)
-            return true;
-        return SendAll(socketHandle, static_cast<const char*>(payload), payloadSize);
+            return SendAll(socketHandle, reinterpret_cast<const char*>(header.data()), headerSize);
+
+        thread_local std::string s_frameBuffer;
+        s_frameBuffer.clear();
+        s_frameBuffer.reserve(headerSize + payloadSize);
+        s_frameBuffer.append(reinterpret_cast<const char*>(header.data()), headerSize);
+        s_frameBuffer.append(static_cast<const char*>(payload), payloadSize);
+        const bool ok = SendAll(socketHandle, s_frameBuffer.data(), s_frameBuffer.size());
+        if (s_frameBuffer.capacity() > size_t{256} * 1024u) {
+            std::string().swap(s_frameBuffer);
+        }
+        return ok;
     }
 
     bool SendWebSocketTextFrame(SOCKET socketHandle, const std::string& payload)
@@ -954,11 +992,10 @@ namespace
 WEBRadar::WEBRadar()
 {
     settings_.listenPort = cfg::kDefaultListenPort;
-    requestedPort_.store(cfg::kDefaultListenPort, std::memory_order_relaxed);
     stats_.listenPort = cfg::kDefaultListenPort;
     stats_.statusText = "WEBRadar ready";
-    latestPayloadJson_ = BuildFallbackLiveJson("unknown", UnixNowMs());
-    latestPayloadJsonV2_ = BuildFallbackLiveJsonV2("unknown", UnixNowMs());
+    latestPayloadJson_ = std::make_shared<std::string>(BuildFallbackLiveJson("unknown", UnixNowMs()));
+    latestPayloadJsonV2_ = std::make_shared<std::string>(BuildFallbackLiveJsonV2("unknown", UnixNowMs()));
 }
 
 WEBRadar::~WEBRadar()
@@ -1026,9 +1063,11 @@ void WEBRadar::Start()
 
     try {
         worker_ = std::jthread([runGuarded]() noexcept {
+            SetThreadDescription(GetCurrentThread(), L"KevqDMA WebRadar Publisher");
             runGuarded("worker", &WEBRadar::WorkerLoop, [] {});
         });
         serverThread_ = std::jthread([this, runGuarded]() noexcept {
+            SetThreadDescription(GetCurrentThread(), L"KevqDMA WebRadar Server");
             runGuarded("server", &WEBRadar::ServerLoop, [this] {
                 const uintptr_t handle = listenSocket_.exchange(0);
                 if (handle != 0) {
@@ -1042,6 +1081,8 @@ void WEBRadar::Start()
     } catch (...) {
         running_.store(false, std::memory_order_relaxed);
         cv_.notify_all();
+        listenerCv_.notify_all();
+        payloadCv_.notify_all();
         const uintptr_t handle = listenSocket_.exchange(0);
         if (handle != 0) {
             const SOCKET socketHandle = static_cast<SOCKET>(handle);
@@ -1066,37 +1107,33 @@ void WEBRadar::Start()
 
 void WEBRadar::Stop()
 {
-    bool expected = true;
-    if (!running_.compare_exchange_strong(expected, false))
-        return;
-
-    cv_.notify_all();
-
-    const uintptr_t handle = listenSocket_.exchange(0);
-    if (handle != 0) {
-        const SOCKET socketHandle = static_cast<SOCKET>(handle);
-        shutdown(socketHandle, SD_BOTH);
-        closesocket(socketHandle);
+    {
+        std::lock_guard lock(mutex_);
+        if (!running_.exchange(false))
+            return;
+        livePollDemandUntilMs_ = 0;
     }
 
-    CloseStreamClients();
-    CloseWebSocketClients();
+    cv_.notify_all();
+    listenerCv_.notify_all();
+    payloadCv_.notify_all();
 
     if (worker_.joinable())
         worker_.join();
     if (serverThread_.joinable())
         serverThread_.join();
+    CloseStreamClients();
+    CloseWebSocketClients();
 }
 
 void WEBRadar::Configure(bool enabled, int intervalMs, uint16_t listenPort, const std::string& mapOverride,
                          bool bindLan, std::vector<std::string> originAllowlist)
 {
-    bool portChanged = false;
-    bool disableLocal = false;
-    bool bindChanged = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool prevEnabled = settings_.enabled;
+        if (!enabled)
+            livePollDemandUntilMs_ = 0;
         const int prevInterval = settings_.intervalMs;
         const uint16_t prevPort = settings_.listenPort;
         const std::string prevMapOverride = settings_.mapOverride;
@@ -1111,16 +1148,17 @@ void WEBRadar::Configure(bool enabled, int intervalMs, uint16_t listenPort, cons
         settings_.originAllowlist = std::move(originAllowlist);
         stats_.enabled = settings_.enabled;
         stats_.listenPort = settings_.listenPort;
-        requestedPort_.store(settings_.listenPort, std::memory_order_relaxed);
-        portChanged = (prevPort != settings_.listenPort);
-        bindChanged = (prevBindLan != settings_.bindLan);
-        disableLocal = prevEnabled && !settings_.enabled;
+        const bool listenerChanged = prevPort != settings_.listenPort ||
+            prevBindLan != settings_.bindLan || prevEnabled != settings_.enabled;
+        if (listenerChanged) {
+            listenerRevision_.fetch_add(1, std::memory_order_release);
+            stats_.serverListening = false;
+            listenerCv_.notify_one();
+        }
 
         const bool changed =
-            prevEnabled != settings_.enabled ||
+            listenerChanged ||
             prevInterval != settings_.intervalMs ||
-            portChanged ||
-            bindChanged ||
             prevMapOverride != settings_.mapOverride ||
             prevAllowlist != settings_.originAllowlist;
 
@@ -1129,19 +1167,6 @@ void WEBRadar::Configure(bool enabled, int intervalMs, uint16_t listenPort, cons
             cv_.notify_one();
         }
     }
-
-    if (!portChanged && !bindChanged && !disableLocal)
-        return;
-
-    const uintptr_t handle = listenSocket_.exchange(0);
-    if (handle != 0) {
-        const SOCKET socketHandle = static_cast<SOCKET>(handle);
-        shutdown(socketHandle, SD_BOTH);
-        closesocket(socketHandle);
-    }
-
-    CloseStreamClients();
-    CloseWebSocketClients();
 }
 
 void WEBRadar::UpdateSnapshot(const esp::WebRadarSnapshot& snapshot)
@@ -1156,6 +1181,15 @@ void WEBRadar::UpdateSnapshot(const esp::WebRadarSnapshot& snapshot)
     cv_.notify_one();
 }
 
+void WEBRadar::WakePublisher()
+{
+    {
+        std::lock_guard lock(mutex_);
+        publisherWake_ = true;
+    }
+    cv_.notify_one();
+}
+
 RuntimeStats WEBRadar::GetStats() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1164,8 +1198,13 @@ RuntimeStats WEBRadar::GetStats() const
 
 bool WEBRadar::HasActiveConsumers() const
 {
-    if (!IsLocalEnabled())
-        return false;
+    {
+        std::lock_guard lock(mutex_);
+        if (!settings_.enabled || !running_.load(std::memory_order_relaxed))
+            return false;
+        if (livePollDemandUntilMs_ > MonotonicNowMs())
+            return true;
+    }
 
     {
         std::lock_guard<std::mutex> streamLock(streamMutex_);
@@ -1228,6 +1267,7 @@ void WEBRadar::CloseWebSocketClients()
         }
     }
 
+    payloadCv_.notify_all();
     for (auto& client : clients) {
         if (client && client->thread.joinable())
             client->thread.join();
@@ -1282,9 +1322,6 @@ bool WEBRadar::RegisterWebSocketClient(uintptr_t socketHandleValue, int protocol
             legacyPayloadDemandUntilMs_ = MonotonicNowMs() + 30000;
         currentVersion = latestPayloadVersion_;
     }
-    if (client->protocolVersion < 2)
-        cv_.notify_one();
-
     const uint64_t firstSeenVersion =
         client->protocolVersion >= 2 && currentVersion > 0 ? (currentVersion - 1) : currentVersion;
     client->thread = std::jthread(&WEBRadar::WebSocketClientLoop, this, client.get(), firstSeenVersion);
@@ -1293,6 +1330,7 @@ bool WEBRadar::RegisterWebSocketClient(uintptr_t socketHandleValue, int protocol
         std::lock_guard<std::mutex> lock(wsMutex_);
         wsClients_.push_back(std::move(client));
     }
+    WakePublisher();
 
     return true;
 }
@@ -1302,19 +1340,20 @@ void WEBRadar::WebSocketClientLoop(WebSocketClient* client, uint64_t lastSeenVer
     if (!client)
         return;
 
-    constexpr uint64_t kIdlePingIntervalMs = 25000;
-    constexpr uint64_t kIdleDropMs = 75000;
+    SetThreadDescription(GetCurrentThread(), L"KevqDMA WebRadar Socket");
+    constexpr uint64_t kPingIntervalMs = 25000;
+    constexpr uint64_t kActivityTimeoutMs = 75000;
     const uint64_t startMs = MonotonicNowMs();
     uint64_t lastPingMs = startMs;
     uint64_t lastActivityMs = startMs;
 
     while (running_.load(std::memory_order_relaxed) && client->active.load(std::memory_order_relaxed)) {
-        std::string payloadJson;
+        std::shared_ptr<const std::string> payloadJson;
         uint64_t payloadVersion = 0;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, std::chrono::milliseconds(250), [this, client, lastSeenVersion] {
+            payloadCv_.wait_for(lock, std::chrono::milliseconds(250), [this, client, lastSeenVersion] {
                 return !running_.load(std::memory_order_relaxed) ||
                     !client->active.load(std::memory_order_relaxed) ||
                     latestPayloadVersion_ != lastSeenVersion;
@@ -1323,8 +1362,9 @@ void WEBRadar::WebSocketClientLoop(WebSocketClient* client, uint64_t lastSeenVer
             if (!running_.load(std::memory_order_relaxed) || !client->active.load(std::memory_order_relaxed))
                 break;
 
-            payloadJson = client->protocolVersion >= 2 ? latestPayloadJsonV2_ : latestPayloadJson_;
             payloadVersion = latestPayloadVersion_;
+            if (payloadVersion != lastSeenVersion)
+                payloadJson = client->protocolVersion >= 2 ? latestPayloadJsonV2_ : latestPayloadJson_;
         }
 
         const uintptr_t handleValue = client->socketHandle.load(std::memory_order_relaxed);
@@ -1342,14 +1382,13 @@ void WEBRadar::WebSocketClientLoop(WebSocketClient* client, uint64_t lastSeenVer
         }
 
         const uint64_t nowMs = MonotonicNowMs();
-        if (nowMs - lastActivityMs > kIdleDropMs) {
+        if (nowMs - lastActivityMs > kActivityTimeoutMs) {
             client->active.store(false, std::memory_order_relaxed);
             break;
         }
 
-        bool sentSomething = false;
-        if (payloadVersion != lastSeenVersion && !payloadJson.empty()) {
-            if (!SendWebSocketTextFrame(socketHandle, payloadJson)) {
+        if (payloadVersion != lastSeenVersion && payloadJson && !payloadJson->empty()) {
+            if (!SendWebSocketTextFrame(socketHandle, *payloadJson)) {
                 client->active.store(false, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -1357,12 +1396,11 @@ void WEBRadar::WebSocketClientLoop(WebSocketClient* client, uint64_t lastSeenVer
                 }
                 break;
             }
-            RecordBytesOut(payloadJson.size());
-            lastSeenVersion = payloadVersion;
-            sentSomething = true;
+            RecordBytesOut(payloadJson->size());
         }
+        lastSeenVersion = payloadVersion;
 
-        if (!sentSomething && (nowMs - lastPingMs) >= kIdlePingIntervalMs) {
+        if ((nowMs - lastPingMs) >= kPingIntervalMs) {
             if (!SendWebSocketPing(socketHandle)) {
                 client->active.store(false, std::memory_order_relaxed);
                 break;
@@ -1398,6 +1436,21 @@ void WEBRadar::BroadcastLivePayload(const std::string& payloadJsonV1, const std:
         clients.swap(streamClients_);
     }
 
+    if (clients.empty())
+        return;
+
+    std::string sseFrameV1;
+    std::string sseFrameV2;
+    const auto buildSseFrame = [](const std::string& body, std::string& out) {
+        out.clear();
+        if (body.empty())
+            return;
+        out.reserve(body.size() + 32);
+        out += "event: snapshot\ndata: ";
+        out += body;
+        out += "\n\n";
+    };
+
     std::vector<StreamClient> survivors;
     survivors.reserve(clients.size());
 
@@ -1407,11 +1460,13 @@ void WEBRadar::BroadcastLivePayload(const std::string& payloadJsonV1, const std:
             continue;
 
         bool connected = true;
-        fd_set readSet;
-        FD_ZERO(&readSet);
-        FD_SET(socketHandle, &readSet);
-        timeval tv = { 0, 0 };
-        if (select(0, &readSet, nullptr, nullptr, &tv) > 0) {
+        WSAPOLLFD pfd{};
+        pfd.fd = socketHandle;
+        pfd.events = POLLRDNORM;
+        const int pollRes = WSAPoll(&pfd, 1, 0);
+        if (pollRes < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            connected = false;
+        } else if (pollRes > 0 && (pfd.revents & POLLRDNORM)) {
             char buf;
             const int r = recv(socketHandle, &buf, 1, MSG_PEEK);
             connected = (r > 0);
@@ -1425,7 +1480,10 @@ void WEBRadar::BroadcastLivePayload(const std::string& payloadJsonV1, const std:
 
         const std::string& payloadJson = client.protocolVersion >= 2 ? payloadJsonV2 : payloadJsonV1;
         if (!payloadJson.empty()) {
-            if (!SendSseEvent(socketHandle, "snapshot", payloadJson)) {
+            std::string& frame = client.protocolVersion >= 2 ? sseFrameV2 : sseFrameV1;
+            if (frame.empty())
+                buildSseFrame(payloadJson, frame);
+            if (!SendAll(socketHandle, frame.data(), frame.size())) {
                 shutdown(socketHandle, SD_BOTH);
                 closesocket(socketHandle);
                 {
@@ -1502,7 +1560,10 @@ void WEBRadar::ServerLoop()
     #include "webradar_parts/webradar_server_loop_body.inl"
 }
 
-bool WEBRadar::HandleHttpClient(uintptr_t socketHandleValue, bool* keepOpen)
+WEBRadar::HttpDispatchResult WEBRadar::DispatchHttpRequest(
+    uintptr_t socketHandleValue,
+    const std::string& rawRequest,
+    uint32_t requestsServedOnConn)
 {
     #include "webradar_parts/webradar_handle_http_client_body.inl"
 }
@@ -1572,6 +1633,7 @@ WEBRadar& Instance()
 
 void Initialize()
 {
+    ApplySettingsFromGlobals();
     remote::Start();
     Instance().Start();
 }
@@ -1579,6 +1641,7 @@ void Initialize()
 void Shutdown()
 {
     Instance().Stop();
+    menu::Reset();
     remote::Stop();
 }
 
@@ -1598,10 +1661,6 @@ void ApplySettingsFromGlobals()
         bool enabled = false;
         std::string host;
         int webPort = 0;
-        int sshPort = 0;
-        std::string login;
-        std::string password;
-        std::string remotePath;
 
         bool operator==(const RemoteSettingsSnapshot&) const = default;
     };
@@ -1615,6 +1674,7 @@ void ApplySettingsFromGlobals()
     if (initialized && now < nextCheck)
         return;
     nextCheck = now + std::chrono::milliseconds(16);
+    menu::Sync();
 
     LocalSettingsSnapshot local;
     RemoteSettingsSnapshot remoteSnapshot;
@@ -1630,10 +1690,6 @@ void ApplySettingsFromGlobals()
         remoteSnapshot.enabled = g::webRadarRemoteEnabled;
         remoteSnapshot.host = g::webRadarRemoteHost;
         remoteSnapshot.webPort = g::webRadarRemoteWebPort;
-        remoteSnapshot.sshPort = g::webRadarRemoteSshPort;
-        remoteSnapshot.login = g::webRadarRemoteLogin;
-        remoteSnapshot.password = g::webRadarRemotePassword;
-        remoteSnapshot.remotePath = g::webRadarRemotePath;
     }
 
     if (!initialized || local != lastLocal) {
@@ -1652,30 +1708,11 @@ void ApplySettingsFromGlobals()
         remoteSettings.enabled = remoteSnapshot.enabled;
         remoteSettings.host = remoteSnapshot.host;
         remoteSettings.webPort = remoteSnapshot.webPort;
-        remoteSettings.sshPort = remoteSnapshot.sshPort;
-        remoteSettings.login = remoteSnapshot.login;
-        remoteSettings.password = remoteSnapshot.password;
-        remoteSettings.remotePath = remoteSnapshot.remotePath;
         remote::Configure(remoteSettings);
         lastRemote = std::move(remoteSnapshot);
     }
 
     initialized = true;
-}
-
-void CaptureFromEsp()
-{
-    static uint64_t s_lastCapturedPublishCount = 0;
-    const uint64_t publishCount = esp::GetPublishCount();
-    if (publishCount == 0 || publishCount == s_lastCapturedPublishCount)
-        return;
-
-    static thread_local esp::WebRadarSnapshot snapshot;
-    if (!esp::GetWebRadarSnapshot(&snapshot))
-        return;
-
-    s_lastCapturedPublishCount = publishCount;
-    Instance().UpdateSnapshot(snapshot);
 }
 
 RuntimeStats GetRuntimeStats()
